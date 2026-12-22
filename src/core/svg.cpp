@@ -264,7 +264,7 @@ bool svg_color(std::string v, Color& out, bool& none, double& alpha, const Color
         if (n.size() < 3) return false;
         if (n.size() >= 4) alpha = std::clamp(pct[3] ? n[3] / 100.0 : n[3], 0.0, 1.0);
         if (fn_rgb) {
-            auto ch = [&](size_t k) { return std::clamp(pct[k] ? n[k] / 100.0 : n[k] / 255.0, 0.0, 1.0); };
+            auto ch = [&n = n, &pct = pct](size_t k) { return std::clamp(pct[k] ? n[k] / 100.0 : n[k] / 255.0, 0.0, 1.0); };
             out = {ch(0), ch(1), ch(2), 1};
         } else out = hsl_color(n[0], std::clamp(n[1] / 100.0, 0.0, 1.0), std::clamp(n[2] / 100.0, 0.0, 1.0), 1);
         return true;

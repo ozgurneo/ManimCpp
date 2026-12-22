@@ -990,7 +990,7 @@ static TipStyle tip_style_of(const ParamReader& p) {
             char* end = nullptr;
             double num = std::strtod(val.c_str(), &end);
             bool is_num = !val.empty() && end && *end == 0;
-            auto color = [&]() { return parse_color(val); };
+            auto color = [&val = val]() { return parse_color(val); };
             if (k == "fill_opacity" && is_num) tip.fill_opacity = num;
             else if (k == "stroke_opacity" && is_num) tip.stroke_opacity = num;
             else if (k == "stroke_width" && is_num) tip.stroke_width = num;
@@ -2337,7 +2337,7 @@ static std::vector<MobjectDef> native_mobjects() {
                 if (p.is_set("element_to_mobject_config")) {
                     if (el == "DecimalNumber") c.num_decimal_places = 2;  // the dict replaces the class's default config
                     for (auto& [k, val] : dict_of(p.s("element_to_mobject_config"))) {
-                        auto yes = [&] { return val == "True"; };
+                        auto yes = [&val = val] { return val == "True"; };
                         if (k == "num_decimal_places") c.num_decimal_places = std::atoi(val.c_str());
                         else if (k == "font_size") c.font_size = std::atof(val.c_str());
                         else if (k == "unit") { c.unit = val; for (size_t i; (i = c.unit.find("\\\\")) != std::string::npos;) c.unit.replace(i, 2, "\\"); }

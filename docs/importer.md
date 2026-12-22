@@ -1,0 +1,85 @@
+# Python importer notes
+
+How `Project::from_python` (`src/model/python_import.cpp`) turns a Manim script into a project without running Python.
+See also [engine.md](engine.md) for the runtime side (`Lambda`, `live_values`, `apply_statements`).
+
+- **Python both ways.** The editor's Python window is editable: "Apply to timeline" runs `Project::from_python`.
+  Statements it cannot map become Python-code steps, so nothing is lost. Before applying, unknown classes,
+  parameters, methods, colours and rate functions are listed with a suggestion; autocomplete (Ctrl+Space or
+  while typing) offers classes, parameters with defaults, methods, constants and object names.
+- **Unrolling.** The importer does not run Python, it unrolls (`Importer::run` in python_import.cpp): a variable is the text it stands
+  for (`Importer::vars`: numbers are folded, also `p = ax.c2p(1, 2)`, lists, lambdas and one-line `def`s, module-level constants), put in
+  place by `subst`; `for` (over `range`, lists, `enumerate`, `zip`, `np.linspace`, the parts of an object; `g.vertices` / `g.edges` of a graph are dicts, so the loop gets the names / `(u, v)` pairs, `.values()` the mobjects, `.items()` both, and `for (u, v), e in g.edges.items()` unpacks nested targets), `while` and `if` / `elif` /
+  `else` run their body per item / branch when the items and conditions can be worked out; list comprehensions (`expand`), f-strings,
+  `len()`, `a if c else b`, list `append` / `extend` / slices likewise. An object assigned in a loop is named `d_<i>` (`sq_<i>_<j>` nested)
+  and the variable points to it; a constructor in a list a variable holds becomes an object once (`hoist`). A block that cannot be
+  unrolled (`random`, `break`, a condition on a mobject's size) is kept whole as a Python-code step, preceded by the values of the
+  variables it assigns.
+- **Helper functions.** A `def` with several statements is unrolled at each call that stands as a statement (`call_function`: its
+  objects get names with a call counter). Inside a lambda, or given by name (`always_redraw(get_dot)`, `add_updater(update)`,
+  `axes.plot(signal)`, `UpdateFromFunc(dot, update)`), it is read as values instead (`symbolic` / `sym_block`): every local variable is
+  the expression it stands for, a condition that is only known at each frame becomes `a if c else b`, and the result is one lambda
+  (`lambda mob: mob.a(...).b(...)` for a function that calls methods on its argument). So the runtime needs: `Expr` with `a if c else b`,
+  `"a" + "b"`, `str()`, `format()` and f-strings (`{x:,}` too); constructors inside the expression of an `always_redraw`
+  (`objects_from_python`, built inner first by `redrawn`); method chains whose calls read the scene one after the other
+  (`apply_method_chain` puts the live values in call by call, and leaves the lambda of an `add_updater` alone).
+  `always_shift`, `always_rotate`, `always`, `f_always`, `turn_animation_into_updater`, `cycle_animation` and `ChangeSpeed.add_updater` statements are
+  rewritten into `add_updater` calls (see docs/engine.md, "Updater helpers"). `auto_zoom(group)` takes one object name as a list of one.
+- **Scene helper methods given by name.** `ParametricFunction(self.func, ...)`, `ax.plot(self.f)`: `subst` drops the `self.` of a scene method that
+  became a function, so the lambda is made as for a plain `def`. **A chain on an unnamed group of objects**, `VGroup(ax, g).scale(0.6).to_edge(LEFT)`,
+  becomes `v_group1 = VGroup(ax, g)` and the chain on it (only when every member is an object of the script).
+- **The `@` operator.** For objects of the script: `ax @ (x, y)` is read as `ax.c2p(x, y)`, `nl @ x` as `nl.n2p(x)`, `p @ ax` as `ax.p2c(p)`, `p @ nl` as `nl.p2n(p)` (`rewrite_matmul`, applied by `subst`). `ax @ mobject` stays Python.
+- **State, other objects, one-sided branches in a function.** A function given by name may also assign attributes
+  (`mob.t += dt` becomes `mob.set(t=mob.t + dt)`: Manim's `set` is `setattr`; the engine keeps numbers and booleans in
+  `VMobject::attrs["@t"]`, read back by `live_value`, `hasattr`, `getattr`), call methods on other objects, and do something in one
+  branch only. Then the lambda is a tuple, run item by item by `apply_statements` (registry.cpp):
+  `lambda mob: (mob.set(on=not mob.on), other.set_stroke(opacity=(1 if mob.on else 0)), mob.set_color(RED) if mob.t > 1 else None)`.
+  `Sym::Call` / `either` (python_import.cpp) build it. An error at a frame is an evaluation warning.
+- **Classes of the script.** Read in the pre-scan of `Project::from_python`. The other methods of the scene class (and of the scene
+  classes it extends) are functions, called as `self.helper(...)`. Any other class is a mobject class (`define_class`): `__init__` is
+  a function that returns the object (`super().__init__(...)` becomes `box = Base(...)`, `self` is the class name in lower case),
+  a method `m` is the function `Box__m(object, ...)` (`class_calls` rewrites `box.m(...)`), `self.rect = ...` is remembered per object
+  (`attrs_`; `subst` puts it in for `box.rect`), `**kwargs` is a dict variable. The object takes the name the script assigns it to
+  (`adopt`). `b = a.shift(UP)` is the call and another name for `a`.
+- **NumPy arrays.** `array_value` (expr.h): `np.linspace`, `np.arange`, arithmetic, masks `a[(a > 1) & (a < 3)]`, slices, `np.sort`,
+  `np.unique`, `np.concatenate`, `np.where`, `np.full_like`... The importer keeps such a variable as the text it was written as; a
+  `PK::FloatList` parameter holds it as `{"py": ...}` (more than 32 numbers) and `ParamReader::raw` evaluates it when the object is built,
+  after the live values are put in (`plot_line_graph(x_values=xs, y_values=2 * np.abs(np.cos(PI * d / xs)))`).
+  As Matrix / Table entries, NumPy values (`x_vals`, `np.exp(x_vals)`, `M * 2`) are evaluated to literal lists, and unquoted number expressions in MathTex entries become `str(value)`.
+- **ManimGL.** `from manimlib import *` sets `Importer::gl`: `gl_names` renames what has another name in Manim CE (`ShowCreation`,
+  `TexText`, `Tex`, `set_height`...), `gl_camera` turns `frame.set_euler_angles` into `set_camera_orientation` / `move_camera`.
+- **Colour expressions.** `color_text` (python_import.cpp) evaluates what Manim accepts as a colour: names in any case
+  (`"red"`), `#hex` and `0x` hex (3 / 4 digits doubled), `ManimColor(str | int | tuple)`, `ManimColor.from_rgb / from_rgba / from_hex`,
+  `rgb_to_color`, `average_color`, `invert_color`, `interpolate_color`, `X.darker(k)`, `.lighter(k)`, `.interpolate(o, a)`, `.invert()`,
+  `.contrasting()`, 0..1 float tuples and 0..255 integer tuples (all floats = floats, as in Manim), and variables that hold them
+  (`col = BLUE_E.darker(0.3)`). The result is stored as `#RRGGBB`; opacity (`.opacity()`) and the six namespaced palettes
+  are read: `XKCD.AQUA`, `X11.ALICEBLUE`, `SVGNAMES`, `DVIPSNAMES`, `BS381`, `AS2700` (`src/core/color_palettes.cpp`, generated from
+  Manim's `utils/color/*.py`), also names imported with `from manim.utils.color.XKCD import AVOCADO` / `import *` and module aliases.
+  Opacity (`.opacity()`) is not read.
+
+VGroup / VDict operators are rewritten: `g -= m` (`g.remove(m)`), `g + m`, `g - m` (a new group), `d["k"] = m`; `VGroup([a, b])`
+flattens the list; `Class.set_default(...)` injects the defaults into later constructors; ManimGL `set_backstroke` becomes
+`set_background_stroke`.
+
+## Scene methods
+
+`self.pause(d)`, `self.wait(d, frozen_frame=...)`, `self.wait_until(cond, max_time=m)` (a wait of `max_time`: the condition cannot be
+evaluated, a note says so), `self.clear()`, `self.bring_to_back(...)`, `self.bring_to_front(...)`, `self.add_foreground_mobject(s)`,
+`self.remove_foreground_mobject(s)`, `self.replace(a, b)` become steps. `LaggedStart(..., rate_func=f)` keeps `f` on the group
+(its children keep theirs); other group keywords are reported as ignored. `self.add_updater(lambda dt: obj.method(...))` becomes an
+updater of `obj`. `.animate(path_arc=...)` and the `path_*` keywords of the Transform family are read.
+
+## Not converted
+
+Kept as Python code steps:
+
+- blocks it cannot unroll (see "Unrolling"), functions that contain loops when they are given by name, attributes that hold something else than a number or a boolean, classes with `*args`, properties or class attributes, `ZoomedScene.get_zoom_factor`.
+
+## Statements and functions (animations audit)
+
+- A line `a = Dot(); b = Dot()` is split at the top-level `;` (not for `if x: a; b`).
+- `def f(pos): x, y, z = pos; ...`: a tuple target binds each name to `value[i]` (or the item of a list / tuple literal).
+- `VectorField.scale_func(f, k)` / `VectorField.shift_func(f, v)` on a lambda give the composed lambda.
+- `rate_func=squish_rate_func(smooth, a, b)` / `not_quite_there(f, p)` / a lambda is stored as a lambda; `PGroup(p1, p2)` is a group.
+- `ImageMobject(np.uint8([[...]]))` / `np.array([[...]])`: the nested list is stored as the parameter.
+- A scene class `LinearTransformationScene` / `VectorScene` is noted and written back as the base class; its setup and helpers stay Python.

@@ -1,0 +1,110 @@
+{
+    "version": 3,
+    "cmakeMinimumRequired": {
+        "major": 3,
+        "minor": 21,
+        "patch": 0
+    },
+    "configurePresets": [
+        {
+            "name": "windows",
+            "displayName": "Windows (MSVC + vcpkg)",
+            "description": "Visual Studio 2026 Build Tools, x64. Cairo/Pango/GLFW are built by vcpkg on the first configure.",
+            "generator": "Visual Studio 18 2026",
+            "architecture": "x64",
+            "binaryDir": "${sourceDir}/build",
+            "condition": {
+                "type": "equals",
+                "lhs": "${hostSystemName}",
+                "rhs": "Windows"
+            }
+        },
+        {
+            "name": "unix",
+            "displayName": "macOS / Linux (Release)",
+            "description": "Clang or GCC. Cairo/Pango/GLFW come from Homebrew or the distribution's packages (pkg-config).",
+            "binaryDir": "${sourceDir}/build",
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "Release"
+            },
+            "condition": {
+                "type": "notEquals",
+                "lhs": "${hostSystemName}",
+                "rhs": "Windows"
+            }
+        },
+        {
+            "name": "unix-debug",
+            "displayName": "macOS / Linux (Debug)",
+            "description": "The same with debug information, in build-debug/ (used by the Debug entries in .vscode/launch.json).",
+            "binaryDir": "${sourceDir}/build-debug",
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "Debug"
+            },
+            "condition": {
+                "type": "notEquals",
+                "lhs": "${hostSystemName}",
+                "rhs": "Windows"
+            }
+        },
+        {
+            "name": "GCC 13.1.0 x86_64-w64-mingw32",
+            "displayName": "GCC 13.1.0 x86_64-w64-mingw32",
+            "description": "Using compilers: C = C:\\Qt\\Tools\\mingw1310_64\\bin\\gcc.exe, CXX = C:\\Qt\\Tools\\mingw1310_64\\bin\\g++.exe",
+            "generator": "MinGW Makefiles",
+            "binaryDir": "${sourceDir}/out/build/${presetName}",
+            "condition": {
+                "type": "equals",
+                "lhs": "${hostSystemName}",
+                "rhs": "Windows"
+            },
+            "cacheVariables": {
+                "CMAKE_INSTALL_PREFIX": "${sourceDir}/out/install/${presetName}",
+                "CMAKE_C_COMPILER": "C:/Qt/Tools/mingw1310_64/bin/gcc.exe",
+                "CMAKE_CXX_COMPILER": "C:/Qt/Tools/mingw1310_64/bin/g++.exe",
+                "CMAKE_BUILD_TYPE": "Debug"
+            }
+        }
+    ],
+    "buildPresets": [
+        {
+            "name": "release",
+            "displayName": "Release",
+            "configurePreset": "windows",
+            "configuration": "Release"
+        },
+        {
+            "name": "debug",
+            "displayName": "Debug",
+            "configurePreset": "windows",
+            "configuration": "Debug"
+        },
+        {
+            "name": "unix",
+            "displayName": "Release",
+            "configurePreset": "unix"
+        },
+        {
+            "name": "unix-debug",
+            "displayName": "Debug",
+            "configurePreset": "unix-debug"
+        }
+    ],
+    "testPresets": [
+        {
+            "name": "release",
+            "configurePreset": "windows",
+            "configuration": "Release",
+            "output": {
+                "outputOnFailure": true
+            }
+        },
+        {
+            "name": "unix",
+            "configurePreset": "unix",
+            "output": {
+                "outputOnFailure": true
+            }
+        }
+    ]
+}

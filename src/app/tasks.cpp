@@ -1,0 +1,543 @@
+#include "tasks.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <filesystem>
+#include <map>
+#include <vector>
+
+#include "model/manim_api.h"
+
+#ifdef _WIN32
+#define popen _popen
+#define pclose _pclose
+#endif
+
+namespace fs = std::filesystem;
+
+namespace mc {
+
+std::string shell_quote(const std::string& s) {
+#ifdef _WIN32
+    return "\"" + s + "\"";
+#else
+    std::string o = "'";
+    for (char c : s) { if (c == '\'') o += "'\\''"; else o += c; }
+    return o + "'";
+#endif
+}
+
+void prepare_environment(const std::string& executable_dir) {
+#ifdef __APPLE__
+    std::error_code ec;
+    fs::path exe(executable_dir);
+    std::string path = std::getenv("PATH") ? std::getenv("PATH") : "";
+    auto listed = [&](const std::string& dir) { return (":" + path + ":").find(":" + dir + ":") != std::string::npos; };
+    // the ffmpeg that comes inside the application goes first, the system's places for the rest last
+    if (fs::exists(exe / "ffmpeg", ec) && !listed(exe.string())) path = exe.string() + (path.empty() ? "" : ":") + path;
+    for (const char* dir : {"/opt/homebrew/bin", "/usr/local/bin", "/Library/TeX/texbin"})
+        if (!listed(dir) && fs::is_directory(dir, ec)) path += (path.empty() ? "" : ":") + std::string(dir);
+    setenv("PATH", path.c_str(), 1);
+
+    const std::string tail = ".app/Contents/MacOS";
+    std::string e = exe.lexically_normal().string();
+    while (!e.empty() && e.back() == '/') e.pop_back();
+    bool in_app = e.size() >= tail.size() && e.compare(e.size() - tail.size(), tail.size(), tail) == 0;
+    const char* home = std::getenv("HOME");
+    if (in_app && home && *home && fs::current_path(ec) == fs::path("/")) {  // (started from a terminal: stays where it was started)
+        fs::path work = fs::path(home) / "ManimCpp";
+        bool fresh = !fs::exists(work, ec);
+        fs::create_directories(work, ec);
+        if (fresh) fs::copy(exe / ".." / "Resources" / "examples", work / "examples", fs::copy_options::recursive, ec);
+        fs::current_path(work, ec);
+    }
+#else
+    (void)executable_dir;
+#endif
+}
+
+std::string tools_dir() {
+    auto api = find_data_file("manim_api.json");
+    fs::path p = fs::path(api).parent_path().parent_path() / "tools";
+    return p.string();
+}
+
+bool export_frame_png(const Project& p, double t, const std::string& out, int w, int h, const EvalOptions& opt) {
+    auto cam = p.camera(w, h);
+    Frame f(cam.pixel_width, cam.pixel_height);
+    Scene s = evaluate(p, t, nullptr, opt);
+    cam.view = s.camera;
+    render_mobjects(f, s.mobjects, cam);
+    return f.write_png(out);
+}
+
+// ------------------------------------------------------------------ layers of the fast render
+LayerPlan LayerPlanner::plan(const std::vector<MobPtr>& mobjects, const CameraConfig& cam) {
+    auto entries = draw_entries(mobjects, cam);
+    if (entries.empty()) { kept_.clear(); last_.clear(); rest_run_ = 0; return {}; }
+    auto mix = [](uint64_t h, uint64_t w) { h = (h ^ w) * 0xFF51AFD7ED558CCDull; return h ^ (h >> 29); };
+    auto bits = [](double v) { uint64_t w; std::memcpy(&w, &v, 8); return w; };
+    std::vector<uint64_t> now;
+    now.reserve(entries.size() + 1);
+    {   // what the camera does to every entry
+        uint64_t c = mix(cam.pixel_width, cam.pixel_height);
+        for (double v : {cam.frame_height, cam.background.r, cam.background.g, cam.background.b, cam.background.a, cam.frame_center.x,
+                         cam.frame_center.y, cam.frame_center.z, cam.view.moving ? 1.0 : 0.0, cam.view.moving_center.x, cam.view.moving_center.y,
+                         cam.view.moving_center.z, cam.view.moving_width, cam.view.moving_height})
+            c = mix(c, bits(v));
+        now.push_back(c);
+    }
+    for (auto& e : entries) now.push_back(e.look);
+    auto same = [&](const std::vector<uint64_t>& other) {
+        size_t i = 0;
+        while (i < other.size() && i < now.size() && other[i] == now[i]) ++i;
+        return i;
+    };
+    std::vector<uint64_t> work(entries.size() + 2, 0);  // work[k]: of the first k fingerprints (the camera's is none)
+    for (size_t i = 0; i < entries.size(); ++i) work[i + 2] = work[i + 1] + entries[i].weight;
+    const uint64_t kWorth = 200;  // points: below this a picture is not worth keeping (or changing)
+    size_t rested = same(last_);
+    if (!kept_.empty() && same(kept_) == kept_.size()) {
+        // more has come to rest since: it joins the picture when it has stayed for some frames
+        if (rested > kept_.size() && work[rested] - work[kept_.size()] >= kWorth) {
+            rest_min_ = rest_run_ ? std::min(rest_min_, rested) : rested;
+            if (++rest_run_ >= 6) { kept_.assign(now.begin(), now.begin() + rest_min_); rest_run_ = 0; }
+        } else rest_run_ = 0;
+    } else {  // the picture no longer holds: what is as in the frame before is the new one
+        kept_.assign(now.begin(), now.begin() + rested);
+        rest_run_ = 0;
+    }
+    last_ = now;
+    if (kept_.size() < 2 || work[kept_.size()] < kWorth || work[kept_.size()] * 20 < work.back()) return {};
+    LayerPlan p;
+    p.count = kept_.size() - 1;
+    p.key = 0x2545F4914F6CDD1Dull;
+    for (uint64_t h : kept_) p.key = mix(p.key, h);
+    return p;
+}
+
+void LayerStore::draw(Frame& frame, const std::vector<MobPtr>& mobjects, const CameraConfig& cam, const LayerPlan& plan) {
+    if (plan.count == 0) { render_mobjects(frame, mobjects, cam); return; }
+    std::shared_ptr<Picture> pic;
+    {
+        std::lock_guard<std::mutex> l(mu_);
+        auto& slot = pictures_[plan.key];
+        if (!slot) slot = std::make_shared<Picture>();
+        pic = slot;
+        pic->used = ++clock_;
+        while (pictures_.size() > 4) {  // (frames are drawn a little out of order: the last few pictures are still asked for)
+            auto oldest = pictures_.begin();
+            for (auto it = pictures_.begin(); it != pictures_.end(); ++it) if (it->second->used < oldest->second->used) oldest = it;
+            pictures_.erase(oldest);
+        }
+    }
+    const size_t bytes = (size_t)frame.stride() * frame.height();
+    {
+        std::lock_guard<std::mutex> l(pic->mu);
+        if (!pic->ready || pic->pixels.size() != bytes) {
+            render_layer(frame, mobjects, cam, 0, plan.count, nullptr);
+            pic->pixels.assign(frame.data(), frame.data() + bytes);
+            pic->ready = true;
+        }
+    }
+    render_layer(frame, mobjects, cam, plan.count, (size_t)-1, pic->pixels.data());
+}
+
+// ------------------------------------------------------------------ shell helpers
+FILE* open_pipe(const std::string& command, const char* mode) {
+#ifdef _WIN32
+    // cmd.exe strips the first and the last quote of a command line that starts with a quote,
+    // which breaks `"C:\path\ffmpeg.exe" ... "out file.mp4"`. An outer pair of quotes prevents that.
+    return _popen(("\"" + command + "\"").c_str(), mode);
+#else
+    return popen(command.c_str(), mode[0] == 'w' ? "w" : "r");
+#endif
+}
+int close_pipe(FILE* f) { return pclose(f); }
+
+int run_quiet(const std::string& command) {
+#ifdef _WIN32
+    return std::system(("\"" + command + " >NUL 2>&1\"").c_str());
+#else
+    return std::system((command + " >/dev/null 2>&1").c_str());
+#endif
+}
+
+void startup_mark(const char* what) {
+    static const bool on = [] { const char* e = std::getenv("MANIMCPP_STARTUP"); return e && *e && *e != '0'; }();
+    if (!on) return;
+    static const auto t0 = std::chrono::steady_clock::now();
+    static auto last = t0;
+    auto now = std::chrono::steady_clock::now();
+    std::fprintf(stderr, "startup %7.1f ms (+%6.1f)  %s\n", std::chrono::duration<double, std::milli>(now - t0).count(),
+                 std::chrono::duration<double, std::milli>(now - last).count(), what);
+    last = now;
+}
+
+// ------------------------------------------------------------------ video encoder (GPU when there is one)
+namespace {
+struct Encoder { const char* name; const char* args; const char* pix_fmt; };
+// Quality settings are roughly equivalent to libx264 -crf 18.
+const Encoder kCpuEncoder = {"libx264", "-preset veryfast -crf 18", "yuv420p"};
+const Encoder kHardwareEncoders[] = {
+    {"h264_nvenc", "-preset p5 -rc vbr -cq 19 -b:v 0", "yuv420p"},       // NVIDIA
+    {"h264_qsv", "-preset medium -global_quality 19", "nv12"},            // Intel (Arc, Iris, UHD)
+    {"h264_amf", "-quality quality -rc cqp -qp_i 18 -qp_p 20", "nv12"},   // AMD
+    {"h264_videotoolbox", "-q:v 65", "yuv420p"},                          // Apple
+};
+
+const Encoder* hardware_encoder(const std::string& name) {
+    for (auto& e : kHardwareEncoders) if (name == e.name) return &e;
+    return nullptr;
+}
+
+std::string encoder_flags(const std::string& name) {
+    if (name == kCpuEncoder.name) return std::string("-c:v libx264 ") + kCpuEncoder.args + " -pix_fmt " + kCpuEncoder.pix_fmt;
+    if (auto* e = hardware_encoder(name)) return "-c:v " + name + " " + e->args + " -pix_fmt " + e->pix_fmt;
+    return "-c:v " + name + " -pix_fmt yuv420p";  // user-chosen encoder, ffmpeg defaults
+}
+
+// Encodes a few frames with every hardware encoder; the first one that works wins. Having the
+// encoder compiled into ffmpeg is not enough, the matching GPU and driver must be there too.
+std::string probe_hardware_encoder(const std::string& ffmpeg) {
+    for (auto& e : kHardwareEncoders) {
+        std::string cmd = shell_quote(ffmpeg) + " -hide_banner -loglevel error -f lavfi -i color=c=black:s=640x360:r=30"
+                          " -frames:v 5 " + encoder_flags(e.name) + " -f null -";
+        if (run_quiet(cmd) == 0) return e.name;
+    }
+    return "";
+}
+}  // namespace
+
+std::string pick_video_encoder(const Settings& st) {
+    if (st.encoder == "cpu" || st.encoder == kCpuEncoder.name) return kCpuEncoder.name;
+    if (!st.encoder.empty() && st.encoder != "auto" && st.encoder != "gpu") return st.encoder;
+    static std::mutex mu;
+    static std::map<std::string, std::string> cache;  // ffmpeg path -> hardware encoder ("" = none)
+    std::lock_guard<std::mutex> lock(mu);
+    auto it = cache.find(st.ffmpeg);
+    if (it == cache.end()) it = cache.emplace(st.ffmpeg, probe_hardware_encoder(st.ffmpeg)).first;
+    return it->second.empty() ? kCpuEncoder.name : it->second;
+}
+
+// ------------------------------------------------------------------ video export
+// BGRA -> planar YUV 4:2:0 (BT.601 limited range, what ffmpeg's own conversion produces by
+// default). Done here, in the render threads, because ffmpeg converts on a single core and the
+// pipe then carries 1.5 instead of 4 bytes per pixel. Width and height must be even.
+//
+// This is the largest single cost of a 4K render, so the two inner loops are kept in the form that
+// MSVC, Clang and GCC all turn into SIMD code (SSE / NEON): one plain loop per output row, each
+// writing to its own array, nothing else in the body. Twice as fast as one loop that does both.
+static void luma_row(const uint8_t* p, int w, uint8_t* out) {
+    for (int x = 0; x < w; ++x)
+        out[x] = (uint8_t)(((66 * p[4 * x + 2] + 129 * p[4 * x + 1] + 25 * p[4 * x] + 128) >> 8) + 16);
+}
+
+// One row of U and of V from two rows of pixels: the colour is the average of each 2x2 block.
+static void chroma_row(const uint8_t* r0, const uint8_t* r1, int half, uint8_t* u, uint8_t* v) {
+    for (int x = 0; x < half; ++x) {
+        int b = (r0[8 * x] + r0[8 * x + 4] + r1[8 * x] + r1[8 * x + 4] + 2) >> 2;
+        int g = (r0[8 * x + 1] + r0[8 * x + 5] + r1[8 * x + 1] + r1[8 * x + 5] + 2) >> 2;
+        int r = (r0[8 * x + 2] + r0[8 * x + 6] + r1[8 * x + 2] + r1[8 * x + 6] + 2) >> 2;
+        u[x] = (uint8_t)(((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128);
+        v[x] = (uint8_t)(((112 * r - 94 * g - 18 * b + 128) >> 8) + 128);
+    }
+}
+
+static void bgra_to_yuv420(const uint8_t* src, int stride, int w, int h, uint8_t* dst) {
+    uint8_t* yp = dst;
+    uint8_t* up = dst + (size_t)w * h;
+    uint8_t* vp = up + (size_t)(w / 2) * (h / 2);
+    for (int y = 0; y < h; y += 2) {
+        const uint8_t* r0 = src + (size_t)y * stride;
+        const uint8_t* r1 = r0 + stride;
+        luma_row(r0, w, yp + (size_t)y * w);
+        luma_row(r1, w, yp + (size_t)(y + 1) * w);
+        chroma_row(r0, r1, w / 2, up + (size_t)(y / 2) * (w / 2), vp + (size_t)(y / 2) * (w / 2));
+    }
+}
+
+// Frames are independent (the scene is rebuilt from the project for each time), so they are
+// rasterised on all CPU cores and handed to ffmpeg in order.
+//
+// fast: the timeline is played ONCE, on one thread, which hands a copy of the scene to the other threads for every frame
+// (EvalOptions::each_picture). A scene with updaters is otherwise replayed from the start for each of its frames.
+static bool export_video_with(const Project& p, const std::string& out, const Settings& st, const std::string& encoder,
+                              const std::function<bool(double)>& on_progress, std::string* err, bool fast) {
+    EvalInfo info;
+    EvalOptions info_opt;
+    info_opt.no_traces = fast;  // (a TracedPath is evaluated once per frame it has traced: only the times are needed here)
+    evaluate(p, 1e18, &info, info_opt);
+    double total = std::max(info.total, 1.0 / p.fps);
+    int frames = std::max(1, (int)std::ceil(total * p.fps));
+    // Manim's frames: every step has its own whole number of frames (a play ceil(run_time * fps), a static wait int(duration * fps))
+    // and the next one starts on a frame boundary; the times are those of the continuous axis from the start of the step.
+    std::vector<double> frame_time;
+    if (info.step_frames.size() == info.step_start.size()) {
+        for (size_t k = 0; k < info.step_frames.size(); ++k)
+            for (int j = 0; j < info.step_frames[k]; ++j) frame_time.push_back(info.step_start[k] + j / (double)p.fps);
+        if (!frame_time.empty()) frames = (int)frame_time.size();
+    }
+    auto cam = p.camera();
+    int w = cam.pixel_width & ~1, h = cam.pixel_height & ~1;
+    cam.pixel_width = w; cam.pixel_height = h;
+    if (!fs::path(out).parent_path().empty()) fs::create_directories(fs::path(out).parent_path());
+    std::string cmd = shell_quote(st.ffmpeg) + " -y -loglevel error -f rawvideo -pix_fmt yuv420p -s " + std::to_string(w) + "x" +
+                      std::to_string(h) + " -r " + std::to_string(p.fps) + " -i - " + encoder_flags(encoder) + " " +
+                      shell_quote(out);
+    FILE* pipe = open_pipe(cmd, "wb");
+    if (!pipe) { if (err) *err = "could not start ffmpeg (" + st.ffmpeg + ")"; return false; }
+    std::setvbuf(pipe, nullptr, _IOFBF, 1 << 20);  // large writes: the default pipe buffer is tiny
+
+    int n_threads = st.threads > 0 ? st.threads : (int)std::max(1u, std::thread::hardware_concurrency());
+    n_threads = std::min(n_threads, frames);
+    const int window = n_threads * 2;  // finished frames waiting for the writer, bounds memory use
+    const size_t frame_bytes = (size_t)w * h * 3 / 2;  // YUV 4:2:0
+
+    if (fast) {
+        struct Work { int seq; Scene scene; int repeat; LayerPlan layers; };
+        LayerPlanner planner;
+        LayerStore store;
+        struct Stop {};
+        std::mutex mu;
+        std::condition_variable cv_work, cv_ready, cv_space;
+        std::deque<Work> work;
+        std::map<int, std::pair<std::vector<uint8_t>, int>> ready;  // seq -> pixels, how many frames show them
+        std::vector<std::vector<uint8_t>> spare;
+        int produced = 0, next_write = 0;
+        bool finished = false, stop = false;
+        std::string failure;
+        auto fail = [&](const std::string& what) {
+            std::lock_guard<std::mutex> l(mu);
+            if (failure.empty()) failure = what;
+            stop = true;
+        };
+        std::thread producer([&] {
+            try {
+                EvalOptions o;
+                o.each_picture = [&](double, Scene& s, int repeat, const EvalInfo&) {
+                    CameraConfig view = cam;
+                    view.view = s.camera;
+                    LayerPlan layers = planner.plan(s.mobjects, view);
+                    std::unique_lock<std::mutex> l(mu);
+                    cv_space.wait(l, [&] { return stop || produced < next_write + window; });
+                    if (stop) throw Stop();
+                    work.push_back(Work{produced++, std::move(s), repeat, layers});
+                    l.unlock();
+                    cv_work.notify_one();
+                };
+                EvalInfo scratch;
+                evaluate(p, 1e18, &scratch, o);
+            } catch (Stop&) {
+            } catch (std::exception& e) { fail(e.what());
+            } catch (...) { fail("render stopped"); }
+            { std::lock_guard<std::mutex> l(mu); finished = true; }
+            cv_work.notify_all();
+            cv_ready.notify_all();
+        });
+        auto worker = [&] {
+            try {
+                Frame f(w, h);
+                for (;;) {
+                    std::unique_lock<std::mutex> l(mu);
+                    cv_work.wait(l, [&] { return stop || finished || !work.empty(); });
+                    if (stop || work.empty()) return;
+                    Work job = std::move(work.front());
+                    work.pop_front();
+                    std::vector<uint8_t> buf;
+                    if (!spare.empty()) { buf = std::move(spare.back()); spare.pop_back(); }
+                    l.unlock();
+                    buf.resize(frame_bytes);
+                    CameraConfig view = cam;
+                    view.view = job.scene.camera;
+                    store.draw(f, job.scene.mobjects, view, job.layers);
+                    bgra_to_yuv420(f.data(), f.stride(), w, h, buf.data());
+                    l.lock();
+                    ready.emplace(job.seq, std::make_pair(std::move(buf), job.repeat));
+                    l.unlock();
+                    cv_ready.notify_all();
+                }
+            } catch (std::exception& e) {
+                fail(e.what());
+                cv_ready.notify_all(); cv_space.notify_all(); cv_work.notify_all();
+            }
+        };
+        std::vector<std::thread> pool;
+        for (int k = 0; k < n_threads; ++k) pool.emplace_back(worker);
+        int written = 0;
+        for (int seq = 0;; ++seq) {
+            std::pair<std::vector<uint8_t>, int> item;
+            {
+                std::unique_lock<std::mutex> l(mu);
+                cv_ready.wait(l, [&] { return stop || ready.count(seq) || (finished && seq >= produced); });
+                if (stop || !ready.count(seq)) break;
+                item = std::move(ready[seq]);
+                ready.erase(seq);
+            }
+            bool ok = true;
+            for (int k = 0; k < item.second && ok; ++k) ok = fwrite(item.first.data(), 1, frame_bytes, pipe) == frame_bytes;
+            written += item.second;
+            {
+                std::lock_guard<std::mutex> l(mu);
+                next_write = seq + 1;
+                spare.push_back(std::move(item.first));
+            }
+            cv_space.notify_all();
+            if (!ok) { fail("ffmpeg stopped accepting frames (encoder " + encoder + ")"); break; }
+            if (on_progress && !on_progress(std::min(1.0, written / (double)frames))) { fail("cancelled"); break; }
+        }
+        { std::lock_guard<std::mutex> l(mu); stop = true; }
+        cv_space.notify_all(); cv_work.notify_all(); cv_ready.notify_all();
+        producer.join();
+        for (auto& th : pool) th.join();
+        int rc = close_pipe(pipe);
+        if (!failure.empty()) { if (err) *err = failure; return false; }
+        if (rc != 0) { if (err) *err = "ffmpeg exited with code " + std::to_string(rc) + " (encoder " + encoder + ")"; return false; }
+        return true;
+    }
+
+    std::mutex mu;
+    std::condition_variable cv_ready, cv_space;
+    std::map<int, std::vector<uint8_t>> ready;
+    std::vector<std::vector<uint8_t>> spare;  // recycled buffers
+    int next_write = 0;
+    std::atomic<int> next_frame{0};
+    bool stop = false;
+    std::string worker_error;
+
+    auto worker = [&] {
+        try {
+            Frame f(w, h);
+            for (;;) {
+                int i = next_frame++;
+                if (i >= frames) return;
+                std::vector<uint8_t> buf;
+                {
+                    std::unique_lock<std::mutex> l(mu);
+                    cv_space.wait(l, [&] { return stop || i < next_write + window; });
+                    if (stop) return;
+                    if (!spare.empty()) { buf = std::move(spare.back()); spare.pop_back(); }
+                }
+                buf.resize(frame_bytes);
+                double t = !frame_time.empty() ? std::min(total, frame_time[i]) : std::min(total, i / (double)p.fps);
+                Scene s = evaluate(p, t);
+                CameraConfig view = cam;
+                view.view = s.camera;
+                render_mobjects(f, s.mobjects, view);
+                bgra_to_yuv420(f.data(), f.stride(), w, h, buf.data());
+                {
+                    std::lock_guard<std::mutex> l(mu);
+                    ready.emplace(i, std::move(buf));
+                }
+                cv_ready.notify_all();
+            }
+        } catch (std::exception& e) {
+            std::lock_guard<std::mutex> l(mu);
+            if (worker_error.empty()) worker_error = e.what();
+            stop = true;
+            cv_ready.notify_all();
+            cv_space.notify_all();
+        }
+    };
+    std::vector<std::thread> pool;
+    for (int k = 0; k < n_threads; ++k) pool.emplace_back(worker);
+
+    std::string failure;
+    for (int i = 0; i < frames && failure.empty(); ++i) {
+        std::vector<uint8_t> buf;
+        {
+            std::unique_lock<std::mutex> l(mu);
+            cv_ready.wait(l, [&] { return stop || ready.count(i); });
+            if (!ready.count(i)) { failure = worker_error.empty() ? "render stopped" : worker_error; break; }
+            buf = std::move(ready[i]);
+            ready.erase(i);
+        }
+        bool written = fwrite(buf.data(), 1, frame_bytes, pipe) == frame_bytes;
+        {
+            std::lock_guard<std::mutex> l(mu);
+            next_write = i + 1;
+            spare.push_back(std::move(buf));
+        }
+        cv_space.notify_all();
+        if (!written) failure = "ffmpeg stopped accepting frames (encoder " + encoder + ")";
+        else if (on_progress && !on_progress((i + 1) / (double)frames)) failure = "cancelled";
+    }
+    {
+        std::lock_guard<std::mutex> l(mu);
+        stop = true;
+    }
+    cv_space.notify_all();
+    cv_ready.notify_all();
+    for (auto& th : pool) th.join();
+    int rc = close_pipe(pipe);
+    if (!failure.empty()) { if (err) *err = failure; return false; }
+    if (rc != 0) { if (err) *err = "ffmpeg exited with code " + std::to_string(rc) + " (encoder " + encoder + ")"; return false; }
+    return true;
+}
+
+bool export_video(const Project& p, const std::string& out, const Settings& st,
+                  const std::function<bool(double)>& on_progress, std::string* err, bool fast) {
+    std::string encoder = pick_video_encoder(st);
+    std::string e;
+    if (export_video_with(p, out, st, encoder, on_progress, &e, fast)) return true;
+    // A hardware encoder picked automatically can still refuse a job (resolution limits, a busy
+    // GPU, a driver update). Fall back to the CPU encoder instead of failing the render.
+    bool automatic = st.encoder.empty() || st.encoder == "auto" || st.encoder == "gpu";
+    if (automatic && e != "cancelled" && encoder != kCpuEncoder.name) {
+        if (export_video_with(p, out, st, kCpuEncoder.name, on_progress, &e, fast)) return true;
+    }
+    if (err) *err = e;
+    return false;
+}
+
+// ------------------------------------------------------------------ BackgroundJob
+BackgroundJob::~BackgroundJob() {
+    if (th_.joinable()) th_.join();
+}
+std::string BackgroundJob::title() const { std::lock_guard<std::mutex> l(mu_); return title_; }
+std::string BackgroundJob::log() const { std::lock_guard<std::mutex> l(mu_); return log_; }
+void BackgroundJob::append(const std::string& s) {
+    std::lock_guard<std::mutex> l(mu_);
+    log_ += s;
+    if (log_.size() > 200000) log_.erase(0, log_.size() - 150000);
+}
+
+bool BackgroundJob::start_fn(const std::string& title, std::function<int(BackgroundJob&)> fn) {
+    if (running_) return false;
+    if (th_.joinable()) th_.join();
+    {
+        std::lock_guard<std::mutex> l(mu_);
+        title_ = title;
+        log_.clear();
+    }
+    cancel_ = false;
+    progress_ = 0;
+    running_ = true;
+    th_ = std::thread([this, fn] {
+        exit_code_ = fn(*this);
+        running_ = false;
+    });
+    return true;
+}
+
+bool BackgroundJob::start(const std::string& title, const std::string& command, std::function<void(int)> on_done) {
+    return start_fn(title, [command, on_done](BackgroundJob& job) {
+        job.append("$ " + command + "\n");
+        FILE* pipe = open_pipe(command + " 2>&1", "r");
+        if (!pipe) { job.append("failed to start\n"); return -1; }
+        char buf[512];
+        while (fgets(buf, sizeof buf, pipe)) job.append(buf);
+        int rc = close_pipe(pipe);
+        job.append(rc == 0 ? "\n[done]\n" : "\n[exit code " + std::to_string(rc) + "]\n");
+        if (on_done) on_done(rc);
+        return rc;
+    });
+}
+
+}  // namespace mc

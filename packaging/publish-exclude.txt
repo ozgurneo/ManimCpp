@@ -1,0 +1,3 @@
+# What packaging/publish.py leaves out of the public repository: one path per line, a folder or a single file,
+# relative to the top of the project. Everything else that is committed here is published.
+private/

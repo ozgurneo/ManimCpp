@@ -1,0 +1,7954 @@
+#include "registry.h"
+#include <cstring>
+
+#include <algorithm>
+#include <cctype>
+#include <cstdio>
+#include <fstream>
+#include <cmath>
+#include <map>
+#include <mutex>
+#include <optional>
+#include <unordered_map>
+#include <regex>
+#include <random>
+#include <set>
+#include <sstream>
+
+#include "core/expr.h"
+#include "core/geometry.h"
+#include "core/graphing.h"
+#include "core/three_d.h"
+#include "core/svg.h"
+#include "core/tex.h"
+#include "manim_api.h"
+#include "project.h"
+
+namespace mc {
+
+json ParamReader::null_ = nullptr;
+
+const char* pk_name(PK k) {
+    switch (k) {
+        case PK::Float: return "float"; case PK::Int: return "int"; case PK::Bool: return "bool";
+        case PK::String: return "string"; case PK::Color: return "color"; case PK::Vec3: return "vec3";
+        case PK::FloatList: return "float_list"; case PK::PointList: return "point_list";
+        case PK::RateFunc: return "rate_func"; case PK::Mobject: return "mobject";
+        case PK::MobjectList: return "mobject_list"; case PK::StringList: return "string_list";
+        case PK::Enum: return "enum"; case PK::Python: return "python";
+    }
+    return "?";
+}
+
+PK pk_from_api_kind(const std::string& k) {
+    static const std::map<std::string, PK> m = {
+        {"float", PK::Float}, {"int", PK::Int}, {"bool", PK::Bool}, {"string", PK::String}, {"color", PK::Color},
+        {"vec3", PK::Vec3}, {"float_list", PK::FloatList}, {"point_list", PK::PointList}, {"rate_func", PK::RateFunc},
+        {"mobject", PK::Mobject}, {"mobject_list", PK::MobjectList}, {"string_list", PK::StringList}};
+    auto it = m.find(k);
+    return it == m.end() ? PK::Python : it->second;
+}
+
+// ------------------------------------------------------------------ ParamReader
+static thread_local BuildCtx* t_live_ctx = nullptr;
+// axes.c2p(u, v, w), line.n2p(x) inside a lambda (Surface(lambda u, v: axes.c2p(u, v, f(u, v))))
+static bool live_external(const std::string& name, const std::vector<ExprValue>& args, ExprValue& out) {
+    size_t dot = name.rfind('.');
+    if (!t_live_ctx || dot == std::string::npos || args.empty()) return false;
+    std::string method = name.substr(dot + 1);
+    auto owner = t_live_ctx->lookup(name.substr(0, dot));
+    if (!owner) return false;
+    auto num = [&](size_t i) { return i < args.size() ? args[i].v.x : 0.0; };
+    out = ExprValue();
+    out.is_vec = true;
+    if (method == "c2p" || method == "coords_to_point") {
+        if (args.size() == 1 && args[0].is_vec) out.v = coords_to_point(*owner, args[0].v.x, args[0].v.y, args[0].v.z);
+        else out.v = coords_to_point(*owner, num(0), args.size() > 1 ? num(1) : std::nan(""), args.size() > 2 ? num(2) : std::nan(""));
+    } else if (method == "n2p" || method == "number_to_point") {
+        if (owner->type_name == "ComplexPlane") out.v = coords_to_point(*owner, args[0].v.x, args[0].is_complex ? args[0].v.y : 0);  // z.real, z.imag
+        else out.v = number_to_point(*owner, num(0));
+    }
+    else if (method == "p2c" || method == "point_to_coords") { if (!args[0].is_vec) return false; out.v = point_to_coords(*owner, args[0].v); }
+    else return false;
+    return true;
+}
+LiveScope::LiveScope(BuildCtx* ctx) : prev_(t_live_ctx) { t_live_ctx = ctx; set_expr_external(live_external); }
+LiveScope::~LiveScope() { t_live_ctx = prev_; }
+
+static bool is_live_item(const json& v) { return v.is_object() && v.contains("py") && v["py"].is_string(); }
+bool is_live_value(const json& v) {
+    if (is_live_item(v)) return true;
+    if (v.is_array()) for (auto& x : v) if (is_live_item(x)) return true;
+    return false;
+}
+
+static std::string live_values(const std::string& text, BuildCtx& ctx, const VMobject* self, const std::string& self_name);
+
+static json live_item(const json& v, bool vector) {
+    if (!is_live_item(v)) return v;
+    std::string expr = v["py"].get<std::string>();
+    if (!t_live_ctx) throw std::runtime_error(expr + " can only be evaluated in a scene");
+    json out;
+    if (!python_value(live_values(expr, *t_live_ctx, nullptr, ""), vector, out)) throw std::runtime_error("cannot evaluate " + expr);
+    return out;
+}
+
+const json& ParamReader::raw(const std::string& n) const {
+    if (v_.is_object()) {
+        auto it = v_.find(n);
+        if (it != v_.end() && !it->is_null()) {
+            if (!is_live_value(*it)) return *it;
+            auto cached = live_.find(n);
+            if (cached != live_.end()) return cached->second;
+            PK kind = PK::Float;
+            for (auto& d : defs_) if (d.name == n) kind = d.kind;
+            json value;
+            if (kind == PK::FloatList && !it->is_array()) {  // np.linspace(...), 2 * np.abs(np.cos(PI * d / x)), ...
+                std::string expr = (*it)["py"].get<std::string>(), why;
+                std::vector<double> numbers;
+                if (!array_value(t_live_ctx ? live_values(expr, *t_live_ctx, nullptr, "") : expr, numbers, &why))
+                    throw std::runtime_error("cannot evaluate " + (expr.size() > 80 ? expr.substr(0, 80) + "..." : expr) + " (" + why + ")");
+                value = numbers;
+            } else if (it->is_array()) {
+                value = json::array();
+                for (auto& x : *it) {
+                    if (kind == PK::PointList && is_live_item(x) && x["py"].get<std::string>().rfind("*", 0) == 0) {  // Polygon(*sq.get_vertices()): the points themselves
+                        std::string expr = x["py"].get<std::string>().substr(1);
+                        if (!t_live_ctx) throw std::runtime_error(expr + " can only be evaluated in a scene");
+                        std::string text = live_values(expr, *t_live_ctx, nullptr, "");  // "[np.array([1, 1, 0]), np.array([-1, 1, 0])]"
+                        size_t lo = text.find_first_not_of(" ["), hi = text.find_last_not_of(" ]");
+                        if (text.empty() || text[text.find_first_not_of(' ')] != '[' || lo == std::string::npos) throw std::runtime_error("cannot evaluate *" + expr);
+                        std::string cur;
+                        int depth = 0;
+                        auto flush = [&]() {
+                            json q;
+                            if (cur.find_first_not_of(' ') != std::string::npos) {
+                                if (!python_value(cur, true, q)) throw std::runtime_error("cannot evaluate *" + expr);
+                                value.push_back(q);
+                            }
+                            cur.clear();
+                        };
+                        for (size_t k = lo; k <= hi; ++k) {
+                            char c = text[k];
+                            if (c == '(' || c == '[') ++depth;
+                            else if (c == ')' || c == ']') --depth;
+                            if (c == ',' && depth == 0) flush(); else cur += c;
+                        }
+                        flush();
+                    } else value.push_back(live_item(x, kind == PK::PointList));
+                }
+            } else if (kind == PK::Color) {  // other.get_color(): the colour it has when this is built
+                std::string expr = (*it)["py"].get<std::string>(), text = t_live_ctx ? live_values(expr, *t_live_ctx, nullptr, "") : expr;
+                size_t a = text.find_first_not_of(" \"'"), b = text.find_last_not_of(" \"'");
+                if (a == std::string::npos || text.find('(') != std::string::npos) throw std::runtime_error("cannot evaluate the colour " + expr);
+                value = text.substr(a, b - a + 1);
+            } else value = live_item(*it, kind == PK::Vec3 || kind == PK::Mobject || kind == PK::PointList);
+            return live_.emplace(n, std::move(value)).first->second;
+        }
+    }
+    for (auto& d : defs_) if (d.name == n) return d.def;
+    return null_;
+}
+bool ParamReader::is_set(const std::string& n) const { return !raw(n).is_null(); }
+double ParamReader::f(const std::string& n, double fb) const { auto& r = raw(n); return r.is_number() ? r.get<double>() : fb; }
+std::pair<double, double> ParamReader::pair(const std::string& n, double fb) const {
+    auto& r = raw(n);
+    if (r.is_array() && r.size() >= 2 && r[0].is_number() && r[1].is_number()) return {r[0].get<double>(), r[1].get<double>()};
+    double x = f(n, fb);
+    return {x, x};
+}
+int ParamReader::i(const std::string& n, int fb) const { auto& r = raw(n); return r.is_number() ? (int)std::lround(r.get<double>()) : fb; }
+bool ParamReader::b(const std::string& n, bool fb) const { auto& r = raw(n); return r.is_boolean() ? r.get<bool>() : fb; }
+std::string ParamReader::s(const std::string& n, const std::string& fb) const { auto& r = raw(n); return r.is_string() ? r.get<std::string>() : fb; }
+Color ParamReader::color(const std::string& n, const Color& fb) const {
+    auto& r = raw(n);
+    if (r.is_array() && !r.empty() && r[0].is_string()) return parse_color(r[0].get<std::string>());  // a colour list: its first colour
+    return r.is_string() ? parse_color(r.get<std::string>()) : fb;
+}
+std::vector<Color> ParamReader::colors(const std::string& n) const {
+    std::vector<Color> out;
+    auto& r = raw(n);
+    if (r.is_string()) out.push_back(parse_color(r.get<std::string>()));
+    else if (r.is_array()) for (auto& x : r) if (x.is_string()) out.push_back(parse_color(x.get<std::string>()));
+    return out;
+}
+Vec3 ParamReader::vec(const std::string& n, const Vec3& fb) const {
+    auto& r = raw(n);
+    if (!r.is_array() || r.size() < 2) return fb;
+    return {r[0].get<double>(), r[1].get<double>(), r.size() > 2 ? r[2].get<double>() : 0.0};
+}
+std::vector<double> ParamReader::floats(const std::string& n) const {
+    std::vector<double> out;
+    auto& r = raw(n);
+    if (r.is_array()) for (auto& x : r) if (x.is_number()) out.push_back(x.get<double>());
+    return out;
+}
+std::vector<Vec3> ParamReader::points(const std::string& n) const {
+    std::vector<Vec3> out;
+    auto& r = raw(n);
+    if (r.is_array())
+        for (auto& p : r)
+            if (p.is_array() && p.size() >= 2) out.push_back({p[0].get<double>(), p[1].get<double>(), p.size() > 2 ? p[2].get<double>() : 0.0});
+    return out;
+}
+std::vector<std::string> ParamReader::strings(const std::string& n) const {
+    std::vector<std::string> out;
+    auto& r = raw(n);
+    if (r.is_array()) for (auto& x : r) if (x.is_string()) out.push_back(x.get<std::string>());
+    if (r.is_string()) out.push_back(r.get<std::string>());
+    return out;
+}
+
+const ParamDef* MobjectDef::param(const std::string& n) const {
+    for (auto& p : params) if (p.name == n) return &p;
+    return nullptr;
+}
+const ParamDef* AnimationDef::param(const std::string& n) const {
+    for (auto& p : params) if (p.name == n) return &p;
+    return nullptr;
+}
+
+// ------------------------------------------------------------------ param helpers
+static ParamDef P(const std::string& n, PK k, json def, const std::string& help = "") {
+    ParamDef p;
+    p.name = n; p.kind = k; p.def = std::move(def); p.help = help;
+    return p;
+}
+static ParamDef Pf(const std::string& n, json def, double lo = 0, double hi = 0, const std::string& help = "") {
+    auto p = P(n, PK::Float, std::move(def), help); p.vmin = lo; p.vmax = hi; return p;
+}
+static ParamDef Pi(const std::string& n, json def, double lo = 0, double hi = 0) {
+    auto p = P(n, PK::Int, def); p.vmin = lo; p.vmax = hi; return p;
+}
+static ParamDef Pa(const std::string& n, json def, const std::string& help = "") {
+    auto p = P(n, PK::Float, std::move(def), help); p.angle = true; p.vmin = -TAU; p.vmax = TAU; return p;
+}
+static ParamDef Pv(const std::string& n, json def, const std::string& help = "") { return P(n, PK::Vec3, std::move(def), help); }
+static ParamDef Pm(const std::string& n, bool positional = true) {
+    auto p = P(n, PK::Mobject, nullptr); p.positional = positional; p.required = true; return p;
+}
+static ParamDef Pe(const std::string& n, const std::string& def, std::vector<std::string> opts) {
+    auto p = P(n, PK::Enum, def); p.options = std::move(opts); return p;
+}
+// positional argument (exported without its name, in this order)
+static ParamDef pos(ParamDef p) { p.positional = true; return p; }
+// a mobject or a point, like Manim's `mobject_or_point`
+static ParamDef Pmp(const std::string& n) { auto p = Pm(n); p.or_point = true; return p; }
+static json V(const Vec3& v) { return json::array({v.x, v.y, v.z}); }
+
+// Value of an or_point parameter: the point itself, or the centre of the object it names.
+static bool point_of(const ParamReader& p, BuildCtx& c, const std::string& n, Vec3& out) {
+    auto& r = p.raw(n);
+    if (r.is_array()) { out = p.vec(n); return true; }
+    if (!r.is_string()) return false;
+    auto m = c.lookup(r.get<std::string>());
+    if (m) out = m->get_center();
+    return m != nullptr;
+}
+
+const std::vector<std::string>& common_mobject_param_names() {
+    static std::vector<std::string> n = {"color", "fill_color", "fill_opacity", "stroke_color", "stroke_width",
+                                         "stroke_opacity", "scale", "rotation", "position", "z_index", "extra_kwargs"};
+    return n;
+}
+const std::vector<std::string>& common_animation_param_names() {
+    static std::vector<std::string> n = {"run_time", "rate_func", "lag_ratio", "suspend_mobject_updating", "extra_kwargs"};
+    return n;
+}
+
+static std::vector<ParamDef> common_style_params() {
+    return {P("color", PK::Color, nullptr, "Sets fill and stroke colour"),
+            P("fill_color", PK::Color, nullptr),
+            Pf("fill_opacity", nullptr, 0, 1),
+            P("stroke_color", PK::Color, nullptr),
+            Pf("stroke_width", nullptr, 0, 20),
+            Pf("stroke_opacity", nullptr, 0, 1)};
+}
+static std::vector<ParamDef> common_post_params() {
+    auto sc = Pf("scale", 1.0, 0.05, 5, "mobject.scale(factor)"); sc.post = true;
+    auto ro = Pa("rotation", 0.0, "mobject.rotate(angle)"); ro.post = true;
+    auto po = Pv("position", nullptr, "mobject.move_to(point)"); po.post = true;
+    auto z = Pf("z_index", 0.0, -10, 10, "mobject.set_z_index(z)"); z.post = true;
+    auto ek = P("extra_kwargs", PK::Python, "", "Extra Python keyword arguments, e.g. sheen_factor=0.5");
+    return {sc, ro, po, z, ek};
+}
+static std::vector<ParamDef> common_anim_params() {
+    return {Pf("run_time", nullptr, 0.05, 10), P("rate_func", PK::RateFunc, nullptr), Pf("lag_ratio", nullptr, 0, 1),
+            P("suspend_mobject_updating", PK::Bool, nullptr, "Suspend the updaters of the mobject while the animation plays (Manim: true; false for UpdateFromFunc, ChangingDecimal, PhaseFlow, MoveAlongPath...)"),
+            P("remover", PK::Bool, nullptr, "Remove the mobject from the scene when the animation is over (Manim's remover)"),
+            P("introducer", PK::Bool, nullptr, "Add the mobject to the scene when the animation begins (Manim's introducer)"),
+            P("reverse_rate_function", PK::Bool, nullptr, "Play the rate function backwards (Manim's reverse_rate_function)"),
+            P("extra_kwargs", PK::Python, "", "Extra Python keyword arguments")};
+}
+
+static std::vector<std::string> top_level_split(const std::string& s);
+static bool number_value(const std::string& text, double& out);
+static std::vector<Color> colors_in(const std::string& s);
+
+// VMobject.set_fill / set_stroke on one node (the caller walks the family): a colour list makes a gradient (generate_rgbas_array)
+static void set_fill_node(VMobject& m, const std::vector<Color>& cols, bool has_opacity, double opacity) {
+    if (!cols.empty()) { m.fill_color = cols[0]; m.fill_gradient = cols.size() > 1 ? cols : std::vector<Color>{}; }
+    if (has_opacity) m.fill_opacity = opacity;
+}
+static void set_stroke_node(VMobject& m, const std::vector<Color>& cols, bool has_width, double width, bool has_opacity, double opacity, bool background) {
+    if (background) {
+        if (!cols.empty()) m.background_stroke_color = cols[0];
+        if (has_width) m.background_stroke_width = width;
+        if (has_opacity) m.background_stroke_opacity = opacity;
+        return;
+    }
+    if (!cols.empty()) { m.stroke_color = cols[0]; m.stroke_gradient = cols.size() > 1 ? cols : std::vector<Color>{}; }
+    if (has_width) m.stroke_width = width;
+    if (has_opacity) m.stroke_opacity = opacity;
+}
+static int joint_type_of(const std::string& text) {  // LineJointType.ROUND, "ROUND"
+    std::string t = text.substr(text.rfind('.') == std::string::npos ? 0 : text.rfind('.') + 1);
+    t.erase(std::remove_if(t.begin(), t.end(), [](char c) { return c == '"' || c == '\'' || c == ' '; }), t.end());
+    for (auto& c : t) c = (char)std::toupper((unsigned char)c);
+    return t == "ROUND" ? 1 : t == "BEVEL" ? 2 : t == "MITER" ? 3 : 0;
+}
+static int cap_style_of(const std::string& text) {  // CapStyleType.ROUND
+    std::string t = text.substr(text.rfind('.') == std::string::npos ? 0 : text.rfind('.') + 1);
+    t.erase(std::remove_if(t.begin(), t.end(), [](char c) { return c == '"' || c == '\'' || c == ' '; }), t.end());
+    for (auto& c : t) c = (char)std::toupper((unsigned char)c);
+    return t == "ROUND" ? 1 : t == "BUTT" ? 2 : t == "SQUARE" ? 3 : 0;
+}
+// VMobject.__init__ keywords that the engine models but that are no parameters of their own (they arrive in extra_kwargs):
+// sheen_factor, sheen_direction, background_stroke_color / width / opacity, joint_type, cap_style
+static void apply_vmobject_kwargs(VMobject& m, const ParamReader& p, bool family) {
+    std::string text = p.s("extra_kwargs");
+    if (text.empty()) return;
+    std::vector<VMobject*> nodes = family ? m.family() : std::vector<VMobject*>{&m};
+    for (auto& item : top_level_split(text)) {
+        size_t eq = item.find('=');
+        if (eq == std::string::npos) continue;
+        std::string name = item.substr(0, eq), val = item.substr(eq + 1);
+        for (std::string* t : {&name, &val}) { t->erase(0, t->find_first_not_of(" \t\n")); t->erase(t->find_last_not_of(" \t\n") + 1); }
+        double v = 0;
+        try {
+            if (name == "sheen_factor" && number_value(val, v)) { for (auto* x : nodes) x->sheen_factor = v; }
+            else if (name == "sheen_direction") { Vec3 d = Lambda("lambda t: " + val).point(0); for (auto* x : nodes) x->sheen_direction = d; }
+            else if (name == "background_stroke_color") { auto c = colors_in(val); if (!c.empty()) for (auto* x : nodes) x->background_stroke_color = c[0]; }
+            else if (name == "background_stroke_width" && number_value(val, v)) { for (auto* x : nodes) x->background_stroke_width = v; }
+            else if (name == "background_stroke_opacity" && number_value(val, v)) { for (auto* x : nodes) x->background_stroke_opacity = v; }
+            else if (name == "joint_type") { int j = joint_type_of(val); for (auto* x : nodes) x->joint_type = j; }
+            else if (name == "cap_style") { int c = cap_style_of(val); for (auto* x : nodes) x->cap_style = c; }
+        } catch (std::exception&) {}
+    }
+}
+
+static void apply_common(VMobject& m, const ParamReader& p, bool family = true, bool own_stroke_width = false, bool no_color = false,
+                         bool own_rotation = false) {
+    if (!no_color && p.is_set("color")) { if (family) m.set_color(p.color("color")); else m.fill_color = m.stroke_color = p.color("color"); }
+    std::vector<VMobject*> nodes = family ? m.family() : std::vector<VMobject*>{&m};
+    // The style keywords of an arrow are those of its shaft: the tips are made afterwards with fill and stroke colour
+    // get_color() of the shaft (the stroke colour while no fill is visible), and nothing else reaches them
+    bool tipped = family && std::any_of(m.submobjects.begin(), m.submobjects.end(), [](const MobPtr& c) { return is_arrow_tip(*c); });
+    for (auto* x : nodes) {
+        if (tipped && x != &m && is_arrow_tip(*x)) continue;
+        if (p.is_set("fill_color")) { x->fill_gradient.clear(); set_fill_node(*x, p.colors("fill_color"), false, 0); }  // a list is a gradient
+        if (p.is_set("stroke_color")) { x->stroke_gradient.clear(); set_stroke_node(*x, p.colors("stroke_color"), false, 0, false, 0, false); }
+        if (p.is_set("fill_opacity")) x->fill_opacity = p.f("fill_opacity");
+        // Manim passes stroke_width to the constructor before the tip is added: filled tips keep stroke 0
+        if (!own_stroke_width && p.is_set("stroke_width") && (x == &m || !is_arrow_tip(*x))) x->stroke_width = p.f("stroke_width");
+        if (p.is_set("stroke_opacity")) x->stroke_opacity = p.f("stroke_opacity");
+    }
+    if (tipped && !p.is_set("tip_style") && (p.is_set("color") || p.is_set("fill_color") || p.is_set("stroke_color") || p.is_set("fill_opacity"))) {
+        const Color& tip_color = m.fill_opacity != 0 ? m.fill_color : m.stroke_color;  // Mobject.get_color()
+        for (auto& c : m.submobjects)
+            if (is_arrow_tip(*c)) { c->fill_gradient.clear(); c->stroke_gradient.clear(); c->fill_color = c->stroke_color = tip_color; }
+    }
+    apply_vmobject_kwargs(m, p, family);
+    double s = p.f("scale", 1.0);
+    if (s != 1.0) m.scale(s);
+    double r = own_rotation ? 0.0 : p.f("rotation", 0.0);  // (NumberLine's rotation= is applied by its constructor)
+    if (r != 0.0) m.rotate(r);
+    if (p.is_set("position")) m.move_to(p.vec("position"));
+    // the z_index parameter stands for set_z_index(): the whole family (Manim's family=True)
+    double z = p.f("z_index", 0);
+    if (z != 0) { for (auto* x : m.family()) x->z_index = z; }
+    else m.z_index = 0;
+}
+
+// Brace.put_at_tip(mob, use_next_to, buff): next to the tip (round(direction), buff 0.25), or centred on it and moved out by half its width
+static void brace_put_at_tip(const VMobject& brace, VMobject& mob, bool use_next_to, double buff) {
+    if (!brace.attrs.count("tip_index") || (size_t)brace.attrs.at("tip_index") >= brace.points.size())
+        throw std::runtime_error("put_at_tip is a method of Brace");
+    Vec3 tip = brace.points[(size_t)brace.attrs.at("tip_index")], dir = (tip - brace.get_center()).normalized();
+    if (use_next_to) {
+        Vec3 r{std::nearbyint(dir.x), std::nearbyint(dir.y), std::nearbyint(dir.z)};
+        mob.shift(tip - mob.get_critical_point(-r) + r * buff);
+    } else {
+        mob.move_to(tip);
+        mob.shift(dir * (mob.width() / 2.0 + buff));
+    }
+}
+
+static MobPtr redrawn(const std::string& lambda, BuildCtx& ctx);  // always_redraw
+static std::string trimmed(const std::string& t);
+static std::vector<std::string> top_level_split(const std::string& s);
+static void fill_by_value(VMobject& t, const VMobject& axes, int axis, const std::string& text);  // surface.set_fill_by_value
+static void plot_colorscale(VMobject& g, const VMobject& cs, const Lambda& f, const std::vector<double>& x_range, const std::string& text, int axis);
+static std::string num_text(double v);
+static MobPtr built_from_expression(const std::string& expr, BuildCtx& ctx);  // Line(ORIGIN, d.get_center()), VGroup(...)
+
+// ---- Transform's path_arc / path_arc_axis / path_func / path_arc_centers (transform.py:135-198, utils/paths.py)
+static std::vector<ParamDef> path_params(bool with_arc = true) {
+    std::vector<ParamDef> v;
+    if (with_arc) { v.push_back(Pa("path_arc", 0.0)); v.push_back(Pv("path_arc_axis", V(OUT))); }
+    v.push_back(P("path_func", PK::Python, "", "a path function: utils.paths.clockwise_path(), spiral_path(PI), path_along_arc(PI / 2)..."));
+    v.push_back(P("path_arc_centers", PK::Python, "", "the centre of the circles the points move on (a point): path_along_circles(path_arc, centre)"));
+    return v;
+}
+static std::vector<ParamDef> with_path(std::vector<ParamDef> ps, bool with_arc = true) {
+    for (auto& d : path_params(with_arc)) {
+        bool have = false;
+        for (auto& e : ps) have |= e.name == d.name;
+        if (!have) ps.push_back(d);
+    }
+    return ps;
+}
+static double path_number(const std::string& text) {
+    static const std::string what = "path_func: ";
+    try { return Lambda("lambda t: " + text).number(0); } catch (std::exception& e) { throw std::runtime_error(what + "cannot read " + text + " (" + e.what() + ")"); }
+}
+static Vec3 path_point(const std::string& text) {
+    try { return Lambda("lambda t: " + text).point(0); } catch (std::exception& e) { throw std::runtime_error("path_arc_centers: cannot read " + text + " (" + e.what() + ")"); }
+}
+// "utils.paths.clockwise_path()" -> the function (nullptr = straight path); false when the text is not one of Manim's path functions
+static bool path_func_of(std::string text, std::function<Vec3(const Vec3&, const Vec3&, double)>& out) {
+    text.erase(std::remove_if(text.begin(), text.end(), [](char c) { return c == ' ' || c == '\t' || c == '\n'; }), text.end());
+    for (const char* prefix : {"manim.utils.paths.", "utils.paths.", "paths."})
+        if (text.rfind(prefix, 0) == 0) { text.erase(0, std::strlen(prefix)); break; }
+    size_t open = text.find('(');
+    if (open == std::string::npos || text.back() != ')') return false;
+    std::string name = text.substr(0, open);
+    auto args = top_level_split(text.substr(open + 1, text.size() - open - 2));
+    auto arg = [&](size_t i, const char* key) -> std::string {
+        std::string kw = std::string(key) + "=";
+        for (auto& a : args) if (a.rfind(kw, 0) == 0) return a.substr(kw.size());
+        size_t n = 0;
+        for (auto& a : args) { if (a.find('=') == std::string::npos || a.find("==") != std::string::npos) { if (n++ == i) return a; } }
+        return "";
+    };
+    if (name == "straight_path") { out = nullptr; return true; }
+    if (name == "clockwise_path") { out = path_along_arc(-PI); return true; }
+    if (name == "counterclockwise_path") { out = path_along_arc(PI); return true; }
+    if (name == "path_along_arc" || name == "spiral_path") {
+        std::string a = arg(0, name == "spiral_path" ? "angle" : "arc_angle"), ax = arg(1, "axis");
+        Vec3 axis = ax.empty() ? OUT : path_point(ax);
+        double angle = path_number(a);
+        out = name == "spiral_path" ? spiral_path(angle, axis) : path_along_arc(angle, axis);
+        return true;
+    }
+    if (name == "path_along_circles") {
+        std::string a = arg(0, "arc_angle"), c = arg(1, "circles_centers"), ax = arg(2, "axis");
+        Vec3 axis = ax.empty() ? OUT : path_point(ax);
+        out = path_along_circles(path_number(a), path_point(c), axis);
+        return true;
+    }
+    return false;
+}
+static void apply_path_params(Animation& a, const ParamReader& p, BuildCtx* ctx = nullptr) {
+    bool any = p.is_set("path_arc") || p.is_set("path_arc_axis") || p.is_set("path_func") || p.is_set("path_arc_centers");
+    if (!any) return;
+    auto* t = dynamic_cast<Transform*>(&a);
+    auto* f = dynamic_cast<FadeTransform*>(&a);
+    if (!t && !f) return;
+    double arc = p.is_set("path_arc") ? p.f("path_arc") : (t ? t->path_arc : f->path_arc);
+    Vec3 axis = p.is_set("path_arc_axis") ? p.vec("path_arc_axis", OUT) : (t ? t->path_arc_axis : f->path_arc_axis);
+    bool has_fn = false, has_center = false;
+    Vec3 center;
+    std::function<Vec3(const Vec3&, const Vec3&, double)> fn;
+    std::string text = p.s("path_func"), centers = p.s("path_arc_centers");
+    if (!text.empty()) {
+        if (!path_func_of(text, fn)) throw std::runtime_error("path_func " + text + " is not one of Manim's path functions (straight_path, path_along_arc, clockwise_path, counterclockwise_path, spiral_path, path_along_circles)");
+        has_fn = true;
+    }
+    if (!centers.empty()) {
+        std::string c = centers;
+        c.erase(0, c.find_first_not_of(" \t"));
+        if (c.rfind("[[", 0) == 0 || c.rfind("np.array([[", 0) == 0) {
+            if (ctx && ctx->warnings) ctx->warnings->push_back("path_arc_centers with one centre per point is not supported (" + centers + "); the arcs are not used");
+        } else { center = path_point(centers); has_center = true; }
+    }
+    if (t) {
+        t->path_arc = arc; t->path_arc_axis = axis;
+        if (has_fn) { t->has_path_func = true; t->path_func = fn; }
+        t->has_arc_center = has_center; t->path_arc_center = center;
+    } else {
+        f->path_arc = arc; f->path_arc_axis = axis;
+        if (has_fn) { f->has_path_func = true; f->path_func = fn; }
+        f->has_arc_center = has_center; f->path_arc_center = center;
+    }
+}
+
+static void apply_anim_common(Animation& a, const ParamReader& p) {
+    // Animation.__init__ keywords that are not about timing (the same for every animation, even a group)
+    if (p.is_set("remover")) a.remover = p.b("remover");
+    if (p.is_set("introducer")) a.introducer = p.b("introducer");
+    if (p.is_set("reverse_rate_function")) a.reverse_rate = p.b("reverse_rate_function");
+    if (a.own_timing) return;
+    if (p.is_set("run_time")) a.run_time = p.f("run_time");
+    if (p.is_set("rate_func")) a.rate_func = rate_func_by_name(p.s("rate_func"));
+    if (p.is_set("lag_ratio")) a.lag_ratio = p.f("lag_ratio");
+    if (p.is_set("suspend_mobject_updating")) a.suspend_mobject_updating = p.b("suspend_mobject_updating");
+}
+
+// ---- StreamLines.start_animation / end_animation / create (vector_field.py:913-1143)
+// Manim keeps a ShowPassingFlash per line (line.anim), began at start_animation; here the line keeps its full outline as a hidden
+// part and its flow clock in attrs ("time", "run_time", "duration"), so the state travels with the mobject (stateless evaluation).
+static void stream_flash(VMobject& line, double alpha, double time_width, const RateFunc& rate) {
+    auto it = line.hidden_parts.find("stream_full");
+    if (it == line.hidden_parts.end() || !it->second) return;
+    double a = rate(std::clamp(alpha, 0.0, 1.0));  // ShowPassingFlash._get_bounds
+    double upper = a * (1 + time_width), lower = upper - time_width;
+    line.pointwise_become_partial(*it->second, std::max(lower, 0.0), std::min(upper, 1.0));
+}
+static std::vector<MobPtr> stream_line_list(const VMobject& g) {
+    std::vector<MobPtr> out;
+    for (auto& m : g.submobjects) if (m && m->type_name == "StreamLine") out.push_back(m);
+    return out;
+}
+// UpdateFromAlphaFunc as end_animation uses it: the function gets the eased alpha and, here, also the raw one (stateless frames)
+class StreamAlphaAnimation : public Animation {
+public:
+    std::function<void(VMobject&, double eased, double raw)> fn;
+    StreamAlphaAnimation(MobPtr m, double rt, std::function<void(VMobject&, double, double)> f) : Animation(std::move(m)), fn(std::move(f)) { run_time = rt; }
+    void begin() override { starting = mobject->copy(); interpolate(0); }
+    void interpolate(double alpha) override { alpha = std::clamp(alpha, 0.0, 1.0); fn(*mobject, rate_func(alpha), alpha); }
+};
+
+// {"x": RED, r"\pi": "#00ff00"} -> pairs. Anything that is not a string key with a colour value is skipped.
+static TexColorMap color_map_of(const std::string& s) {
+    TexColorMap out;
+    size_t i = 0;
+    while ((i = s.find_first_of("\"'", i)) != std::string::npos) {
+        char q = s[i];
+        std::string key;
+        for (++i; i < s.size() && s[i] != q; ++i) {
+            if (s[i] == '\\' && i + 1 < s.size() && s[i + 1] == '\\') ++i;
+            key += s[i];
+        }
+        size_t colon = s.find(':', i);
+        if (colon == std::string::npos) break;
+        size_t end = s.find_first_of(",}", colon);
+        if (end == std::string::npos) end = s.size();
+        std::string val = s.substr(colon + 1, end - colon - 1);
+        val.erase(0, val.find_first_not_of(" \t\"'"));
+        val.erase(val.find_last_not_of(" \t\"'") + 1);
+        try { out.push_back({key, parse_color(val)}); } catch (std::exception&) {}
+        i = end;
+    }
+    return out;
+}
+
+
+// ---- NumPy values as matrix / table entries ------------------------------------------------------------------------
+// Python's repr of a float (shortest text that reads back the same); `as_float` keeps "2.0" where Python has a float.
+static std::string py_number_repr(double v, bool as_float) {
+    if (std::isnan(v)) return "nan";
+    if (std::isinf(v)) return v < 0 ? "-inf" : "inf";
+    char buf[40];
+    for (int prec = 1; prec <= 17; ++prec) {
+        std::snprintf(buf, sizeof buf, "%.*g", prec, v);
+        if (std::strtod(buf, nullptr) == v) break;
+    }
+    std::string r = buf;
+    if (r.find_first_of(".eEn") == std::string::npos && as_float) r += ".0";
+    return r;
+}
+// A guess whether a NumPy / number expression gives floats: a decimal literal, a division, or a function that returns floats.
+static bool looks_float(const std::string& e) {
+    static const std::regex re(R"(\d\.\d|\d\.(?!\w)|\.\d|/|\bPI\b|\bTAU\b|\bE\b|np\.(exp|sqrt|sin|cos|tan|log|log2|log10|linspace|pi|e|arcsin|arccos|arctan|sinh|cosh|tanh|cbrt|mean|std|random)\b|math\.|\*\*\s*-)");
+    return std::regex_search(e, re);
+}
+// the top-level items of "[a, [b, c], f(d, e)]" (text without the outer brackets of `inner`)
+static std::vector<std::string> top_level_items(const std::string& inner) {
+    std::vector<std::string> out;
+    std::string cur;
+    int d = 0;
+    for (size_t i = 0; i < inner.size(); ++i) {
+        char c = inner[i];
+        if (c == '"' || c == '\'') { size_t e = inner.find(c, i + 1); if (e == std::string::npos) e = inner.size() - 1; cur += inner.substr(i, e - i + 1); i = e; continue; }
+        if (c == '(' || c == '[' || c == '{') ++d;
+        else if (c == ')' || c == ']' || c == '}') --d;
+        if (c == ',' && d == 0) { out.push_back(cur); cur.clear(); continue; }
+        cur += c;
+    }
+    if (cur.find_first_not_of(" \t\r\n") != std::string::npos) out.push_back(cur);
+    for (auto& x : out) { size_t a = x.find_first_not_of(" \t\r\n"), b = x.find_last_not_of(" \t\r\n"); x = a == std::string::npos ? "" : x.substr(a, b - a + 1); }
+    return out;
+}
+// index of the bracket matching the one at `open`, or npos
+static size_t matching_bracket(const std::string& s, size_t open) {
+    int d = 0;
+    for (size_t i = open; i < s.size(); ++i) {
+        char c = s[i];
+        if (c == '"' || c == '\'') { size_t e = s.find(c, i + 1); if (e == std::string::npos) return std::string::npos; i = e; continue; }
+        if (c == '(' || c == '[' || c == '{') ++d;
+        else if ((c == ')' || c == ']' || c == '}') && --d == 0) return i;
+    }
+    return std::string::npos;
+}
+static std::string list_text(const std::vector<double>& v, bool as_float) {
+    std::string r = "[";
+    for (size_t i = 0; i < v.size(); ++i) r += (i ? ", " : "") + py_number_repr(v[i], as_float);
+    return r + "]";
+}
+// Matrix(np.array([[1, 2], [3, 4]]) * 2), DecimalTable([x_vals, np.exp(x_vals)]) with x_vals already substituted: the NumPy
+// expressions are evaluated to literal lists, so that rows_of sees plain numbers. Anything it cannot evaluate stays as it is.
+static std::string numpy_literal_rows(const std::string& text) {
+    size_t a = text.find_first_not_of(" \t\r\n");
+    if (a == std::string::npos) return text;
+    std::string t = text.substr(a, text.find_last_not_of(" \t\r\n") - a + 1);
+    auto is_np = [](const std::string& x) { return x.rfind("np.", 0) == 0 || x.rfind("numpy.", 0) == 0; };
+    if (t[0] == '[') {
+        size_t close = matching_bracket(t, 0);
+        if (close != t.size() - 1) return text;
+        auto items = top_level_items(t.substr(1, close - 1));
+        bool changed = false;
+        for (auto& it : items) {
+            if (it.empty() || it[0] == '[' || it[0] == '(' || it[0] == '"' || it[0] == '\'') continue;
+            std::vector<double> v;
+            if (is_np(it) && array_value(it, v)) { it = list_text(v, looks_float(it)); changed = true; }
+        }
+        if (!changed) return text;
+        std::string r = "[";
+        for (size_t i = 0; i < items.size(); ++i) r += (i ? ", " : "") + items[i];
+        return r + "]";
+    }
+    if (!is_np(t)) return text;
+    size_t open = t.find('(');
+    if (open == std::string::npos) return text;
+    if (t.rfind("np.array(", 0) == 0 || t.rfind("numpy.array(", 0) == 0 || t.rfind("np.asarray(", 0) == 0 || t.rfind("numpy.asarray(", 0) == 0)
+        if (matching_bracket(t, open) == t.size() - 1) return text;  // a plain literal: rows_of reads it
+    bool as_float = looks_float(t);
+    // a 2D literal inside an expression: evaluated row by row (element-wise operations only)
+    size_t lit = std::string::npos;
+    for (const char* w : {"np.array([[", "numpy.array([[", "np.asarray([[", "numpy.asarray([["}) {
+        lit = t.find(w);
+        if (lit != std::string::npos) { break; }
+    }
+    if (lit != std::string::npos) {
+        size_t call_open = t.find('(', lit);
+        size_t call_close = matching_bracket(t, call_open);
+        if (call_close == std::string::npos) return text;
+        std::string arg = t.substr(call_open + 1, call_close - call_open - 1);
+        size_t ob = arg.find('[');
+        if (ob == std::string::npos || matching_bracket(arg, ob) == std::string::npos) return text;
+        auto rows = top_level_items(arg.substr(ob + 1, matching_bracket(arg, ob) - ob - 1));
+        std::string out = "[";
+        for (size_t r = 0; r < rows.size(); ++r) {
+            // every 2D literal of the expression is replaced by its row r
+            std::string e = t;
+            size_t pos = 0;
+            while (true) {
+                size_t k = std::string::npos;
+                for (const char* w : {"np.array([[", "numpy.array([[", "np.asarray([[", "numpy.asarray([["}) { size_t f = e.find(w, pos); if (f < k) k = f; }
+                if (k == std::string::npos) break;
+                size_t co = e.find('(', k), cc = matching_bracket(e, co);
+                if (cc == std::string::npos) return text;
+                std::string a2 = e.substr(co + 1, cc - co - 1);
+                size_t ob2 = a2.find('[');
+                size_t cb2 = ob2 == std::string::npos ? std::string::npos : matching_bracket(a2, ob2);
+                if (cb2 == std::string::npos) return text;
+                auto rs = top_level_items(a2.substr(ob2 + 1, cb2 - ob2 - 1));
+                if (rs.size() != rows.size() || rs[r].empty() || rs[r][0] != '[') return text;
+                std::string rep = "np.array(" + rs[r] + ")";
+                e.replace(k, cc - k + 1, rep);
+                pos = k + rep.size();
+            }
+            std::vector<double> v;
+            if (!array_value(e, v)) return text;
+            out += (r ? ", " : "") + list_text(v, as_float);
+        }
+        return out + "]";
+    }
+    std::vector<double> v;
+    if (array_value(t, v)) return list_text(v, as_float);
+    return text;
+}
+
+// "[[1, 2], [r"\pi", x]]" -> rows of item texts (strings without their quotes, escapes decoded like Python does). Also accepts
+// one flat list (a column) and np.array([[...]]). An item that is an expression keeps its text: Circle().scale(0.3), np.sqrt(2).
+static std::vector<std::vector<std::string>> rows_of(const std::string& text, std::vector<std::vector<char>>* quoted = nullptr) {
+    std::string s = text;
+    {
+        size_t a = s.find_first_not_of(" \t\n");
+        for (const char* w : {"np.array(", "numpy.array(", "np.asarray(", "numpy.asarray("})
+            if (a != std::string::npos && s.compare(a, std::strlen(w), w) == 0) {
+                size_t open = a + std::strlen(w) - 1;
+                int d = 0;
+                size_t close = std::string::npos;
+                for (size_t i = open; i < s.size() && close == std::string::npos; ++i) {
+                    if (s[i] == '"' || s[i] == '\'') { size_t e = s.find(s[i], i + 1); if (e == std::string::npos) break; i = e; continue; }
+                    if (s[i] == '(' || s[i] == '[') ++d;
+                    else if ((s[i] == ')' || s[i] == ']') && --d == 0) close = i;
+                }
+                if (close != std::string::npos) s = s.substr(open + 1, close - open - 1);  // the argument of the call
+                break;
+            }
+    }
+    std::vector<std::vector<std::string>> rows;
+    std::string item;
+    int depth = 0;
+    bool any = false, flat = false;
+    auto flush = [&] {
+        size_t a = item.find_first_not_of(" \t\n"), b = item.find_last_not_of(" \t\n");
+        if (any || a != std::string::npos) {
+            if (rows.empty() || flat) rows.emplace_back();
+            rows.back().push_back(a == std::string::npos ? "" : item.substr(a, b - a + 1));
+            if (quoted) {
+                quoted->resize(rows.size());
+                quoted->back().resize(rows.back().size() - 1);
+                quoted->back().push_back(any ? 1 : 0);
+            }
+        }
+        item.clear();
+        any = false;
+    };
+    for (size_t i = 0; i < s.size(); ++i) {
+        char c = s[i];
+        if ((c == '"' || c == '\'') && depth > 0) {
+            bool raw = !item.empty() && (item.back() == 'r' || item.back() == 'R') && (item.size() == 1 || !std::isalnum((unsigned char)item[item.size() - 2]));
+            if (raw) item.pop_back();
+            for (++i; i < s.size() && s[i] != c; ++i) {
+                if (s[i] == '\\' && !raw && i + 1 < s.size()) {
+                    char n = s[i + 1];
+                    auto hex = [&](size_t len, bool& ok) {
+                        unsigned v = 0;
+                        ok = i + 2 + len <= s.size();
+                        for (size_t k = 0; ok && k < len; ++k) { char h = s[i + 2 + k]; ok = std::isxdigit((unsigned char)h); if (ok) v = v * 16 + (unsigned)(std::isdigit((unsigned char)h) ? h - '0' : (std::tolower(h) - 'a' + 10)); }
+                        return v;
+                    };
+                    auto utf8 = [&](unsigned v) {
+                        if (v < 0x80) item += (char)v;
+                        else if (v < 0x800) { item += (char)(0xC0 | (v >> 6)); item += (char)(0x80 | (v & 0x3F)); }
+                        else { item += (char)(0xE0 | (v >> 12)); item += (char)(0x80 | ((v >> 6) & 0x3F)); item += (char)(0x80 | (v & 0x3F)); }
+                    };
+                    bool ok = true;
+                    if (n == '\\' || n == c || n == '\'' || n == '"') { item += n; ++i; }
+                    else if (n == 'n') { item += '\n'; ++i; }
+                    else if (n == 't') { item += '\t'; ++i; }
+                    else if (n == 'r') { item += '\r'; ++i; }
+                    else if (n == 'a') { item += '\a'; ++i; }
+                    else if (n == 'b') { item += '\b'; ++i; }
+                    else if (n == 'f') { item += '\f'; ++i; }
+                    else if (n == 'v') { item += '\v'; ++i; }
+                    else if (n == '0') { item += '\0'; ++i; }
+                    else if (n == 'x') { unsigned v = hex(2, ok); if (ok) { utf8(v); i += 3; } else item += s[i]; }
+                    else if (n == 'u') { unsigned v = hex(4, ok); if (ok) { utf8(v); i += 5; } else item += s[i]; }
+                    else item += s[i];  // an unknown escape stays as it is, like in Python
+                    continue;
+                }
+                item += s[i];
+            }
+            any = true;
+        } else if ((c == '[' || c == '(') && depth >= 1 && item.find_first_not_of(" \t\n") != std::string::npos) {
+            // a call or subscript inside an item: kept as text, up to the matching bracket
+            int d = 0;
+            size_t k = i;
+            for (; k < s.size(); ++k) {
+                if (s[k] == '"' || s[k] == '\'') { size_t e = s.find(s[k], k + 1); if (e == std::string::npos) { k = s.size(); break; } k = e; continue; }
+                if (s[k] == '(' || s[k] == '[' || s[k] == '{') ++d;
+                else if ((s[k] == ')' || s[k] == ']' || s[k] == '}') && --d == 0) break;
+            }
+            item += s.substr(i, std::min(k + 1, s.size()) - i);
+            i = k;
+        } else if (c == '[' || c == '(') {
+            if (++depth == 2) rows.emplace_back();
+        } else if (c == ']' || c == ')') {
+            if (depth == 1) flat = rows.empty() || flat;
+            if (depth == 2 || (depth == 1 && flat)) flush();
+            --depth;
+        } else if (c == ',') {
+            if (depth == 1 && !item.empty()) flat = true;
+            if (depth == 2 || (depth == 1 && flat)) flush();
+        } else if (depth > 0) item += c;
+    }
+    return rows;
+}
+
+static std::vector<double> numbers_or_range(const std::string& text);
+// {"include_numbers": True, "font_size": 24} -> key -> value text (top level only)
+static std::map<std::string, std::string> dict_of(const std::string& s, std::vector<std::string>* order = nullptr) {
+    std::map<std::string, std::string> out;
+    size_t open = s.find('{');
+    char sep = ':';
+    if (open == std::string::npos) {  // dict(a=1, b=2)
+        size_t d = s.find("dict(");
+        if (d == std::string::npos) return out;
+        open = d + 4;
+        sep = '=';
+    }
+    std::string key, value;
+    bool in_value = false;
+    int depth = 0;
+    auto flush = [&] {
+        auto strip = [](std::string t) {
+            size_t a = t.find_first_not_of(" \t\n\"'"), b = t.find_last_not_of(" \t\n\"'");
+            return a == std::string::npos ? std::string() : t.substr(a, b - a + 1);
+        };
+        if (!strip(key).empty()) { if (order && !out.count(strip(key))) order->push_back(strip(key)); out[strip(key)] = strip(value); }
+        key.clear(); value.clear(); in_value = false;
+    };
+    for (size_t i = open + 1; i < s.size(); ++i) {
+        char c = s[i];
+        if (c == '[' || c == '(' || c == '{') ++depth;
+        if (c == ']' || c == ')' || c == '}') { if (depth == 0) break; --depth; }
+        if (c == sep && depth == 0 && !in_value) { in_value = true; continue; }
+        if (c == ',' && depth == 0) { flush(); continue; }
+        (in_value ? value : key) += c;
+    }
+    flush();
+    return out;
+}
+// "[RED, '#00ff00', BLUE_E]" -> colours (an unknown name throws)
+static std::vector<Color> colors_in(const std::string& s) {
+    std::vector<Color> out;
+    std::string item;
+    auto flush = [&] {
+        size_t a = item.find_first_not_of(" \t\n\"'[]()"), b = item.find_last_not_of(" \t\n\"'[]()");
+        if (a != std::string::npos) out.push_back(parse_color(item.substr(a, b - a + 1)));
+        item.clear();
+    };
+    for (char c : s) { if (c == ',') flush(); else item += c; }
+    flush();
+    return out;
+}
+static std::vector<double> numbers_in(const std::string& s) {
+    std::vector<double> out;
+    const char* p = s.c_str();
+    while (*p) {
+        char* end = nullptr;
+        double v = std::strtod(p, &end);
+        if (end != p) { out.push_back(v); p = end; } else ++p;
+    }
+    return out;
+}
+
+// "x^2", 'x', r"\frac{a}{b}": the text of a Python string literal. False when the text is something else.
+static bool py_string(const std::string& text, std::string& out) {
+    size_t a = text.find_first_not_of(" \t\n"), b = text.find_last_not_of(" \t\n");
+    if (a == std::string::npos) return false;
+    std::string t = text.substr(a, b - a + 1);
+    bool raw = t.size() > 2 && (t[0] == 'r' || t[0] == 'R');
+    if (raw) t.erase(0, 1);
+    if (t.size() < 2 || (t[0] != '"' && t[0] != '\'') || t.back() != t[0]) return false;
+    out.clear();
+    for (size_t i = 1; i + 1 < t.size(); ++i) {
+        if (t[i] == '\\' && !raw && i + 2 < t.size()) {
+            char e = t[++i];
+            if (e == 'n') out += '\n';
+            else if (e == 't') out += '\t';
+            else if (e == '\\' || e == '"' || e == '\'') out += e;
+            else { out += '\\'; out += e; }
+        } else out += t[i];
+    }
+    return true;
+}
+
+// ------------------------------------------------------------------ native mobjects
+using MB = std::function<MobPtr(const ParamReader&, BuildCtx&)>;
+
+static MobjectDef M(const std::string& name, const std::string& cat, std::vector<ParamDef> params, MB build,
+                    const std::string& doc = "") {
+    MobjectDef d;
+    d.name = name; d.category = cat; d.native = true; d.doc = doc;
+    d.params = std::move(params);
+    bool own_rot = d.param("rotation") != nullptr;
+    bool own_sw = d.param("stroke_width") != nullptr;  // the constructor handles it (Arrow limits it by length)
+    for (auto& c : common_style_params()) if (!d.param(c.name)) d.params.push_back(c);
+    // (NumberLine / Axes have a constructor argument rotation=: it is not the post rotate())
+    for (auto& c : common_post_params()) if (c.name != "rotation" || !d.param("rotation")) d.params.push_back(c);
+    // Manim styles only the node itself here: the parts are built with their own style
+    static const std::set<std::string> containers = {"Code", "NumberPlane", "Axes", "NumberLine", "VGroup", "Group", "ComplexPlane",
+                                                     "UnitInterval", "ArcPolygon", "Angle", "Angle.from_three_points", "RightAngle", "DashedVMobject",
+                                                     "Label", "LabeledLine", "LabeledArrow", "LabeledDot",
+                                                     "ArcPolygonFromArcs", "CurvesAsSubmobjects", "BraceLabel", "BraceText", "Table", "MathTable", "IntegerTable",
+                                                     "DecimalTable", "MobjectTable", "MobjectMatrix", "Matrix", "DecimalMatrix", "IntegerMatrix",
+                                                     "PolarPlane", "BarChart", "VDict", "VectorField", "ArrowVectorField", "StreamLines", "PGroup", "LabeledPolygram", "Graph", "DiGraph",
+                                                     "Surface", "Sphere", "Dot3D", "Cube", "Prism", "Cone", "Cylinder", "Line3D", "Arrow3D", "Torus",
+                                                     "Polyhedron", "Tetrahedron", "Octahedron", "Icosahedron", "Dodecahedron", "ConvexHull3D",
+                                                     "ThreeDAxes", "ManimBanner", "AnimatedBoundary", "plot_line_graph", "get_riemann_rectangles",
+                                                     "get_axis_labels", "get_T_label", "get_secant_slope_group", "get_lines_to_point"};
+    bool container = containers.count(name) > 0;
+    d.style_family = !container;
+    bool no_color = name == "Code" || name == "SVGMobject" || name == "MarkupText" || name == "Text" || name == "MathTex" || name == "Tex" || name == "Typst" || name == "MathTypst" || name == "Title" || name == "BulletedList" || name == "ImageMobject" || name == "get_area" ||
+                    name == "get_riemann_rectangles" || name == "get_graph_label";  // (MarkupText: the colour is the default of the markup)  // Manim ignores `color` there: the file's colours stay
+    bool labeled_arrow = name == "LabeledArrow";
+    d.build = [build, container, own_sw, no_color, own_rot, labeled_arrow](const ParamReader& p, BuildCtx& ctx) {
+        auto m = build(p, ctx);
+        if (m) {  // Mobject.color (to_original_color): the colour argument, else the one the class starts with
+            Color orig = !no_color && p.is_set("color") ? p.color("color") : m->get_color();
+            m->attrs["orig_color_r"] = orig.r; m->attrs["orig_color_g"] = orig.g; m->attrs["orig_color_b"] = orig.b;
+        }
+        if (m) apply_common(*m, p, !container, own_sw, no_color, own_rot);
+        if (m && labeled_arrow && !p.is_set("tip_style") && (p.is_set("color") || p.is_set("fill_color") || p.is_set("stroke_color") || p.is_set("fill_opacity"))) {
+            const Color& tip_color = m->fill_opacity != 0 ? m->fill_color : m->stroke_color;  // the Arrow's own tip takes get_color() of the shaft (the Label is not touched)
+            for (auto& c : m->submobjects)
+                if (is_arrow_tip(*c)) { c->fill_gradient.clear(); c->stroke_gradient.clear(); c->fill_color = c->stroke_color = tip_color; }
+        }
+        return m;
+    };
+    return d;
+}
+
+static ParamDef tex_template_param() {
+    return P("tex_template", PK::Python, nullptr, "e.g. TexTemplateLibrary.ctex or TexTemplate(preamble=r\"\\usepackage{mathrsfs}\")");
+}
+
+// Line._set_start_and_end_attrs: a mobject end is its boundary point in the direction of the other end.
+static void line_endpoints(const ParamReader& p, BuildCtx& c, Vec3& s, Vec3& e) {
+    auto obj = [&](const char* n) -> MobPtr {
+        const json& r = p.raw(n);
+        return r.is_string() ? c.lookup(r.get<std::string>()) : nullptr;
+    };
+    MobPtr so = obj("start"), eo = obj("end");
+    Vec3 rs = so ? so->get_center() : p.vec("start", LEFT), re = eo ? eo->get_center() : p.vec("end", RIGHT);
+    Vec3 dir = (re - rs).normalized();
+    s = so ? boundary_point(*so, dir) : rs;
+    e = eo ? boundary_point(*eo, dir * -1.0) : re;
+}
+// {'radius': 1.7, 'color': RED}: the key / value texts of a Python dict literal (the values are not evaluated)
+static std::vector<std::pair<std::string, std::string>> py_dict_items(const std::string& text) {
+    auto trim = [](std::string t) {
+        size_t a = t.find_first_not_of(" \t\r\n'\""), b = t.find_last_not_of(" \t\r\n'\"");
+        return a == std::string::npos ? std::string() : t.substr(a, b - a + 1);
+    };
+    size_t open = text.find('{'), close = text.rfind('}');
+    if (open == std::string::npos || close == std::string::npos || close < open) throw std::runtime_error("expected a dict like {'radius': 1}");
+    std::vector<std::pair<std::string, std::string>> items;
+    std::string cur;
+    int depth = 0;
+    auto flush = [&]() {
+        size_t colon = cur.find(':');
+        if (colon != std::string::npos) items.push_back({trim(cur.substr(0, colon)), trim(cur.substr(colon + 1))});
+        cur.clear();
+    };
+    for (size_t i = open + 1; i < close; ++i) {
+        char ch = text[i];
+        if (ch == '(' || ch == '[' || ch == '{') ++depth; else if (ch == ')' || ch == ']' || ch == '}') --depth;
+        if (ch == ',' && depth == 0) flush(); else cur += ch;
+    }
+    flush();
+    return items;
+}
+// A dict of style keywords ({'fill_opacity': 1, 'color': RED}) as a function that styles a mobject and its parts. Keys the engine does
+// not model are reported as warnings and left out.
+static std::function<void(VMobject&)> style_function(const std::vector<std::pair<std::string, std::string>>& items, BuildCtx& c, const std::string& what,
+                                                     const std::set<std::string>& quiet = {}) {
+    std::vector<std::pair<std::string, std::string>> use;
+    for (auto& kv : items) {
+        static const std::set<std::string> known = {"color", "fill_color", "stroke_color", "fill_opacity", "stroke_opacity", "stroke_width"};
+        if (known.count(kv.first)) use.push_back(kv);
+        else if (!quiet.count(kv.first) && c.warnings) c.warnings->push_back(what + ": '" + kv.first + "' is not supported and was ignored");
+    }
+    return [use](VMobject& m) {
+        for (auto& [k, val] : use) {
+            double num = 0;
+            bool is_num = number_value(val, num);
+            for (auto* x : m.family()) {
+                if (k == "color") x->set_color(parse_color(val));
+                else if (k == "fill_color") { x->fill_gradient.clear(); x->fill_color = parse_color(val); }
+                else if (k == "stroke_color") { x->stroke_gradient.clear(); x->stroke_color = parse_color(val); }
+                else if (k == "fill_opacity" && is_num) x->fill_opacity = num;
+                else if (k == "stroke_opacity" && is_num) x->stroke_opacity = num;
+                else if (k == "stroke_width" && is_num) x->stroke_width = num;
+            }
+        }
+    };
+}
+// tip_style={'fill_opacity': 0, 'stroke_width': 3}: applied to every tip the constructor makes
+static TipStyle tip_style_of(const ParamReader& p) {
+    if (!p.is_set("tip_style")) return nullptr;
+    std::string text = p.s("tip_style");
+    auto trim = [](std::string t) {
+        size_t a = t.find_first_not_of(" \t\r\n'\""), b = t.find_last_not_of(" \t\r\n'\"");
+        return a == std::string::npos ? std::string() : t.substr(a, b - a + 1);
+    };
+    size_t open = text.find('{'), close = text.rfind('}');
+    if (open == std::string::npos || close == std::string::npos || close < open) throw std::runtime_error("tip_style must be a dict like {'fill_opacity': 0}");
+    std::vector<std::pair<std::string, std::string>> items;
+    std::string cur;
+    int depth = 0;
+    auto flush = [&]() {
+        size_t colon = cur.find(':');
+        if (colon != std::string::npos) items.push_back({trim(cur.substr(0, colon)), trim(cur.substr(colon + 1))});
+        cur.clear();
+    };
+    for (size_t i = open + 1; i < close; ++i) {
+        char ch = text[i];
+        if (ch == '(' || ch == '[') ++depth; else if (ch == ')' || ch == ']') --depth;
+        if (ch == ',' && depth == 0) flush(); else cur += ch;
+    }
+    flush();
+    return [items](VMobject& tip) {
+        for (auto& [k, val] : items) {
+            char* end = nullptr;
+            double num = std::strtod(val.c_str(), &end);
+            bool is_num = !val.empty() && end && *end == 0;
+            auto color = [&]() { return parse_color(val); };
+            if (k == "fill_opacity" && is_num) tip.fill_opacity = num;
+            else if (k == "stroke_opacity" && is_num) tip.stroke_opacity = num;
+            else if (k == "stroke_width" && is_num) tip.stroke_width = num;
+            else if (k == "fill_color") tip.fill_color = color();
+            else if (k == "stroke_color") tip.stroke_color = color();
+            else if (k == "color") tip.fill_color = tip.stroke_color = color();
+            else throw std::runtime_error("tip_style: '" + k + "' is not supported (fill_opacity, stroke_opacity, stroke_width, fill_color, stroke_color, color)");
+        }
+    };
+}
+
+// Label / LabeledLine / LabeledArrow / LabeledPolygram: `label` is a string (typeset with MathTex) or "@name", an object
+// that is the label; label_config / box_config / frame_config are dicts as in Manim.
+static std::vector<ParamDef> label_params(bool position) {
+    auto l = P("label", PK::String, "x");
+    l.positional = true;
+    l.or_object = true;
+    std::vector<ParamDef> ps = {l};
+    if (position) ps.push_back(Pf("label_position", 0.5, 0, 1));
+    ps.push_back(P("label_config", PK::Python, nullptr, "{\"font_size\": 20, \"color\": BLUE}"));
+    ps.push_back(P("box_config", PK::Python, nullptr, "{\"color\": BLUE, \"buff\": 0.05, \"fill_opacity\": 0.75, \"stroke_width\": 0.5}"));
+    ps.push_back(P("frame_config", PK::Python, nullptr, "{\"color\": WHITE, \"buff\": 0.05, \"stroke_width\": 0.5}"));
+    return ps;
+}
+static LabelConfig label_config(const ParamReader& p, BuildCtx& c) {
+    LabelConfig cfg;
+    std::string label = p.s("label", "x");
+    if (!label.empty() && label[0] == '@' && c.lookup) cfg.rendered = c.lookup(label.substr(1));
+    else cfg.text = label;
+    auto number = [](const std::string& v) { return std::atof(v.c_str()); };
+    auto colour = [](const std::string& v, std::optional<Color>& out) {
+        if (v == "None") { out.reset(); return; }
+        std::string u = v;
+        if (u.size() >= 2 && (u[0] == '"' || u[0] == '\'') && u.back() == u[0]) u = u.substr(1, u.size() - 2);
+        Color k;
+        if (!u.empty() && u[0] == '#') out = Color::from_hex(u);
+        else if (lookup_named_color(u, k)) out = k;
+    };
+    if (p.is_set("label_config"))
+        for (auto& [k, v] : dict_of(p.s("label_config"))) {
+            if (k == "font_size") cfg.font_size = number(v);
+            else if (k == "color") colour(v, cfg.color);
+        }
+    auto rect = [&](const char* name, RectStyle& r) {
+        if (!p.is_set(name)) return;
+        for (auto& [k, v] : dict_of(p.s(name))) {
+            if (k == "color") colour(v, r.color);
+            else if (k == "buff") r.buff = number(v);
+            else if (k == "fill_opacity") r.fill_opacity = number(v);
+            else if (k == "stroke_width") r.stroke_width = number(v);
+            else if (k == "stroke_opacity") r.stroke_opacity = number(v);
+            else if (k == "corner_radius") r.corner_radius = number(v);
+        }
+    };
+    rect("box_config", cfg.box);
+    rect("frame_config", cfg.frame);
+    return cfg;
+}
+// ---- NumberLine options: from a dict ({"include_ticks": False, "rotation": 90 * DEGREES}) or from the parameters
+static double eval_number_text(const std::string& v) {
+    char* end = nullptr;
+    double d = std::strtod(v.c_str(), &end);
+    if (end != v.c_str() && *end == 0) return d;
+    return Lambda("lambda t: " + v).number(0);
+}
+static Vec3 eval_vec_text(const std::string& v) { return Lambda("lambda t: " + v).point(0); }
+static bool text_true(const std::string& v) { return v == "True" || v == "true" || v == "1"; }
+static std::string unquote(std::string t) {
+    size_t a = t.find_first_not_of(" \t\n\"'"), b = t.find_last_not_of(" \t\n\"'");
+    return a == std::string::npos ? std::string() : t.substr(a, b - a + 1);
+}
+// scaling=LinearBase(scale_factor=1.0) / LogBase(base=10, custom_labels=True) (scale.py). false when the text is something else.
+static bool apply_scaling_text(NumberLineOptions& o, const std::string& text) {
+    std::string t = trimmed(text);
+    size_t open = t.find('(');
+    if (t == "None") { o.scale_base = 0; o.scale_factor = 1; o.scale_custom_labels = false; return true; }
+    if (open == std::string::npos || t.back() != ')') return false;
+    std::string name = trimmed(t.substr(0, open));
+    if (name.rfind("manim.", 0) == 0) name.erase(0, 6);
+    std::vector<std::string> names = name == "LogBase" ? std::vector<std::string>{"base", "custom_labels"} : std::vector<std::string>{"scale_factor"};
+    if (name != "LogBase" && name != "LinearBase") return false;
+    double base = 10, factor = 1;
+    bool custom = name == "LogBase";
+    size_t position = 0;
+    for (auto& arg : top_level_split(t.substr(open + 1, t.size() - open - 2))) {
+        std::string a = trimmed(arg), key, value = a;
+        if (a.empty()) continue;
+        size_t eq = a.find('=');
+        if (eq != std::string::npos && eq > 0 && eq + 1 < a.size() && a[eq + 1] != '=' && a.find_first_of("([{\"'") > eq) {
+            key = trimmed(a.substr(0, eq));
+            value = trimmed(a.substr(eq + 1));
+        } else if (position < names.size()) key = names[position++];
+        else return false;
+        if (key == "base") base = eval_number_text(value);
+        else if (key == "scale_factor") factor = eval_number_text(value);
+        else if (key == "custom_labels") custom = text_true(value);
+        else return false;
+    }
+    if (name == "LogBase") { o.scale_base = base; o.scale_factor = 1; o.scale_custom_labels = custom; }
+    else { o.scale_base = 0; o.scale_factor = factor; o.scale_custom_labels = false; }
+    return true;
+}
+// false when the key is not a NumberLine option the engine knows
+static bool apply_nl_key(NumberLineOptions& o, const std::string& k, const std::string& v) {
+    if (k == "include_numbers") o.include_numbers = text_true(v);
+    else if (k == "include_ticks") o.include_ticks = text_true(v);
+    else if (k == "include_tip") o.include_tip = text_true(v);
+    else if (k == "exclude_origin_tick") o.exclude_origin_tick = text_true(v);
+    else if (k == "tick_size") o.tick_size = eval_number_text(v);
+    else if (k == "longer_tick_multiple") o.longer_tick_multiple = eval_number_text(v);
+    else if (k == "numbers_with_elongated_ticks") o.numbers_with_elongated_ticks = v == "None" ? std::vector<double>{} : numbers_in(v);
+    else if (k == "rotation") o.rotation = eval_number_text(v);
+    else if (k == "scaling") return apply_scaling_text(o, v);
+    else if (k == "stroke_width") o.stroke_width = eval_number_text(v);
+    else if (k == "color" || k == "stroke_color") o.color = parse_color(v);
+    else if (k == "tip_width") o.tip_width = eval_number_text(v);
+    else if (k == "tip_height") o.tip_height = eval_number_text(v);
+    else if (k == "tip_shape") o.tip_shape = v == "None" ? "" : v;
+    else if (k == "font_size") o.font_size = eval_number_text(v);
+    else if (k == "label_direction") o.label_direction = eval_vec_text(v);
+    else if (k == "line_to_number_buff") o.line_to_number_buff = eval_number_text(v);
+    else if (k == "numbers_to_exclude") o.numbers_to_exclude = v == "None" ? std::vector<double>{} : numbers_in(v);
+    else if (k == "numbers_to_include") { o.has_numbers_to_include = v != "None"; o.numbers_to_include = o.has_numbers_to_include ? numbers_in(v) : std::vector<double>{}; }
+    else if (k == "unit_size") o.unit_size = eval_number_text(v);
+    else if (k == "length") o.length = v == "None" ? -1 : eval_number_text(v);
+    else if (k == "decimal_number_config") {
+        for (auto& [ck, cv] : dict_of(v)) if (ck == "num_decimal_places") o.num_decimal_places = (int)eval_number_text(cv);
+    } else return false;
+    return true;
+}
+static void apply_nl_dict(NumberLineOptions& o, const std::map<std::string, std::string>& cfg, const char* who, BuildCtx* ctx) {
+    for (auto& [k, v] : cfg)
+        if (!apply_nl_key(o, k, v)) {
+            std::string msg = std::string(who) + ": the axis option '" + k + "' is not available in the C++ engine" +
+                              (k == "scaling" ? " (only LogBase(...) / LinearBase(...) are known)" : "");
+            if (ctx && ctx->warnings) ctx->warnings->push_back(msg);
+        }
+}
+// The NumberLine keyword parameters (the same list serves UnitInterval with its own defaults).
+static std::vector<ParamDef> number_line_params(bool unit_interval) {
+    std::vector<ParamDef> ps;
+    if (unit_interval) ps.push_back(Pf("unit_size", 10.0, 0.5, 14));
+    else {
+        ps.push_back(P("x_range", PK::FloatList, json::array({-7, 7, 1})));
+        ps.push_back(Pf("length", nullptr, 0.5, 14));
+        ps.push_back(Pf("unit_size", 1.0, 0.05, 5));
+    }
+    if (unit_interval) { ps.push_back(Pf("length", nullptr, 0.5, 14)); }
+    for (auto& d : {P("include_tip", PK::Bool, false), P("include_ticks", PK::Bool, true), P("include_numbers", PK::Bool, false),
+                    Pf("font_size", 36.0, 4, 100), Pv("label_direction", V(DOWN)), Pf("line_to_number_buff", 0.25, 0, 2),
+                    P("numbers_to_exclude", PK::FloatList, nullptr), P("numbers_to_include", PK::FloatList, nullptr),
+                    Pf("tick_size", 0.1, 0, 1), Pf("longer_tick_multiple", 2.0, 1, 5),
+                    P("numbers_with_elongated_ticks", PK::FloatList, nullptr), P("exclude_origin_tick", PK::Bool, false),
+                    Pf("tip_width", 0.35, 0.05, 1),
+                    Pa("rotation", 0.0), Pf("tip_height", 0.35, 0.05, 1), P("tip_shape", PK::Python, nullptr, "a tip class, e.g. StealthTip"),
+                    P("decimal_number_config", PK::Python, nullptr, "e.g. {\"num_decimal_places\": 1}"),
+                    P("scaling", PK::Python, nullptr, "LogBase(base=10, custom_labels=True) / LinearBase(scale_factor)"),
+                    P("label_constructor", PK::Python, nullptr, "MathTex (the default) / Tex / Text (not ported)")})
+        ps.push_back(d);
+    return ps;
+}
+static NumberLineOptions number_line_from_params(const ParamReader& p, BuildCtx& ctx, bool unit_interval) {
+    NumberLineOptions o;
+    if (unit_interval) {
+        o.x_min = 0; o.x_max = 1; o.x_step = 0.1; o.unit_size = 10; o.numbers_with_elongated_ticks = {0, 1}; o.num_decimal_places = 1;
+    } else if (p.is_set("x_range")) {
+        auto r = p.floats("x_range");
+        while (r.size() < 3) r.push_back(1);
+        o.x_min = r[0]; o.x_max = r[1]; o.x_step = r[2];
+        if (!p.is_set("decimal_number_config")) {  // _decimal_places_from_step
+            o.num_decimal_places = 0;
+            double st = r[2];
+            while (o.num_decimal_places < 8 && std::abs(st - std::nearbyint(st)) > 1e-9) { st *= 10; ++o.num_decimal_places; }
+        }
+    }
+    if (p.is_set("length")) o.length = p.f("length");
+    if (p.is_set("unit_size")) o.unit_size = p.f("unit_size");
+    if (p.is_set("include_tip")) o.include_tip = p.b("include_tip");
+    if (p.is_set("include_ticks")) o.include_ticks = p.b("include_ticks");
+    if (p.is_set("include_numbers")) o.include_numbers = p.b("include_numbers");
+    if (p.is_set("font_size")) o.font_size = p.f("font_size");
+    if (p.is_set("label_direction")) o.label_direction = p.vec("label_direction", DOWN);
+    if (p.is_set("line_to_number_buff")) o.line_to_number_buff = p.f("line_to_number_buff");
+    if (p.is_set("numbers_to_exclude")) o.numbers_to_exclude = p.floats("numbers_to_exclude");
+    if (p.is_set("numbers_to_include")) { o.has_numbers_to_include = true; o.numbers_to_include = p.floats("numbers_to_include"); }
+    if (p.is_set("tick_size")) o.tick_size = p.f("tick_size");
+    if (p.is_set("longer_tick_multiple")) o.longer_tick_multiple = p.f("longer_tick_multiple");
+    if (p.is_set("numbers_with_elongated_ticks")) o.numbers_with_elongated_ticks = p.floats("numbers_with_elongated_ticks");
+    if (p.is_set("exclude_origin_tick")) o.exclude_origin_tick = p.b("exclude_origin_tick");
+    if (p.is_set("tip_width")) o.tip_width = p.f("tip_width");
+    if (p.is_set("tip_height")) o.tip_height = p.f("tip_height");
+    if (p.is_set("tip_shape")) o.tip_shape = unquote(p.s("tip_shape")) == "None" ? "" : unquote(p.s("tip_shape"));
+    if (p.is_set("decimal_number_config")) apply_nl_key(o, "decimal_number_config", p.s("decimal_number_config"));
+    if (p.is_set("stroke_width")) o.stroke_width = p.f("stroke_width");
+    if (p.is_set("color")) o.color = p.color("color");
+    else if (p.is_set("stroke_color")) o.color = p.color("stroke_color");
+    if (p.is_set("scaling") && !apply_scaling_text(o, p.s("scaling")) && ctx.warnings)
+        ctx.warnings->push_back("NumberLine: scaling=" + p.s("scaling") + " is not LogBase(...) / LinearBase(...)");
+    if (p.is_set("label_constructor") && ctx.warnings && p.s("label_constructor") != "None")
+        ctx.warnings->push_back("NumberLine: 'label_constructor' is not available in the C++ engine");
+    if (p.is_set("rotation")) o.rotation = p.f("rotation");
+    return o;
+}
+// background_line_style / faded_line_style of the planes: {"stroke_color": TEAL, "stroke_width": 4, "stroke_opacity": 0.6}
+static void apply_plane_style(PlaneLineStyle& s, const std::map<std::string, std::string>& cfg) {
+    for (auto& [k, v] : cfg) {
+        if (k == "stroke_color" || k == "color") s.color = parse_color(v);
+        else if (k == "stroke_width") s.width = eval_number_text(v);
+        else if (k == "stroke_opacity") s.opacity = eval_number_text(v);
+    }
+}
+
+static void rescale_to_fit(VMobject& m, double length, int dim, bool stretch);
+// Graph / DiGraph constructor arguments -> GraphConfig. add_vertices / add_edges / change_layout read the arguments they share
+// with the constructor in the same way (a parameter that is not there is not set).
+static GraphConfig graph_config_from(const ParamReader& p, BuildCtx& ctx, bool directed) {
+    GraphConfig c;
+    c.directed = directed;
+    for (auto& row : rows_of(p.s("vertices"))) for (auto& item : row) c.vertices.push_back(item);
+    for (auto& row : rows_of(p.s("edges"))) {
+        if (row.size() != 2) throw std::runtime_error("Graph: edges must be pairs, e.g. [(1, 2), (2, 3)]");
+        c.edges.push_back({row[0], row[1]});
+    }
+    auto warn = [&](const std::string& msg) { if (ctx.warnings) ctx.warnings->push_back(msg); };
+    auto same = [](const std::string& a, const std::string& b) {
+        char *ea = nullptr, *eb = nullptr;
+        double x = std::strtod(a.c_str(), &ea), y = std::strtod(b.c_str(), &eb);
+        return a == b || (!a.empty() && !b.empty() && *ea == 0 && *eb == 0 && x == y);
+    };
+    auto is_vertex = [&](const std::string& k) { for (auto& v2 : c.vertices) if (same(v2, k)) return true; return false; };
+    auto kwargs_of = [](const std::string& text) {
+        GraphKwargs out;
+        for (auto& [k, val] : dict_of(text)) out[k] = val;
+        return out;
+    };
+    // labels: True / False, or a dict of label mobjects
+    {
+        const json& r = p.raw("labels");
+        std::string t = r.is_string() ? r.get<std::string>() : "";
+        if (r.is_boolean()) c.labels = r.get<bool>();
+        else if (t == "True" || t == "true") c.labels = true;
+        else if (t.find('{') != std::string::npos) {
+            for (auto& [k, val] : dict_of(t)) {
+                size_t open = val.find('(');
+                std::string ctor = trimmed(val.substr(0, open == std::string::npos ? 0 : open)), text, color;
+                size_t q = val.find_first_of("\"'", open == std::string::npos ? 0 : open);
+                if (open == std::string::npos || q == std::string::npos || (ctor != "MathTex" && ctor != "Tex" && ctor != "Text")) {
+                    warn("Graph: the label of " + k + " must be MathTex(...), Tex(...) or Text(...) with a string; MathTex(\"" + k + "\") is used");
+                    c.label_mobjects[k] = {"MathTex", k, ""};
+                    continue;
+                }
+                size_t e = val.find(val[q], q + 1);
+                text = val.substr(q + 1, e == std::string::npos ? std::string::npos : e - q - 1);
+                size_t col = val.find("color=", e == std::string::npos ? q : e);
+                if (col != std::string::npos) {
+                    size_t end = val.find_first_of(",)", col);
+                    color = unquote(val.substr(col + 6, end == std::string::npos ? std::string::npos : end - col - 6));
+                }
+                c.label_mobjects[k] = {ctor, text, color};
+            }
+        }
+    }
+    c.label_fill_color = p.color("label_fill_color", Color{0, 0, 0, 1});
+    c.layout_scale = p.f("layout_scale", 2);
+    if (p.is_set("layout_config") && p.s("layout_config") != "None") c.layout_config = kwargs_of(p.s("layout_config"));
+    if (p.is_set("partitions") && p.s("partitions") != "None") c.partitions = rows_of(p.s("partitions"));
+    if (p.is_set("root_vertex") && p.s("root_vertex") != "None") { c.root_vertex = unquote(p.s("root_vertex")); c.has_root_vertex = true; }
+    if (c.layout_config.count("partitions") && c.partitions.empty()) c.partitions = rows_of(c.layout_config["partitions"]);
+    if (c.layout_config.count("root_vertex") && !c.has_root_vertex) { c.root_vertex = unquote(c.layout_config["root_vertex"]); c.has_root_vertex = true; }
+    for (const char* ignored : {"vertex_type", "edge_type", "vertex_mobjects"})
+        if (p.is_set("extra_kwargs") && p.s("extra_kwargs").find(ignored) != std::string::npos)
+            warn(std::string("Graph: ") + ignored + " is not available in the C++ engine and was ignored (Dot and Line are used)");
+    // vertex_config: the keys that are no vertex are options for all of them
+    if (p.is_set("vertex_config") && p.s("vertex_config") != "None") {
+        for (auto& [k, val] : dict_of(p.s("vertex_config"))) {
+            if (is_vertex(k) && val.find('{') != std::string::npos) c.vertex_config[k] = kwargs_of(val);
+            else c.default_vertex_config[k] = val;
+        }
+    }
+    // edge_config: tuples are edges, tip_config the arrow tips, the rest options for all edges
+    if (p.is_set("edge_config") && p.s("edge_config") != "None") {
+        auto pair_of = [&](const std::string& key, std::pair<std::string, std::string>& out) {
+            std::string t = key;
+            size_t a = t.find('('), b = t.rfind(')');
+            if (a == std::string::npos || b == std::string::npos) return false;
+            auto items = std::vector<std::string>();
+            std::string cur;
+            for (size_t i = a + 1; i < b; ++i) { if (t[i] == ',') { items.push_back(unquote(cur)); cur.clear(); } else cur += t[i]; }
+            items.push_back(unquote(cur));
+            if (items.size() != 2) return false;
+            out = {items[0], items[1]};
+            return true;
+        };
+        for (auto& [k, val] : dict_of(p.s("edge_config"))) {
+            std::pair<std::string, std::string> e;
+            if (k == "tip_config") c.default_tip_config = kwargs_of(val);
+            else if (pair_of(k, e)) {
+                GraphKwargs kw = kwargs_of(val);
+                auto tip = kw.find("tip_config");
+                if (tip != kw.end()) { c.tip_config[e] = kwargs_of(tip->second); kw.erase(tip); }
+                c.edge_config[e] = kw;
+            } else c.default_edge_config[k] = val;
+        }
+        for (auto& [e, kw] : c.edge_config) if (!c.tip_config.count(e)) c.tip_config[e] = c.default_tip_config;
+    }
+    std::string layout = p.s("layout", "\"spring\"");
+    if (layout.find('{') != std::string::npos) {
+        for (auto& [k, val] : dict_of(layout)) {
+            Vec3 at;
+            try { at = eval_vec_text(val); }
+            catch (std::exception&) {
+                auto xs = numbers_in(val);
+                if (xs.size() < 2) throw std::runtime_error("Graph: the position of " + k + " must be [x, y, z] or a point such as LEFT or UP + RIGHT");
+                at = Vec3{xs[0], xs[1], xs.size() > 2 ? xs[2] : 0};
+            }
+            c.positions.push_back({k, at});
+        }
+    } else {
+        size_t a = layout.find_first_not_of(" \"'"), b = layout.find_last_not_of(" \"'");
+        c.layout = a == std::string::npos ? "spring" : layout.substr(a, b - a + 1);
+    }
+    return c;
+}
+
+// add_vertices / add_edges / remove_* / change_layout: the call as a GraphConfig. The *args are joined into the list text the
+// constructor takes, `positions` is the layout dict.
+static GraphConfig graph_call_config(const ParamReader& p, BuildCtx& c, bool directed, const std::string& vertices, const std::string& edges) {
+    json vals = p.values();
+    auto join = [&](const char* name) {
+        std::string s = "[";
+        const json& r = p.raw(name);
+        if (r.is_array()) for (auto& x : r) s += (s.size() > 1 ? ", " : "") + (x.is_string() ? x.get<std::string>() : x.dump());
+        return s + "]";
+    };
+    vals["vertices"] = vertices.empty() ? "[]" : join(vertices.c_str());
+    vals["edges"] = edges.empty() ? "[]" : join(edges.c_str());
+    std::vector<ParamDef> defs = p.defs();
+    if (std::any_of(defs.begin(), defs.end(), [](const ParamDef& d) { return d.name == "positions"; })) {  // (change_layout has `layout` itself)
+        if (p.is_set("positions")) vals["layout"] = p.s("positions");
+        else vals.erase("layout");
+    }
+    ParamReader q(defs, vals);
+    return graph_config_from(q, c, directed);
+}
+
+static std::vector<MobjectDef> native_mobjects() {
+    std::vector<MobjectDef> v;
+    auto vertices = P("vertices", PK::PointList, json::array({V({-1, -1, 0}), V({1, -1, 0}), V({0, 1, 0})}));
+    vertices.positional = vertices.variadic = true;
+
+    v.push_back(M("Circle", "Geometry", {Pf("radius", 1.0, 0.01, 8), Pv("arc_center", V(ORIGIN))},
+                  [](auto& p, auto&) { auto m = Circle(p.f("radius", 1)); m->shift(p.vec("arc_center")); return m; }, "A circle."));
+    v.push_back(M("Circle.from_three_points", "Geometry", {pos(Pv("p1", V(LEFT))), pos(Pv("p2", V(UP))), pos(Pv("p3", V(RIGHT)))},
+                  [](auto& p, auto&) {  // the centre is where the perpendicular bisectors of p1 p2 and p2 p3 meet
+                      Vec3 a = p.vec("p1"), b = p.vec("p2"), c = p.vec("p3");
+                      double d = 2 * (a.x * (b.y - c.y) + b.x * (c.y - a.y) + c.x * (a.y - b.y));
+                      if (std::abs(d) < 1e-12) throw std::runtime_error("Circle.from_three_points: the points are on one line");
+                      double a2 = a.x * a.x + a.y * a.y, b2 = b.x * b.x + b.y * b.y, c2 = c.x * c.x + c.y * c.y;
+                      Vec3 centre{(a2 * (b.y - c.y) + b2 * (c.y - a.y) + c2 * (a.y - b.y)) / d,
+                                  (a2 * (c.x - b.x) + b2 * (a.x - c.x) + c2 * (b.x - a.x)) / d, 0};
+                      auto m = Circle((a - centre).norm());
+                      m->shift(centre);
+                      return m;
+                  }, "Circle.from_three_points(p1, p2, p3): the circle through the three points."));
+    v.push_back(M("Dot", "Geometry", {Pv("point", V(ORIGIN)), Pf("radius", 0.08, 0.005, 1)},
+                  [](auto& p, auto&) { return Dot(p.vec("point"), p.f("radius")); }, "A small filled circle."));
+    v.push_back(M("Ellipse", "Geometry", {Pf("width", 2.0, 0.01, 14), Pf("height", 1.0, 0.01, 8), Pv("arc_center", V(ORIGIN))},
+                  [](auto& p, auto&) { auto m = Ellipse(p.f("width"), p.f("height")); m->shift(p.vec("arc_center")); return m; }));
+    v.push_back(M("Arc", "Geometry",
+                  {Pf("radius", 1.0, 0.01, 8), Pa("start_angle", 0.0), Pa("angle", TAU / 4), Pi("num_components", 9, 2, 40),
+                   Pv("arc_center", V(ORIGIN))},
+                  [](auto& p, auto&) { return Arc(p.f("radius"), p.f("start_angle"), p.f("angle"), p.i("num_components"), p.vec("arc_center")); }));
+    v.push_back(M("Annulus", "Geometry", {Pf("inner_radius", 1.0, 0, 8), Pf("outer_radius", 2.0, 0, 8), Pv("arc_center", V(ORIGIN))},
+                  [](auto& p, auto&) { auto m = Annulus(p.f("inner_radius"), p.f("outer_radius")); m->shift(p.vec("arc_center")); return m; }));
+    v.push_back(M("Sector", "Geometry", {Pf("radius", 1.0, 0.01, 8), Pa("start_angle", 0.0), Pa("angle", TAU / 4), Pv("arc_center", V(ORIGIN))},
+                  [](auto& p, auto&) { auto m = Sector(p.f("radius"), p.f("start_angle"), p.f("angle")); m->shift(p.vec("arc_center")); return m; }));
+    v.push_back(M("Square", "Geometry", {Pf("side_length", 2.0, 0.01, 8), Pf("grid_xstep", nullptr, 0, 8), Pf("grid_ystep", nullptr, 0, 8)},
+                  [](auto& p, auto&) { return Square(p.f("side_length"), p.f("grid_xstep"), p.f("grid_ystep")); }));
+    v.push_back(M("Rectangle", "Geometry", {Pf("width", 4.0, 0.01, 14), Pf("height", 2.0, 0.01, 8), Pf("grid_xstep", nullptr, 0, 8), Pf("grid_ystep", nullptr, 0, 8)},
+                  [](auto& p, auto&) { return Rectangle(p.f("width"), p.f("height"), p.f("grid_xstep"), p.f("grid_ystep")); }));
+    v.push_back(M("RoundedRectangle", "Geometry",
+                  {Pf("width", 4.0, 0.01, 14), Pf("height", 2.0, 0.01, 8), Pf("corner_radius", 0.5, -4, 4)},
+                  [](auto& p, auto&) { return RoundedRectangle(p.f("width"), p.f("height"), p.f("corner_radius")); }));
+    v.push_back(M("Triangle", "Geometry", {Pf("radius", 1.0, 0.01, 8), Pa("start_angle", nullptr)},
+                  [](auto& p, auto&) { return Triangle(p.f("radius"), p.is_set("start_angle") ? p.f("start_angle") : -1e9); }));
+    v.push_back(M("RegularPolygon", "Geometry", {Pi("n", 6, 3, 20), Pf("radius", 1.0, 0.01, 8), Pa("start_angle", nullptr)},
+                  [](auto& p, auto&) { return RegularPolygon(p.i("n"), p.f("radius"), p.is_set("start_angle") ? p.f("start_angle") : -1e9); }));
+    v.push_back(M("Star", "Geometry",
+                  {Pi("n", 5, 3, 20), Pf("outer_radius", 1.0, 0.01, 8), Pf("inner_radius", nullptr, 0, 8),
+                   Pf("density", 2, 1, 10), Pa("start_angle", TAU / 4)},
+                  [](auto& p, auto&) {
+                      return Star(p.i("n"), p.f("outer_radius"), p.f("inner_radius", -1), p.f("density"), p.f("start_angle"));
+                  }));
+    v.push_back(M("Polygon", "Geometry", {vertices}, [](auto& p, auto&) { return Polygon(p.points("vertices")); }));
+    // start / end of a Line: a point, or a mobject (its boundary point towards the other end, Line._set_start_and_end_attrs)
+    auto Pend = [](const char* n, const Vec3& def) { auto q = Pmp(n); q.positional = false; q.required = false; q.def = V(def); return q; };
+    auto arrow_params = [Pend](bool with_ends) {
+        std::vector<ParamDef> ps;
+        if (with_ends) { ps.push_back(Pend("start", LEFT)); ps.push_back(Pend("end", RIGHT)); }
+        ps.push_back(Pf("buff", 0.25, 0, 2));
+        ps.push_back(Pf("stroke_width", 6.0, 0, 20));
+        ps.push_back(Pf("max_tip_length_to_length_ratio", 0.25, 0, 1));
+        ps.push_back(Pf("max_stroke_width_to_length_ratio", 5.0, 0, 20));
+        ps.push_back(Pf("tip_length", 0.35, 0.01, 2));
+        ps.push_back(P("tip_shape", PK::Python, nullptr, "a tip class, e.g. ArrowCircleFilledTip or StealthTip"));
+        ps.push_back(P("tip_style", PK::Python, nullptr, "style of the tip, e.g. {'fill_opacity': 0, 'stroke_width': 3}"));
+        ps.push_back(Pa("path_arc", 0.0));
+        return ps;
+    };
+    v.push_back(M("Line", "Geometry", {Pend("start", LEFT), Pend("end", RIGHT), Pf("buff", 0.0, 0, 2), Pa("path_arc", 0.0)},
+                  [](auto& p, BuildCtx& c) {
+                      Vec3 s, e;
+                      line_endpoints(p, c, s, e);
+                      return Line(s, e, p.f("buff"), p.f("path_arc"));
+                  }));
+    v.push_back(M("DashedLine", "Geometry",
+                  {Pend("start", LEFT), Pend("end", RIGHT), Pf("dash_length", 0.05, 0.01, 1), Pf("dashed_ratio", 0.5, 0.05, 1),
+                   Pf("buff", 0.0, 0, 2), Pa("path_arc", 0.0)},
+                  [](auto& p, BuildCtx& c) {
+                      Vec3 s, e;
+                      line_endpoints(p, c, s, e);
+                      return DashedLine(s, e, p.f("dash_length"), p.f("dashed_ratio"), p.f("buff"), p.f("path_arc"));
+                  }));
+    v.push_back(M("Arrow", "Geometry", arrow_params(true),
+                  [](auto& p, BuildCtx& c) {
+                      Vec3 s, e;
+                      line_endpoints(p, c, s, e);
+                      return Arrow(s, e, p.f("buff"), p.f("stroke_width"), p.f("max_tip_length_to_length_ratio"),
+                                   p.f("max_stroke_width_to_length_ratio"), p.f("tip_length"), false, p.s("tip_shape"), "",
+                                   p.f("path_arc"), tip_style_of(p));
+                  }));
+    {
+        auto ps = arrow_params(true);
+        ps.push_back(P("tip_shape_end", PK::Python, nullptr, "tip class at the end (same as tip_shape)"));
+        ps.push_back(P("tip_shape_start", PK::Python, nullptr, "tip class at the start"));
+        v.push_back(M("DoubleArrow", "Geometry", ps, [](auto& p, BuildCtx& c) {
+            Vec3 s, e;
+            line_endpoints(p, c, s, e);
+            std::string end_shape = p.is_set("tip_shape_end") ? p.s("tip_shape_end") : p.s("tip_shape");
+            return Arrow(s, e, p.f("buff"), p.f("stroke_width"), p.f("max_tip_length_to_length_ratio"),
+                         p.f("max_stroke_width_to_length_ratio"), p.f("tip_length"), true, end_shape, p.s("tip_shape_start"),
+                         p.f("path_arc"), tip_style_of(p));
+        }));
+    }
+    {
+        auto ps = arrow_params(false);
+        for (auto& q : ps) if (q.name == "buff") q.def = 0.0;
+        ps.insert(ps.begin(), Pv("direction", V(RIGHT)));
+        v.push_back(M("Vector", "Geometry", ps, [](auto& p, auto&) {
+            auto m = Arrow(ORIGIN, p.vec("direction"), p.f("buff"), p.f("stroke_width"), p.f("max_tip_length_to_length_ratio"),
+                           p.f("max_stroke_width_to_length_ratio"), p.f("tip_length"), false, p.s("tip_shape"), "",
+                           p.f("path_arc"), tip_style_of(p));
+            m->type_name = "Vector";
+            return m;
+        }));
+    }
+    {
+        auto t = P("text", PK::String, "Hello"); t.positional = true; t.required = true;
+        v.push_back(M("Text", "Text",
+                      {t, Pf("font_size", 48.0, 4, 200), P("font", PK::String, ""),
+                       Pe("weight", "NORMAL", {"NORMAL", "BOLD", "LIGHT", "THIN", "SEMIBOLD", "HEAVY", "ULTRALIGHT", "SEMILIGHT", "BOOK", "MEDIUM",
+                                               "ULTRABOLD", "ULTRAHEAVY"}),
+                       Pe("slant", "NORMAL", {"NORMAL", "ITALIC", "OBLIQUE"}), Pf("line_spacing", -1.0, -1, 3),
+                       P("disable_ligatures", PK::Bool, false), Pi("tab_width", 4, 0, 16),
+                       P("t2c", PK::Python, nullptr, "colour of words / [a:b] slices, e.g. {\"world\": RED}"),
+                       P("t2f", PK::Python, nullptr, "font of words, e.g. {\"world\": \"Arial\"}"),
+                       P("t2g", PK::Python, nullptr, "gradient of words, e.g. {\"world\": [RED, BLUE]}"),
+                       P("t2s", PK::Python, nullptr, "slant of words, e.g. {\"world\": ITALIC}"),
+                       P("t2w", PK::Python, nullptr, "weight of words, e.g. {\"world\": BOLD}"),
+                       P("gradient", PK::Python, nullptr, "a list of colours over the whole text"),
+                       Pf("height", nullptr, 0.01, 30), Pf("width", nullptr, 0.01, 30), P("should_center", PK::Bool, true)},
+                      [](auto& p, auto&) {
+                          TextOptions o;
+                          if (p.is_set("height")) o.height = p.f("height");
+                          if (p.is_set("width")) o.width = p.f("width");
+                          o.should_center = p.b("should_center", true);
+                          if (p.is_set("color")) o.color = p.color("color");
+                          o.disable_ligatures = p.b("disable_ligatures");
+                          o.tab_width = (int)p.f("tab_width", 4);
+                          auto dict = [&](const char* name) { return p.is_set(name) ? dict_of(p.s(name)) : std::map<std::string, std::string>{}; };
+                          for (auto& kv : dict("t2c")) o.t2c.push_back({kv.first, parse_color(kv.second)});
+                          for (auto& kv : dict("t2f")) o.t2f.push_back(kv);
+                          for (auto& kv : dict("t2s")) o.t2s.push_back(kv);
+                          for (auto& kv : dict("t2w")) o.t2w.push_back(kv);
+                          for (auto& kv : dict("t2g")) o.t2g.push_back({kv.first, colors_in(kv.second)});
+                          if (p.is_set("gradient")) o.gradient = colors_in(p.s("gradient"));
+                          return Text(p.s("text"), p.f("font_size"), p.s("font"), p.s("weight"), p.s("slant"), p.f("line_spacing", -1), o);
+                      },
+                      "Text rendered with Pango, like Manim's Text."));
+    }
+    {
+        auto t = P("text", PK::String, "<b>Bold</b> and <span foreground=\"#58C4DD\">blue</span>"); t.positional = true; t.required = true;
+        v.push_back(M("MarkupText", "Text",
+                      {t, Pf("font_size", 48.0, 4, 200), P("font", PK::String, ""),
+                       Pe("weight", "NORMAL", {"NORMAL", "BOLD", "LIGHT", "THIN", "SEMIBOLD", "HEAVY", "ULTRALIGHT", "SEMILIGHT", "BOOK", "MEDIUM",
+                                               "ULTRABOLD", "ULTRAHEAVY"}),
+                       Pe("slant", "NORMAL", {"NORMAL", "ITALIC", "OBLIQUE"}), P("justify", PK::Bool, false),
+                       Pf("line_spacing", -1.0, -1, 3), P("gradient", PK::Python, nullptr, "a list of colours over the whole text"),
+                       Pf("height", nullptr, 0.01, 30), Pf("width", nullptr, 0.01, 30), P("should_center", PK::Bool, true),
+                       P("disable_ligatures", PK::Bool, false)},
+                      [](auto& p, auto&) {
+                          return MarkupText(p.s("text"), p.f("font_size", 48), p.s("font"), p.s("weight"), p.s("slant"),
+                                            p.is_set("color") ? p.color("color") : Color{1, 1, 1, 1}, p.b("justify"), p.f("line_spacing", -1),
+                                            p.is_set("gradient") ? colors_in(p.s("gradient")) : std::vector<Color>{},
+                                            p.is_set("height") ? p.f("height") : -1, p.is_set("width") ? p.f("width") : -1, p.b("should_center", true), p.b("disable_ligatures"));
+                      }, "Text with Pango markup: <b>, <i>, <u>, <span foreground=...>, <sub>, <gradient from=... to=...>."));
+    }
+    v.push_back(M("NumberLine", "Coordinate systems", number_line_params(false),
+                  [](auto& p, BuildCtx& c) { return NumberLine(number_line_from_params(p, c, false)); }));
+    v.push_back(M("UnitInterval", "Coordinate systems", number_line_params(true),
+                  [](auto& p, BuildCtx& c) { return UnitInterval(number_line_from_params(p, c, true)); }));
+    v.push_back(M("Axes", "Coordinate systems",
+                  {P("x_range", PK::FloatList, json::array({-7, 7, 1})), P("y_range", PK::FloatList, json::array({-4, 4, 1})),
+                   Pf("x_length", 12.0, 0.5, 14), Pf("y_length", 6.0, 0.5, 8), P("tips", PK::Bool, true),
+                   P("axis_config", PK::Python, nullptr, "e.g. {\"include_numbers\": True, \"font_size\": 24, \"color\": BLUE}"),
+                   P("x_axis_config", PK::Python, nullptr), P("y_axis_config", PK::Python, nullptr)},
+                  [](auto& p, BuildCtx& c) {
+                      auto xr = p.floats("x_range"), yr = p.floats("y_range");
+                      while (xr.size() < 3) xr.push_back(1);
+                      while (yr.size() < 3) yr.push_back(1);
+                      NumberLineOptions o[2];
+                      for (int axis = 0; axis < 2; ++axis) {
+                          auto& r = axis == 0 ? xr : yr;
+                          o[axis].x_min = r[0]; o[axis].x_max = r[1]; o[axis].x_step = r[2];
+                          const char* ln = axis == 0 ? "x_length" : "y_length";
+                          // x_length=None: NumberLine(length=None) keeps its unit_size (1)
+                          bool none_length = p.values().is_object() && p.values().contains(ln) && p.values()[ln].is_null();
+                          o[axis].length = none_length ? -1 : p.f(ln);
+                          o[axis].include_tip = p.b("tips");
+                          o[axis].numbers_to_exclude = {0};
+                          if (axis == 1) { o[axis].rotation = PI / 2; o[axis].label_direction = LEFT; }
+                          o[axis].num_decimal_places = 0;  // _decimal_places_from_step
+                          double st = r[2];
+                          while (o[axis].num_decimal_places < 8 && std::abs(st - std::nearbyint(st)) > 1e-9) { st *= 10; ++o[axis].num_decimal_places; }
+                          if (p.is_set("axis_config")) apply_nl_dict(o[axis], dict_of(p.s("axis_config")), "Axes", &c);
+                          const char* own = axis == 0 ? "x_axis_config" : "y_axis_config";
+                          if (p.is_set(own)) apply_nl_dict(o[axis], dict_of(p.s(own)), "Axes", &c);
+                          // the origin tick is removed for a LinearBase scale only (the "0" of a LogBase is 10^0)
+                          o[axis].exclude_origin_tick = o[axis].scale_base <= 0;
+                      }
+                      return Axes(o[0], o[1]);
+                  }));
+    v.push_back(M("NumberPlane", "Coordinate systems",
+                  {P("x_range", PK::FloatList, json::array({-7.111111111111111, 7.111111111111111, 1})),
+                   P("y_range", PK::FloatList, json::array({-4, 4, 1})), Pf("x_length", nullptr, 0.5, 14),
+                   Pf("y_length", nullptr, 0.5, 8),
+                   P("background_line_style", PK::Python, nullptr, "e.g. {\"stroke_color\": TEAL, \"stroke_width\": 4, \"stroke_opacity\": 0.6}"),
+                   P("faded_line_style", PK::Python, nullptr, "the style of the faded lines (default: the background style, halved)"),
+                   Pi("faded_line_ratio", 1, 0, 10), P("axis_config", PK::Python, nullptr), P("x_axis_config", PK::Python, nullptr),
+                   P("y_axis_config", PK::Python, nullptr)},
+                  [](auto& p, BuildCtx& c) {
+                      NumberPlaneOptions o;
+                      auto xr = p.floats("x_range"), yr = p.floats("y_range");
+                      while (xr.size() < 3) xr.push_back(1);
+                      while (yr.size() < 3) yr.push_back(1);
+                      o.x.x_min = xr[0]; o.x.x_max = xr[1]; o.x.x_step = xr[2];
+                      o.y.x_min = yr[0]; o.y.x_max = yr[1]; o.y.x_step = yr[2];
+                      o.x.length = p.f("x_length", -1);
+                      o.y.length = p.f("y_length", -1);
+                      for (auto* a : {&o.x, &o.y}) {
+                          a->num_decimal_places = 0;  // _decimal_places_from_step
+                          double st = a == &o.x ? xr[2] : yr[2];
+                          while (a->num_decimal_places < 8 && std::abs(st - std::nearbyint(st)) > 1e-9) { st *= 10; ++a->num_decimal_places; }
+                          if (p.is_set("axis_config")) apply_nl_dict(*a, dict_of(p.s("axis_config")), "NumberPlane", &c);
+                          const char* own = a == &o.x ? "x_axis_config" : "y_axis_config";
+                          if (p.is_set(own)) apply_nl_dict(*a, dict_of(p.s(own)), "NumberPlane", &c);
+                          if ((a->scale_base > 0 || a->scale_factor != 1) && c.warnings) {
+                              c.warnings->push_back("NumberPlane: 'scaling' is only supported on Axes and NumberLine");
+                              a->scale_base = 0; a->scale_factor = 1; a->scale_custom_labels = false;
+                          }
+                          a->exclude_origin_tick = true;
+                      }
+                      if (p.is_set("background_line_style")) apply_plane_style(o.background, dict_of(p.s("background_line_style")));
+                      if (p.is_set("faded_line_style")) {
+                          o.faded = PlaneLineStyle{o.x.color, o.x.stroke_width, 1};
+                          apply_plane_style(o.faded, dict_of(p.s("faded_line_style")));
+                      } else o.faded = PlaneLineStyle{o.background.color, o.background.width * 0.5, o.background.opacity * 0.5};
+                      o.faded_line_ratio = p.i("faded_line_ratio", 1);
+                      return NumberPlane(o);
+                  }));
+    // A class that is built exactly like another one (ComplexPlane is a NumberPlane, Group a VGroup).
+    auto alias = [&v](const std::string& name, const std::string& of) {
+        for (auto& d : v)
+            if (d.name == of) {
+                MobjectDef a = d;
+                a.name = name;
+                a.doc.clear();
+                auto build = d.build;
+                a.build = [build, name](const ParamReader& p, BuildCtx& ctx) {
+                    auto m = build(p, ctx);
+                    if (m) m->type_name = name;
+                    return m;
+                };
+                v.push_back(a);
+                return;
+            }
+    };
+    alias("ComplexPlane", "NumberPlane");
+    {
+        auto mobs = P("mobjects", PK::MobjectList, json::array());
+        mobs.positional = mobs.variadic = true;
+        v.push_back(M("VGroup", "Groups", {mobs}, [](auto& p, BuildCtx& ctx) {
+            auto g = VGroup();
+            for (auto& id : p.strings("mobjects"))
+                if (auto m = ctx.lookup(id)) g->add(m);
+            return g;
+        }, "Groups other objects; animating the group animates its members."));
+        alias("Group", "VGroup");
+    }
+    {
+        auto mobs = [] { auto m = P("mobjects", PK::MobjectList, json::array()); m.positional = m.variadic = true; return m; };
+        auto buff = [](double d) { auto b = Pf("buff", d, 0, 2); b.or_list = true; return b; };
+        // the objects the rectangle surrounds: Group(*mobjects) (a saved project may still have the single "mobject")
+        auto group = [](const ParamReader& p, BuildCtx& ctx) -> MobPtr {
+            std::vector<MobPtr> list;
+            for (auto& id : p.strings("mobjects")) if (auto m = ctx.lookup(id)) list.push_back(m);
+            if (list.empty() && !p.s("mobject").empty()) if (auto m = ctx.lookup(p.s("mobject"))) list.push_back(m);
+            if (list.empty()) return nullptr;
+            return list.size() == 1 ? list[0] : VGroup(list);
+        };
+        v.push_back(M("SurroundingRectangle", "Shape matchers", {mobs(), buff(0.1), Pf("corner_radius", 0.0, 0, 2)},
+                      [group](auto& p, BuildCtx& ctx) -> MobPtr {
+                          auto m = group(p, ctx);
+                          auto b = p.pair("buff", 0.1);
+                          return m ? SurroundingRectangle(*m, b.first, b.second, p.f("corner_radius")) : nullptr;
+                      }));
+        v.push_back(M("BackgroundRectangle", "Shape matchers", {mobs(), buff(0.0), Pf("fill_opacity", 0.75, 0, 1), Pf("corner_radius", 0.0, 0, 2)},
+                      [group](auto& p, BuildCtx& ctx) -> MobPtr {
+                          auto m = group(p, ctx);
+                          auto b = p.pair("buff", 0.0);
+                          return m ? BackgroundRectangle(*m, b.first, b.second, p.f("fill_opacity"), p.f("corner_radius")) : nullptr;
+                      }));
+    }
+    v.push_back(M("Underline", "Shape matchers", {Pm("mobject"), Pf("buff", 0.1, 0, 2)},
+                  [](auto& p, BuildCtx& ctx) -> MobPtr {
+                      auto m = ctx.lookup(p.s("mobject"));
+                      return m ? Underline(*m, p.f("buff")) : nullptr;
+                  }));
+    // matrix.py get_det_text: det ( matrix ) [= determinant] around an existing matrix
+    v.push_back(M("get_det_text", "Matrices", {Pm("matrix"), P("determinant", PK::String, nullptr), P("background_rect", PK::Bool, false),
+                                               Pf("initial_scale_factor", 2.0, 0.1, 10)},
+                  [](auto& p, BuildCtx& ctx) -> MobPtr {
+                      auto mat = ctx.lookup(p.s("matrix"));
+                      if (!mat) return nullptr;
+                      double f = p.f("initial_scale_factor", 2.0);
+                      auto parens = MathTex({"(", ")"});
+                      parens->scale(f);
+                      parens->stretch_to_fit(mat->height(), 1);
+                      if (parens->submobjects.size() < 2) throw std::runtime_error("get_det_text: the parentheses did not split");
+                      auto l = parens->submobjects[0], r = parens->submobjects[1];
+                      l->next_to(*mat, LEFT, 0.1);
+                      r->next_to(*mat, RIGHT, 0.1);
+                      auto det = Tex({"det"});
+                      det->scale(f);
+                      det->next_to(*l, LEFT, 0.1);
+                      if (p.b("background_rect")) det->submobjects.insert(det->submobjects.begin(), BackgroundRectangle(*det, 0, 0.75));
+                      auto g = VMobject::make("VGroup");
+                      g->add(det); g->add(l); g->add(r);
+                      std::string d = p.s("determinant");
+                      if (!d.empty()) {
+                          auto eq = MathTex({"="});
+                          eq->next_to(*r, RIGHT, 0.1);
+                          auto res = MathTex({d});
+                          res->next_to(*eq, RIGHT, 0.2);
+                          g->add(eq); g->add(res);
+                      }
+                      return g;
+                  }, "get_det_text(matrix, determinant=3): det ( ) around a matrix."));
+    // utils/debug.py index_labels: an Integer with the index of every submobject, on top of it
+    v.push_back(M("index_labels", "Shape matchers", {Pm("mobject"), Pf("label_height", 0.15, 0.01, 2), Pf("background_stroke_width", 5.0, 0, 20)},
+                  [](auto& p, BuildCtx& ctx) -> MobPtr {
+                      auto m = ctx.lookup(p.s("mobject"));
+                      if (!m) return nullptr;
+                      auto g = VMobject::make("VGroup");
+                      for (size_t n = 0; n < m->submobjects.size(); ++n) {
+                          auto label = Integer((double)n);
+                          for (auto* x : label->family()) { x->background_stroke_color = Color{0, 0, 0, 1}; x->background_stroke_width = p.f("background_stroke_width", 5); }
+                          if (label->height() > 0) label->scale(p.f("label_height", 0.15) / label->height());
+                          label->move_to(m->submobjects[n]->get_center());
+                          g->add(label);
+                      }
+                      return g;
+                  }, "index_labels(mobject): the index of every submobject."));
+    v.push_back(M("Cross", "Shape matchers", {[] { auto m = Pm("mobject"); m.required = false; m.def = nullptr; return m; }(),
+                                              Pf("stroke_width", 6.0, 0, 20), Pf("scale_factor", 1.0, 0.1, 3)},
+                  [](auto& p, BuildCtx& ctx) -> MobPtr {
+                      auto m = ctx.lookup(p.s("mobject"));
+                      return Cross(m.get(), p.f("stroke_width"), p.f("scale_factor"));
+                  }));
+    {
+        auto s = Pv("start", V(LEFT)); s.positional = true;
+        auto e = Pv("end", V(RIGHT)); e.positional = true;
+        v.push_back(M("ArcBetweenPoints", "Geometry", {s, e, Pa("angle", TAU / 4), Pf("radius", nullptr, -8, 8, "Overrides the angle")},
+                      [](auto& p, auto&) {
+                          Vec3 a = p.vec("start"), b = p.vec("end");
+                          double angle = p.f("angle");
+                          if (p.is_set("radius")) {
+                              if (std::abs(p.f("radius")) < (a - b).norm() / 2) throw std::runtime_error("ArcBetweenPoints called with a radius that is smaller than half the distance between the points.");
+                              angle = arc_angle_for_radius(a, b, p.f("radius"), angle);
+                          }
+                          return ArcBetweenPoints(a, b, angle);
+                      }));
+        auto s2 = Pv("start_point", V(LEFT)); s2.positional = true;
+        auto e2 = Pv("end_point", V(RIGHT)); e2.positional = true;
+        auto curved = [s2, e2](bool both) {
+            std::vector<ParamDef> ps = {s2, e2, Pa("angle", TAU / 4), Pf("radius", nullptr, -8, 8, "Overrides the angle"),
+                                        Pf("tip_length", 0.35, 0.01, 2), P("tip_style", PK::Python, nullptr, "style of the tip, e.g. {'fill_opacity': 0}")};
+            if (both) {
+                ps.push_back(P("tip_shape_end", PK::Python, nullptr, "tip class at the end (same as tip_shape)"));
+                ps.push_back(P("tip_shape_start", PK::Python, nullptr, "tip class at the start"));
+            }
+            ps.push_back(P("tip_shape", PK::Python, nullptr, "a tip class, e.g. ArrowCircleFilledTip or StealthTip"));
+            return ps;
+        };
+        auto build_curved = [](bool both) {
+            return [both](const ParamReader& p, BuildCtx&) {
+                Vec3 a = p.vec("start_point"), b = p.vec("end_point");
+                double angle = p.f("angle");
+                if (p.is_set("radius")) {
+                    if (std::abs(p.f("radius")) < (a - b).norm() / 2) throw std::runtime_error("ArcBetweenPoints called with a radius that is smaller than half the distance between the points.");
+                    angle = arc_angle_for_radius(a, b, p.f("radius"), angle);
+                }
+                std::string end_shape = p.is_set("tip_shape_end") ? p.s("tip_shape_end") : p.s("tip_shape");
+                return CurvedArrow(a, b, angle, both, p.f("tip_length"), end_shape, both ? p.s("tip_shape_start") : "", tip_style_of(p));
+            };
+        };
+        v.push_back(M("CurvedArrow", "Geometry", curved(false), build_curved(false)));
+        v.push_back(M("CurvedDoubleArrow", "Geometry", curved(true), build_curved(true)));
+    }
+
+    // ---- more geometry
+    v.push_back(M("AnnularSector", "Geometry",
+                  {Pf("inner_radius", 1.0, 0, 8), Pf("outer_radius", 2.0, 0, 8), Pa("angle", TAU / 4), Pa("start_angle", 0.0), Pv("arc_center", V(ORIGIN))},
+                  [](auto& p, auto&) {
+                      auto m = AnnularSector(p.f("inner_radius"), p.f("outer_radius"), p.f("angle"), p.f("start_angle"));
+                      m->shift(p.vec("arc_center"));
+                      return m;
+                  }));
+    v.push_back(M("AnnotationDot", "Geometry", {Pv("point", V(ORIGIN)), Pf("radius", 0.08 * 1.3, 0.005, 1), Pf("stroke_width", 5.0, 0, 20)},
+                  [](auto& p, auto&) { return AnnotationDot(p.vec("point"), p.f("radius"), p.f("stroke_width")); },
+                  "A dot with a border, for annotating points."));
+    v.push_back(M("CubicBezier", "Geometry",
+                  {pos(Pv("start_anchor", V({-2, 0, 0}))), pos(Pv("start_handle", V({-1, 2, 0}))),
+                   pos(Pv("end_handle", V({1, -2, 0}))), pos(Pv("end_anchor", V({2, 0, 0})))},
+                  [](auto& p, auto&) {
+                      return CubicBezier(p.vec("start_anchor"), p.vec("start_handle"), p.vec("end_handle"), p.vec("end_anchor"));
+                  }));
+    v.push_back(M("ArcPolygon", "Geometry", {vertices, Pa("angle", PI / 4), Pf("radius", nullptr, -8, 8, "Overrides the angle"),
+                                             P("arc_config", PK::Python, nullptr, "a dict, or a list with one dict per arc: {'radius': 1.7, 'color': RED}")},
+                  [](auto& p, auto&) {
+                      auto verts = p.points("vertices");
+                      double angle = p.f("angle"), radius = p.is_set("radius") ? p.f("radius") : 0;
+                      std::string cfg = trimmed(p.s("arc_config"));
+                      if (cfg.empty() || cfg == "None" || cfg == "{}" || cfg == "[]") return ArcPolygon(verts, angle, radius);
+                      // arc_config: a dict for every arc, or one dict per arc; each goes to ArcBetweenPoints (angle defaults to TAU / 4)
+                      std::vector<std::string> dicts;
+                      if (cfg[0] == '[' || cfg[0] == '(') dicts = top_level_split(cfg.substr(1, cfg.size() - 2));
+                      else dicts.assign(verts.size(), cfg);
+                      if (dicts.size() != verts.size()) throw std::runtime_error("ArcPolygon: arc_config needs one dict per vertex");
+                      std::vector<std::pair<double, double>> per_arc;
+                      std::vector<std::vector<std::pair<std::string, std::string>>> styles;
+                      for (auto& d : dicts) {
+                          auto items = py_dict_items(d);
+                          double a = TAU / 4, r = 0;
+                          std::vector<std::pair<std::string, std::string>> style;
+                          for (auto& [k, val] : items) {
+                              double num = 0;
+                              if (k == "angle" || k == "radius") {
+                                  if (!number_value(val, num)) throw std::runtime_error("ArcPolygon: arc_config " + k + " must be a number");
+                                  (k == "angle" ? a : r) = num;
+                              } else style.push_back({k, val});
+                          }
+                          per_arc.push_back({a, r});
+                          styles.push_back(style);
+                      }
+                      auto m = ArcPolygon(verts, angle, radius, &per_arc);
+                      for (size_t k = 0; k < styles.size() && k < m->submobjects.size(); ++k)
+                          for (auto& [key, val] : styles[k]) {
+                              double num = 0;
+                              bool is_num = number_value(val, num);
+                              for (auto* x : m->submobjects[k]->family()) {
+                                  if (key == "color") x->set_color(parse_color(val));
+                                  else if (key == "stroke_color") x->stroke_color = parse_color(val);
+                                  else if (key == "fill_color") x->fill_color = parse_color(val);
+                                  else if (key == "stroke_width" && is_num) x->stroke_width = num;
+                                  else if (key == "fill_opacity" && is_num) x->fill_opacity = num;
+                                  else if (key == "stroke_opacity" && is_num) x->stroke_opacity = num;
+                                  else throw std::runtime_error("ArcPolygon: arc_config key '" + key + "' is not supported (radius, angle, color, stroke_color, fill_color, stroke_width, fill_opacity, stroke_opacity)");
+                              }
+                          }
+                      return m;
+                  },
+                  "A polygon whose sides are arcs."));
+    v.push_back(M("RegularPolygram", "Geometry",
+                  {pos(Pi("num_vertices", 5, 3, 20)), Pi("density", 2, 1, 10), Pf("radius", 1.0, 0.01, 8), Pa("start_angle", nullptr)},
+                  [](auto& p, auto&) {
+                      return RegularPolygram(p.i("num_vertices"), p.i("density"), p.f("radius"), p.is_set("start_angle") ? p.f("start_angle") : -1e9);
+                  }));
+    {
+        auto pts = P("points", PK::PointList, json::array({V({-2, -1, 0}), V({2, -1, 0}), V({1, 1, 0}), V({0, 0, 0}), V({-1, 2, 0})}));
+        pts.positional = pts.variadic = true;
+        v.push_back(M("ConvexHull", "Geometry", {pts}, [](auto& p, auto&) { return ConvexHull(p.points("points")); }));
+        auto holes = P("mobjects", PK::MobjectList, json::array());
+        holes.positional = holes.variadic = true;
+        v.push_back(M("Cutout", "Geometry", {Pm("main_shape"), holes}, [](auto& p, BuildCtx& ctx) -> MobPtr {
+            auto main_shape = ctx.lookup(p.s("main_shape"));
+            if (!main_shape) return nullptr;
+            std::vector<MobPtr> hs;
+            for (auto& id : p.strings("mobjects")) hs.push_back(ctx.lookup(id));
+            return Cutout(*main_shape, hs);
+        }, "A shape with the other shapes cut out of it."));
+    }
+    v.push_back(M("ScreenRectangle", "Frame", {Pf("aspect_ratio", 16.0 / 9.0, 0.2, 4), Pf("height", 4.0, 0.01, 8)},
+                  [](auto& p, auto&) { return ScreenRectangle(p.f("aspect_ratio"), p.f("height")); }));
+    v.push_back(M("FullScreenRectangle", "Frame", {Pf("aspect_ratio", 16.0 / 9.0, 0.2, 4), Pf("height", 4.0, 0.01, 8)},
+                  [](auto& p, auto&) { return FullScreenRectangle(p.f("aspect_ratio"), p.f("height")); }));
+    {
+        MobjectDef d;  // self.camera.frame of a MovingCameraScene: what the camera shows. Move or scale it to move the camera.
+        d.name = "CameraFrame"; d.category = "Frame"; d.native = true; d.style_family = false;
+        d.build = [](const ParamReader&, BuildCtx&) {
+            auto m = ScreenRectangle(16.0 / 9.0, 8.0);
+            m->set_stroke(Color{1, 1, 1, 1}, 0);
+            m->type_name = "CameraFrame";
+            return m;
+        };
+        d.doc = "self.camera.frame (MovingCameraScene): the part of the scene the camera shows. Animate it to pan and zoom.";
+        v.push_back(d);
+    }
+    {
+        // ZoomedScene: self.zoomed_camera.frame and self.zoomed_display. The parameters are the scene's (ZoomedScene.__init__).
+        MobjectDef f;
+        f.name = "ZoomedCameraFrame"; f.category = "Frame"; f.native = true; f.style_family = false;
+        f.params = {Pf("zoom_factor", 0.15, 0.01, 1), Pf("zoomed_display_height", 3.0, 0.1, 8), Pf("zoomed_display_width", 3.0, 0.1, 14),
+                    Pv("zoomed_camera_frame_starting_position", V(ORIGIN)), Pf("default_frame_stroke_width", 2.0, 0, 20),
+                    P("default_frame_stroke_color", PK::Color, "#FFFFFF")};  // zoomed_camera_config goes to MovingCamera(**cfg)
+        f.build = [](const ParamReader& p, BuildCtx&) {
+            auto m = ScreenRectangle(16.0 / 9.0, 8.0);
+            m->set_stroke(p.color("default_frame_stroke_color", Color{1, 1, 1, 1}), p.f("default_frame_stroke_width", 2));
+            rescale_to_fit(*m, p.f("zoomed_display_height", 3), 1, true);
+            rescale_to_fit(*m, p.f("zoomed_display_width", 3), 0, true);
+            m->scale(p.f("zoom_factor", 0.15));
+            m->shift(p.vec("zoomed_camera_frame_starting_position", ORIGIN) - m->get_center());
+            m->type_name = "ZoomedCameraFrame";
+            return m;
+        };
+        f.doc = "self.zoomed_camera.frame (ZoomedScene): the small frame whose content the zoomed display shows.";
+        v.push_back(f);
+        MobjectDef d;
+        d.name = "ZoomedDisplay"; d.category = "Frame"; d.native = true; d.style_family = false;
+        d.params = {Pf("zoomed_display_height", 3.0, 0.1, 8), Pf("zoomed_display_width", 3.0, 0.1, 14), Pv("zoomed_display_center", nullptr),
+                    Pv("zoomed_display_corner", V(UR)), Pf("zoomed_display_corner_buff", 0.5, 0, 2),
+                    // zoomed_camera_image_mobject_config={"default_display_frame_config": {"stroke_width", "stroke_color", "buff"}}
+                    Pf("display_frame_stroke_width", 3.0, 0, 20), P("display_frame_stroke_color", PK::Color, "#FFFFFF"), Pf("display_frame_buff", 0.0, 0, 2)};
+        d.build = [](const ParamReader& p, BuildCtx&) {
+            double w = p.f("zoomed_display_width", 3), h = p.f("zoomed_display_height", 3);
+            auto m = std::make_shared<VMobject>();
+            m->type_name = "ZoomedDisplay";
+            m->points = {Vec3(-w / 2, h / 2, 0), Vec3(w / 2, h / 2, 0), Vec3(-w / 2, -h / 2, 0)};
+            auto black = std::make_shared<ImageData>();  // what the zoomed camera shows before activate_zooming()
+            black->width = black->height = 2;
+            black->pixels.assign(16, 0);
+            for (int i = 3; i < 16; i += 4) black->pixels[(size_t)i] = 255;
+            m->image = black;
+            m->fill_opacity = 1;
+            m->stroke_width = 0;
+            double fb = p.f("display_frame_buff", 0);
+            auto border = Rectangle(w + 2 * fb, h + 2 * fb);  // add_display_frame(): SurroundingRectangle(buff=0, stroke 3, white)
+            border->set_stroke(p.color("display_frame_stroke_color", Color{1, 1, 1, 1}), p.f("display_frame_stroke_width", 3));
+            border->fill_opacity = 0;
+            m->add(border);
+            if (p.is_set("zoomed_display_center")) m->shift(p.vec("zoomed_display_center"));
+            else {  // to_corner
+                Vec3 dir = p.vec("zoomed_display_corner", UR), at = m->get_critical_point(dir), by = ORIGIN;
+                double buff = p.f("zoomed_display_corner_buff", 0.5), rx = frame_x_radius(), ry = frame_y_radius();
+                if (dir.x != 0) by.x = (dir.x > 0 ? rx : -rx) - at.x - buff * dir.x;
+                if (dir.y != 0) by.y = (dir.y > 0 ? ry : -ry) - at.y - buff * dir.y;
+                m->shift(by);
+            }
+            return m;
+        };
+        d.doc = "self.zoomed_display (ZoomedScene): the picture of what is inside the zoomed camera's frame.";
+        v.push_back(d);
+    }
+    v.push_back(M("TangentLine", "Geometry",
+                  {Pm("vmob"), pos(Pf("alpha", 0.5, 0, 1)), Pf("length", 1.0, 0.01, 14), Pf("d_alpha", 1e-6, 0, 0.1)},
+                  [](auto& p, BuildCtx& ctx) -> MobPtr {
+                      auto m = ctx.lookup(p.s("vmob"));
+                      return m ? TangentLine(*m, p.f("alpha"), p.f("length"), p.f("d_alpha")) : nullptr;
+                  }));
+    v.push_back(M("Elbow", "Geometry", {Pf("width", 0.2, 0.01, 4), Pa("angle", 0.0)},
+                  [](auto& p, auto&) { return Elbow(p.f("width"), p.f("angle")); }));
+    {
+        auto quadrant = P("quadrant", PK::FloatList, json::array({1, 1}), "Which of the four angles: (1, 1), (1, -1), (-1, 1) or (-1, -1)");
+        auto q = [](const ParamReader& p, int k) { auto f = p.floats("quadrant"); return (int)f.size() > k ? f[k] : 1.0; };
+        std::vector<ParamDef> angle_rest = {Pf("radius", nullptr, 0.05, 4), quadrant, P("other_angle", PK::Bool, false),
+                                            P("dot", PK::Bool, false), Pf("dot_radius", nullptr, 0.005, 1), Pf("dot_distance", 0.55, 0, 1),
+                                            P("dot_color", PK::Color, "#FFFFFF"), P("elbow", PK::Bool, false)};
+        auto angle_of = [q](const ParamReader& p, const VMobject& a, const VMobject& b) {
+            auto m = Angle(a, b, p.is_set("radius") ? p.f("radius") : -1, q(p, 0), q(p, 1), p.b("other_angle"), p.b("dot"),
+                           p.is_set("dot_radius") ? p.f("dot_radius") : -1, p.f("dot_distance"), p.color("dot_color"), p.b("elbow"));
+            m->hidden_parts["line1"] = a.copy();  // Angle.lines, for get_lines()
+            m->hidden_parts["line2"] = b.copy();
+            return m;
+        };
+        {
+            std::vector<ParamDef> ps = {Pm("line1"), Pm("line2")};
+            ps.insert(ps.end(), angle_rest.begin(), angle_rest.end());
+            v.push_back(M("Angle", "Geometry", ps, [angle_of](auto& p, BuildCtx& ctx) -> MobPtr {
+                              auto a = ctx.lookup(p.s("line1")), b = ctx.lookup(p.s("line2"));
+                              if (!a || !b) return nullptr;
+                              return angle_of(p, *a, *b);
+                          }, "The angle between two lines, as an arc or an elbow."));
+            // Angle.from_three_points(A, B, C, **kwargs) = Angle(Line(B, A), Line(B, C), **kwargs)
+            std::vector<ParamDef> three = {pos(Pv("A", V(UP))), pos(Pv("B", V(ORIGIN))), pos(Pv("C", V(RIGHT)))};
+            three.insert(three.end(), angle_rest.begin(), angle_rest.end());
+            v.push_back(M("Angle.from_three_points", "Geometry", three, [angle_of](auto& p, auto&) -> MobPtr {
+                              auto l1 = Line(p.vec("B"), p.vec("A")), l2 = Line(p.vec("B"), p.vec("C"));
+                              return angle_of(p, *l1, *l2);
+                          }, "Angle.from_three_points(A, B, C): the angle ABC."));
+        }
+        v.push_back(M("RightAngle", "Geometry", {Pm("line1"), Pm("line2"), Pf("length", nullptr, 0.05, 4), quadrant},
+                      [q](auto& p, BuildCtx& ctx) -> MobPtr {
+                          auto a = ctx.lookup(p.s("line1")), b = ctx.lookup(p.s("line2"));
+                          return a && b ? RightAngle(*a, *b, p.is_set("length") ? p.f("length") : -1, q(p, 0), q(p, 1)) : nullptr;
+                      }));
+    }
+    v.push_back(M("Brace", "Geometry", {Pm("mobject"), Pv("direction", V(DOWN)), Pf("buff", 0.2, 0, 2), Pf("sharpness", 2.0, 0.1, 10)},
+                  [](auto& p, BuildCtx& ctx) -> MobPtr {
+                      auto m = ctx.lookup(p.s("mobject"));
+                      return m ? Brace(*m, p.vec("direction", DOWN), p.f("buff"), p.f("sharpness")) : nullptr;
+                  }, "A curly brace along one side of an object."));
+    v.push_back(M("BraceBetweenPoints", "Geometry",
+                  {pos(Pv("point_1", V(LEFT))), pos(Pv("point_2", V(RIGHT))), Pv("direction", V(ORIGIN)), Pf("buff", 0.2, 0, 2),
+                   Pf("sharpness", 2.0, 0.1, 10)},
+                  [](auto& p, auto&) {
+                      return BraceBetweenPoints(p.vec("point_1"), p.vec("point_2"), p.vec("direction", ORIGIN), p.f("buff"), p.f("sharpness"));
+                  }));
+    v.push_back(M("DashedVMobject", "Geometry",
+                  {Pm("vmobject"), Pi("num_dashes", 15, 1, 100), Pf("dashed_ratio", 0.5, 0.05, 1), Pf("dash_offset", 0.0, 0, 1),
+                   P("equal_lengths", PK::Bool, true)},
+                  [](auto& p, BuildCtx& ctx) -> MobPtr {
+                      auto m = ctx.lookup(p.s("vmobject"));
+                      return m ? DashedVMobject(*m, p.i("num_dashes"), p.f("dashed_ratio"), p.f("dash_offset"), p.b("equal_lengths")) : nullptr;
+                  }, "A dashed copy of another object's outline."));
+
+    // ---- LaTeX (needs latex and dvisvgm on PATH) and SVG
+    {
+        auto strings = [](const char* n, const char* def) {
+            auto s = P(n, PK::StringList, json::array({def})); s.positional = s.variadic = true; s.required = true; return s;
+        };
+        // SingleStringMathTex / SVGMobject: height (replaces the font_size scale), width, should_center, organize_left_to_right
+        auto layout_params = [](std::vector<ParamDef> ps) {
+            ps.push_back(Pf("height", nullptr, 0.01, 30)); ps.push_back(Pf("width", nullptr, 0.01, 30));
+            ps.push_back(P("should_center", PK::Bool, true)); ps.push_back(P("organize_left_to_right", PK::Bool, false));
+            return ps;
+        };
+        auto layout_of = [](const ParamReader& p) {
+            TexLayout l;
+            if (p.is_set("height")) l.height = p.f("height");
+            if (p.is_set("width")) l.width = p.f("width");
+            l.should_center = p.b("should_center", true);
+            l.organize_left_to_right = p.b("organize_left_to_right", false);
+            return l;
+        };
+        auto tex_params = [&](const char* env, const char* sep, const char* def) {
+            return layout_params({strings("tex_strings", def), Pf("font_size", 48.0, 4, 200), P("arg_separator", PK::String, sep),
+                                  P("substrings_to_isolate", PK::StringList, nullptr),
+                                  P("tex_to_color_map", PK::Python, nullptr, "e.g. {\"x\": RED}"),
+                                  P("tex_environment", PK::String, env), tex_template_param()});
+        };
+        auto text_color = [](const ParamReader& p) { return p.is_set("color") ? p.color("color") : Color{1, 1, 1, 1}; };
+        auto template_of = [](const ParamReader& p) {  // tex_template=TexTemplate(...) / TexTemplateLibrary.ctex
+            return p.is_set("tex_template") ? std::make_shared<TexTemplate>(parse_tex_template(p.s("tex_template"))) : std::shared_ptr<TexTemplate>();
+        };
+        auto colors = [](const ParamReader& p) { return p.is_set("tex_to_color_map") ? color_map_of(p.s("tex_to_color_map")) : TexColorMap{}; };
+        v.push_back(M("MathTex", "Text", tex_params("align*", " ", "x^2 + y^2 = z^2"),
+                      [colors, text_color, template_of, layout_of](auto& p, auto&) {
+                          TexLayout lay = layout_of(p);
+                          return MathTex(p.strings("tex_strings"), p.f("font_size", 48), p.s("tex_environment", "align*"),
+                                         p.s("arg_separator", " "), colors(p), p.strings("substrings_to_isolate"), text_color(p), template_of(p).get(), &lay);
+                      }, "A formula typeset with LaTeX (math mode). One part per string."));
+        v.push_back(M("Tex", "Text", tex_params("center", "", "Hello \\LaTeX"),
+                      [colors, text_color, template_of, layout_of](auto& p, auto&) {
+                          TexLayout lay = layout_of(p);
+                          return Tex(p.strings("tex_strings"), p.f("font_size", 48), p.s("tex_environment", "center"),
+                                     p.s("arg_separator", ""), colors(p), p.strings("substrings_to_isolate"), text_color(p), template_of(p).get(), &lay);
+                      }, "Text typeset with LaTeX."));
+        for (bool math : {false, true})
+            v.push_back(M(math ? "MathTypst" : "Typst", "Text",
+                          {pos(P(math ? "math_expression" : "typst_code", PK::String, math ? "sum_(k=1)^n k = frac(n(n + 1), 2)" : "*Hello* from _Typst!_")),
+                           Pf("font_size", 48.0, 4, 200), P("typst_preamble", PK::String, ""), Pf("height", nullptr, 0.1, 8),
+                           P("should_center", PK::Bool, true)},
+                          [math](auto& p, auto&) {
+                              return Typst(p.s(math ? "math_expression" : "typst_code"), p.f("font_size", 48), p.s("typst_preamble"), math,
+                                           p.is_set("height") ? p.f("height") : -1, p.b("should_center", true),
+                                           p.is_set("color") ? p.color("color") : Color{1, 1, 1, 1});
+                          }, math ? "A formula typeset with Typst." : "Text typeset with Typst (needs the typst Python package)."));
+        v.push_back(M("SingleStringMathTex", "Text",
+                      {pos(P("tex_string", PK::String, "x^2")), Pf("font_size", 48.0, 4, 200), P("tex_environment", PK::String, "align*")},
+                      [](auto& p, auto&) {
+                          auto m = MathTex({p.s("tex_string")}, p.f("font_size", 48), p.s("tex_environment", "align*"));
+                          auto glyphs = m->submobjects.empty() ? std::vector<MobPtr>{} : m->submobjects[0]->submobjects;
+                          m->submobjects = glyphs;
+                          m->type_name = "SingleStringMathTex";
+                          return m;
+                      }));
+        v.push_back(M("Title", "Text",
+                      layout_params({strings("text_parts", "Title"), P("include_underline", PK::Bool, true),
+                                     P("match_underline_width_to_text", PK::Bool, false), Pf("underline_buff", 0.25, 0, 2),
+                                     Pf("font_size", 48.0, 4, 200), tex_template_param()}),
+                      [text_color, template_of, layout_of](auto& p, auto&) {
+                          TexLayout lay = layout_of(p);
+                          return Title(p.strings("text_parts"), p.b("include_underline", true), p.b("match_underline_width_to_text"),
+                                       p.f("underline_buff", 0.25), p.f("font_size", 48), text_color(p), template_of(p).get(), &lay);
+                      }, "A LaTeX title at the top of the frame, with an underline."));
+        v.push_back(M("BulletedList", "Text",
+                      layout_params({strings("items", "First"), Pf("buff", 0.5, 0, 2), Pf("dot_scale_factor", 2.0, 0.5, 5), Pf("dot_buff", 0.1, 0, 1),
+                                     Pf("font_size", 48.0, 4, 200), tex_template_param()}),
+                      [text_color, template_of, layout_of](auto& p, auto&) {
+                          TexLayout lay = layout_of(p);
+                          return BulletedList(p.strings("items"), p.f("buff", 0.5), p.f("dot_scale_factor", 2), p.f("dot_buff", 0.1),
+                                              p.f("font_size", 48), text_color(p), template_of(p).get(), &lay);
+                      }));
+        auto decimal_re = [](const ParamReader& p) {  // the real part of `number`
+            auto& r = p.raw("number");
+            return r.is_array() && !r.empty() ? r[0].get<double>() : p.f("number");
+        };
+        auto decimal = [](const ParamReader& p) {
+            DecimalConfig c;
+            c.is_complex = p.raw("number").is_array();  // DecimalNumber(1+2j): [re, im]
+            if (c.is_complex) c.imag = p.raw("number")[1].get<double>();
+            c.num_decimal_places = p.i("num_decimal_places", 2);
+            c.include_sign = p.b("include_sign");
+            c.group_with_commas = p.b("group_with_commas", true);
+            c.show_ellipsis = p.b("show_ellipsis");
+            c.digit_buff_per_font_unit = p.f("digit_buff_per_font_unit", 0.001);
+            c.unit_buff_per_font_unit = p.f("unit_buff_per_font_unit", 0);
+            c.font_size = p.f("font_size", 48);
+            c.unit = p.s("unit");
+            c.include_background_rectangle = p.b("include_background_rectangle");
+            c.edge_to_fix = p.vec("edge_to_fix", LEFT);
+            std::string mob_class = p.s("mob_class", "MathTex");
+            if (mob_class != "MathTex" && mob_class != "SingleStringMathTex")  // the digits are built from MathTex
+                throw std::runtime_error("DecimalNumber(mob_class=" + mob_class + ") is not available natively (only MathTex)");
+            return c;
+        };
+        auto decimal_params = [](int places) {
+            auto number = pos(Pf("number", 0.0));
+            number.or_complex = true;
+            return std::vector<ParamDef>{number, Pi("num_decimal_places", places, 0, 10), P("include_sign", PK::Bool, false),
+                                         P("group_with_commas", PK::Bool, true), P("show_ellipsis", PK::Bool, false),
+                                         P("unit", PK::String, nullptr, "TeX, e.g. ^\\circ"), Pf("digit_buff_per_font_unit", 0.001, 0, 0.01),
+                                         Pf("unit_buff_per_font_unit", 0.0, 0, 0.01), Pf("font_size", 48.0, 4, 200),
+                                         P("include_background_rectangle", PK::Bool, false), Pv("edge_to_fix", V(LEFT)),
+                                         P("mob_class", PK::Python, "MathTex", "MathTex (the digits are built from it)")};
+        };
+        v.push_back(M("DecimalNumber", "Text", decimal_params(2),
+                      [decimal, decimal_re](auto& p, auto&) { auto c = decimal(p); return DecimalNumber(decimal_re(p), c); }, "A number, one LaTeX glyph per digit."));
+        v.push_back(M("Integer", "Text", decimal_params(0), [decimal, decimal_re](auto& p, auto&) {
+            auto c = decimal(p);
+            auto m = DecimalNumber(decimal_re(p), c);
+            m->type_name = "Integer";
+            return m;
+        }));
+        {
+            auto label = pos(P("label", PK::String, "x"));
+            label.or_object = true;  // a mobject (Tex, Text...) works as the label too: "@name"
+            v.push_back(M("Variable", "Text",
+                          {pos(Pf("var", 0.0)), label, P("var_type", PK::Python, "DecimalNumber", "DecimalNumber or Integer"),
+                           Pi("num_decimal_places", 2, 0, 10)},
+                          [](auto& p, BuildCtx& c) {
+                              std::string text = p.s("label");
+                              MobPtr obj = !text.empty() && text[0] == '@' && c.lookup ? c.lookup(text.substr(1)) : nullptr;
+                              return Variable(p.f("var"), text, p.s("var_type") == "Integer", p.i("num_decimal_places", 2), obj);
+                          },
+                          "label = value; variable.tracker, variable.value and variable.label are its parts."));
+        }
+        auto brace_label = [](const char* name, const char* ctor) {
+            auto text = pos(P("text", PK::String, "x", "a string, or a list of strings for MathTex / Tex"));
+            text.or_strings = true;
+            return M(name, "Geometry",
+                     {Pm("obj"), text, Pv("brace_direction", V(DOWN)),
+                      P("label_constructor", PK::Python, ctor, "MathTex, Tex or Text"), Pf("font_size", 48.0, 4, 200), Pf("buff", 0.2, 0, 2),
+                      P("brace_config", PK::Python, nullptr, "{\"sharpness\": 0.5}: the arguments of the Brace")},
+                     [name = std::string(name), ctor = std::string(ctor)](auto& p, BuildCtx& ctx) -> MobPtr {
+                         auto o = ctx.lookup(p.s("obj"));
+                         if (!o) return nullptr;
+                         double sharpness = 2;
+                         std::function<void(VMobject&)> style;
+                         if (p.is_set("brace_config")) {
+                             auto cfg = dict_of(p.s("brace_config"));
+                             for (auto& [k, val] : cfg) {
+                                 if (k == "sharpness") sharpness = eval_number_text(val);
+                                 else if (k != "color" && k != "stroke_width" && k != "fill_opacity" && k != "stroke_opacity" && k != "fill_color" &&
+                                          k != "stroke_color" && ctx.warnings)
+                                     ctx.warnings->push_back("brace_config: `" + k + "` is not used by the editor");
+                             }
+                             style = [cfg](VMobject& b) {
+                                 for (auto& [k, val] : cfg) {
+                                     if (k == "color") b.set_color(parse_color(val));
+                                     else if (k == "fill_color") b.fill_color = parse_color(val);
+                                     else if (k == "stroke_color") b.stroke_color = parse_color(val);
+                                     else if (k == "stroke_width") b.stroke_width = eval_number_text(val);
+                                     else if (k == "fill_opacity") b.fill_opacity = eval_number_text(val);
+                                     else if (k == "stroke_opacity") b.stroke_opacity = eval_number_text(val);
+                                 }
+                             };
+                         }
+                         auto m = BraceLabel(*o, p.strings("text"), p.vec("brace_direction", DOWN), p.s("label_constructor", ctor), p.f("font_size", 48),
+                                             p.f("buff", 0.2), sharpness, style);
+                         m->type_name = name;
+                         return m;
+                     }, "A brace with a label at its tip.");
+        };
+        v.push_back(brace_label("BraceLabel", "MathTex"));
+        v.push_back(brace_label("BraceText", "Text"));
+        v.push_back(M("LabeledDot", "Geometry",
+                      {pos(P("label", PK::String, "A")), Pf("radius", nullptr, 0.05, 2), Pf("buff", 0.1, 0, 1), Pv("point", V(ORIGIN))},
+                      [](auto& p, BuildCtx& c) {
+                          std::string label = p.s("label");
+                          MobPtr rendered = label.size() > 1 && label[0] == '@' && c.lookup ? c.lookup(label.substr(1)) : nullptr;
+                          return LabeledDot(label, p.is_set("radius") ? p.f("radius") : -1, p.f("buff", 0.1), p.vec("point"), rendered);
+                      }));
+        for (auto& d : v.back().params) if (d.name == "label") d.or_object = true;  // LabeledDot(Tex("42", color=RED))
+        v.push_back(M("Label", "Text", label_params(false), [](auto& p, BuildCtx& c) { return Label(label_config(p, c)); },
+                      "A label (LaTeX text, or any mobject) in a framed box."));
+        for (bool arrow : {false, true}) {
+            auto ps = label_params(true);
+            if (arrow) for (auto& q : arrow_params(true)) ps.push_back(q);
+            else { ps.push_back(Pend("start", LEFT)); ps.push_back(Pend("end", RIGHT)); ps.push_back(Pf("buff", 0.0, 0, 2)); ps.push_back(Pa("path_arc", 0.0)); }
+            v.push_back(M(arrow ? "LabeledArrow" : "LabeledLine", "Geometry", ps,
+                          [arrow](auto& p, BuildCtx& c) {
+                              Vec3 s, e;
+                              line_endpoints(p, c, s, e);
+                              MobPtr base = arrow ? Arrow(s, e, p.f("buff"), p.f("stroke_width"), p.f("max_tip_length_to_length_ratio"),
+                                                          p.f("max_stroke_width_to_length_ratio"), p.f("tip_length"), false, p.s("tip_shape"), "",
+                                                          p.f("path_arc"), tip_style_of(p))
+                                                  : Line(s, e, p.f("buff"), p.f("path_arc"));
+                              return LabeledLine(base, label_config(p, c), p.f("label_position", 0.5), arrow);
+                          }));
+        }
+        // ---- arrow tips on their own, small helpers
+        for (const char* name : {"ArrowTriangleTip", "ArrowTriangleFilledTip", "ArrowCircleTip", "ArrowCircleFilledTip", "ArrowSquareTip",
+                                 "ArrowSquareFilledTip", "StealthTip"}) {
+            std::string n = name;
+            bool tri = n.find("Triangle") != std::string::npos;
+            std::vector<ParamDef> ps = {Pf("length", n == "StealthTip" ? 0.175 : 0.35, 0.01, 2)};
+            if (tri) { ps.push_back(Pf("width", 0.35, 0.01, 2)); ps.push_back(Pa("start_angle", PI)); }
+            v.push_back(M(n, "Geometry", ps, [n, tri](auto& p, auto&) {
+                auto m = ArrowTipShape(n, p.f("length"), tri ? p.f("width", 0.35) : -1, tri ? p.f("start_angle", PI) : PI);
+                // on its own a tip has the colour of the shape it derives from (Triangle: BLUE, Circle: RED)
+                if (tri) m->fill_color = m->stroke_color = parse_color("BLUE");
+                else if (n.find("Circle") != std::string::npos) m->fill_color = m->stroke_color = parse_color("RED");
+                return m;
+            }, "An arrow tip (Arrow's tip_shape)."));
+        }
+        v.push_back(M("ArcBrace", "Geometry", {[] { auto m = Pm("arc"); m.required = false; m.def = nullptr; return m; }(), Pv("direction", V(RIGHT)), Pf("buff", 0.2, 0, 2), Pf("sharpness", 2.0, 0.1, 10)},
+                      [](auto& p, BuildCtx& ctx) -> MobPtr {
+                          auto a = ctx.lookup(p.s("arc"));
+                          if (!a && p.s("arc").empty()) a = Arc(1, -1, 2);  // ArcBrace() defaults to Arc(start_angle=-1, angle=2, radius=1)
+                          return a ? ArcBrace(*a, p.vec("direction", RIGHT), p.f("buff", 0.2), p.f("sharpness", 2)) : nullptr;
+                      }, "A brace that follows an arc."));
+        v.push_back(M("TangentialArc", "Geometry",
+                      {Pm("line1"), Pm("line2"), pos(Pf("radius", 0.5, 0.05, 4)), P("corner", PK::FloatList, json::array({1, 1}))},
+                      [](auto& p, BuildCtx& ctx) -> MobPtr {
+                          auto a = ctx.lookup(p.s("line1")), b = ctx.lookup(p.s("line2"));
+                          auto c = p.floats("corner");
+                          if (c.size() < 2) c = {1, 1};
+                          return a && b ? TangentialArc(*a, *b, p.f("radius", 0.5), c[0] < 0 ? -1 : 1, c[1] < 0 ? -1 : 1) : nullptr;
+                      }, "An arc tangent to two lines."));
+        {
+            auto arcs = P("arcs", PK::MobjectList, json::array());
+            arcs.positional = arcs.variadic = true;
+            v.push_back(M("ArcPolygonFromArcs", "Geometry", {arcs}, [](auto& p, BuildCtx& ctx) {
+                std::vector<MobPtr> a;
+                for (auto& id : p.strings("arcs")) if (auto m = ctx.lookup(id)) a.push_back(m);
+                return ArcPolygonFromArcs(a);
+            }));
+            auto groups = P("vertex_groups", PK::StringList, json::array({"[[-1, -1, 0], [1, -1, 0], [0, 1, 0]]"}),
+                            "one list of points per polygon");
+            groups.positional = groups.variadic = groups.raw = true;
+            auto read_groups = [](const ParamReader& p) {
+                std::vector<std::vector<Vec3>> gs;
+                // top level items of "[a, b, c]" or "(a, b, c)"
+                auto split_top = [](const std::string& text, std::vector<std::string>& items) {
+                    size_t a = text.find_first_not_of(" \t\n"), b = text.find_last_not_of(" \t\n");
+                    if (a == std::string::npos || b <= a || !((text[a] == '[' && text[b] == ']') || (text[a] == '(' && text[b] == ')'))) return false;
+                    int depth = 0;
+                    std::string cur;
+                    for (size_t i = a + 1; i < b; ++i) {
+                        char c = text[i];
+                        if (c == '[' || c == '(' || c == '{') ++depth;
+                        else if (c == ']' || c == ')' || c == '}') --depth;
+                        if (c == ',' && depth == 0) { items.push_back(cur); cur.clear(); } else cur += c;
+                    }
+                    if (cur.find_first_not_of(" \t\n") != std::string::npos) items.push_back(cur);
+                    return true;
+                };
+                for (auto& text : p.strings("vertex_groups")) {
+                    json j = json::parse(text, nullptr, false);
+                    std::vector<Vec3> g;
+                    bool plain = j.is_array();
+                    if (plain)
+                        for (auto& q : j) {
+                            if (q.is_array() && q.size() >= 2 && q[0].is_number() && q[1].is_number())
+                                g.push_back({q[0].template get<double>(), q[1].template get<double>(), q.size() > 2 && q[2].is_number() ? q[2].template get<double>() : 0.0});
+                            else { plain = false; break; }
+                        }
+                    if (!plain) {  // points that are expressions: [0, np.sqrt(3), 0], LEFT + UP, ORIGIN
+                        g.clear();
+                        std::vector<std::string> items;
+                        if (!split_top(text, items)) throw std::runtime_error("Polygram: cannot read " + text);
+                        for (auto& item : items) {
+                            std::string t = item.substr(item.find_first_not_of(" \t\n"));
+                            if (!t.empty() && (t[0] == '[' || t[0] == '(')) t = "np.array(" + (t[0] == '(' ? "[" + t.substr(1, t.find_last_of(')') - 1) + "]" : t) + ")";
+                            try { g.push_back(Lambda("lambda t: " + t).point(0)); }
+                            catch (std::exception& e) { throw std::runtime_error("Polygram: cannot read " + item + " (" + e.what() + ")"); }
+                        }
+                    }
+                    gs.push_back(g);
+                }
+                return gs;
+            };
+            v.push_back(M("Polygram", "Geometry", {groups}, [read_groups](auto& p, auto&) { return Polygram(read_groups(p)); },
+                          "Several polygons as one shape."));
+            auto lp = label_params(false);
+            lp.insert(lp.begin(), groups);
+            lp.push_back(Pf("precision", 0.01, 0.001, 0.5));
+            v.push_back(M("LabeledPolygram", "Geometry", lp,
+                          [read_groups](auto& p, BuildCtx& c) { return LabeledPolygram(read_groups(p), label_config(p, c), p.f("precision", 0.01)); },
+                          "Polygons with a label where there is most room for it."));
+        }
+        // ---- paragraphs, matrices, tables
+        {
+            auto lines = P("text", PK::StringList, json::array({"First line", "Second line"}));
+            lines.positional = lines.variadic = lines.required = true;
+            v.push_back(M("Code", "Text",
+                          {P("code_file", PK::String, nullptr, "a source file"), P("code_string", PK::String, nullptr, "or the code itself"),
+                           P("language", PK::String, nullptr, "python, cpp, java, ... (guessed when empty)"), P("formatter_style", PK::String, "vim"),
+                           Pi("tab_width", 4, 1, 8), P("add_line_numbers", PK::Bool, true), Pi("line_numbers_from", 1, 0, 1000),
+                           Pe("background", "rectangle", {"rectangle", "window"}),
+                           P("background_config", PK::Python, nullptr, "{\"buff\": 0.3, \"corner_radius\": 0.2, \"stroke_width\": 1, ...}"),
+                           P("paragraph_config", PK::Python, nullptr, "{\"font\": \"Monospace\", \"font_size\": 24, \"line_spacing\": 0.5}")},
+                          [](auto& p, BuildCtx& ctx) {
+                              CodeConfig c;
+                              if (p.is_set("code_file") && !p.s("code_file").empty()) {
+                                  std::ifstream f(p.s("code_file"), std::ios::binary);
+                                  if (!f) throw std::runtime_error("Code: cannot read " + p.s("code_file"));
+                                  std::stringstream ss;
+                                  ss << f.rdbuf();
+                                  c.code = ss.str();
+                                  if (!p.is_set("language") || p.s("language").empty()) {  // from the file name
+                                      static const std::map<std::string, std::string> by_ext = {
+                                          {"py", "python"}, {"cpp", "cpp"}, {"cc", "cpp"}, {"hpp", "cpp"}, {"h", "c"}, {"c", "c"}, {"java", "java"},
+                                          {"js", "javascript"}, {"ts", "typescript"}, {"rs", "rust"}, {"go", "go"}, {"cs", "csharp"}, {"rb", "ruby"},
+                                          {"sh", "bash"}, {"json", "json"}, {"html", "html"}, {"css", "css"}, {"tex", "latex"}, {"sql", "sql"},
+                                          {"kt", "kotlin"}, {"swift", "swift"}, {"php", "php"}, {"lua", "lua"}, {"jl", "julia"}, {"m", "matlab"}};
+                                      std::string name = p.s("code_file");
+                                      size_t dot = name.rfind('.');
+                                      auto it = dot == std::string::npos ? by_ext.end() : by_ext.find(name.substr(dot + 1));
+                                      if (it != by_ext.end()) c.language = it->second;
+                                  }
+                              } else if (p.is_set("code_string")) c.code = p.s("code_string");
+                              else throw std::runtime_error("Code: either a code file or a code string must be specified");
+                              if (p.is_set("language") && !p.s("language").empty()) c.language = p.s("language");
+                              c.formatter_style = p.s("formatter_style", "vim");
+                              c.tab_width = p.i("tab_width", 4);
+                              c.add_line_numbers = p.b("add_line_numbers", true);
+                              c.line_numbers_from = p.i("line_numbers_from", 1);
+                              c.background = p.s("background", "rectangle");
+                              auto unquote = [](std::string s) {
+                                  if (s.size() >= 2 && (s[0] == '"' || s[0] == '\'') && s.back() == s[0]) s = s.substr(1, s.size() - 2);
+                                  return s;
+                              };
+                              if (p.is_set("background_config"))
+                                  for (auto& [k, val] : dict_of(p.s("background_config"))) {
+                                      if (k == "buff") c.buff = std::atof(val.c_str());
+                                      else if (k == "corner_radius") c.corner_radius = std::atof(val.c_str());
+                                      else if (k == "stroke_width") c.stroke_width = std::atof(val.c_str());
+                                      else if (k == "fill_opacity") c.fill_opacity = std::atof(val.c_str());
+                                      else if (k == "fill_color" && val != "None") { c.has_fill_color = true; c.fill_color = parse_color(unquote(val)); }
+                                      else if (k == "stroke_color") c.stroke_color = parse_color(unquote(val));
+                                  }
+                              if (p.is_set("paragraph_config"))
+                                  for (auto& [k, val] : dict_of(p.s("paragraph_config"))) {
+                                      if (k == "font") c.font = unquote(val);
+                                      else if (k == "font_size") c.font_size = std::atof(val.c_str());
+                                      else if (k == "line_spacing") c.line_spacing = std::atof(val.c_str());
+                                      else if (k == "weight") { c.weight = unquote(val); if (c.weight.rfind("Weight.", 0) == 0) c.weight = c.weight.substr(7); }
+                                      else if (k == "slant") { c.slant = unquote(val); if (c.slant.rfind("Slant.", 0) == 0) c.slant = c.slant.substr(6); }
+                                  }
+                              bool approximate = false;
+                              auto m = Code(c, &approximate);
+                              const char* note = "Code: Python with Pygments was not found (pip install pygments); the highlighting is approximate";
+                              if (approximate && ctx.warnings && std::find(ctx.warnings->begin(), ctx.warnings->end(), note) == ctx.warnings->end())
+                                  ctx.warnings->push_back(note);
+                              return m;
+                          }, "Source code with syntax highlighting, line numbers and a background."));
+            v.push_back(M("Paragraph", "Text",
+                          {lines, P("alignment", PK::String, nullptr, "left, center or right"), Pf("font_size", 48.0, 4, 200),
+                           P("font", PK::String, ""), Pe("weight", "NORMAL", {"NORMAL", "BOLD", "LIGHT", "THIN", "SEMIBOLD", "HEAVY", "ULTRALIGHT", "SEMILIGHT", "BOOK",
+                                                                              "MEDIUM", "ULTRABOLD", "ULTRAHEAVY"}),
+                           Pe("slant", "NORMAL", {"NORMAL", "ITALIC", "OBLIQUE"}), Pf("line_spacing", -1.0, -1, 3),
+                           P("disable_ligatures", PK::Bool, false)},
+                          [](auto& p, auto&) {
+                              return Paragraph(p.strings("text"), p.s("alignment"), p.f("font_size", 48), p.s("font"), p.s("weight", "NORMAL"),
+                                               p.s("slant", "NORMAL"), p.f("line_spacing", -1), p.b("disable_ligatures"));
+                          }, "Several lines of text; one submobject per line."));
+            // cells: texts turned into mobjects by `element`, or (element empty) ids of existing objects
+            auto grid = [](const ParamReader& p, BuildCtx& ctx, const char* param, const std::string& element, const EntryConfig& cfg) {
+                MobGrid g;
+                std::set<VMobject*> used;
+                std::vector<std::vector<char>> quoted;
+                auto rows = rows_of(element.empty() ? p.s(param) : numpy_literal_rows(p.s(param)), &quoted);
+                for (size_t ri = 0; ri < rows.size(); ++ri) {
+                    auto& row = rows[ri];
+                    g.emplace_back();
+                    for (size_t ci = 0; ci < row.size(); ++ci) {
+                        std::string item = row[ci];
+                        bool was_quoted = ri < quoted.size() && ci < quoted[ri].size() && quoted[ri][ci];
+                        MobPtr m;
+                        // a text entry that is a number expression is str(value): MathTex(np.sqrt(2)) shows 1.4142135623730951
+                        if (!element.empty() && element != "Integer" && element != "DecimalNumber" && !was_quoted && !item.empty() &&
+                            item.find_first_not_of("0123456789.-+ ") != std::string::npos) {
+                            try { item = py_number_repr(Lambda("lambda _q: " + item).number(0), looks_float(item)); } catch (std::exception&) {}
+                        }
+                        if (element.empty()) {  // MobjectMatrix / MobjectTable: an object, or an expression that makes one (a.copy(), Circle().scale(0.3))
+                            m = ctx.lookup(item);
+                            if (!m && item.find('(') != std::string::npos) m = built_from_expression(item, ctx);
+                            if (m && !used.insert(m.get()).second) m = m->copy();  // the same object twice: the second one is a copy
+                        } else m = make_entry(element, item, cfg);
+                        if (!m) throw std::runtime_error("no object named " + item);
+                        g.back().push_back(m);
+                    }
+                }
+                if (g.empty()) throw std::runtime_error(std::string(param) + ": expected a list of rows, e.g. [[1, 2], [3, 4]]");
+                return g;
+            };
+            // element_to_mobject_config={"num_decimal_places": 2, "font_size": 24, "color": RED, "unit": "^\\circ"}: what the entries are made with
+            auto entry_config = [](const ParamReader& p, BuildCtx& ctx, const std::string& el, int places, bool custom_class, const EntryConfig& base) {
+                EntryConfig c = base;  // what element_to_mobject=lambda s: Text(s, font_size=24) already says
+                c.num_decimal_places = el == "Integer" ? 0 : places;
+                if (custom_class && el == "DecimalNumber") c.num_decimal_places = 2;  // DecimalNumber's own default
+                if (p.is_set("element_to_mobject_config")) {
+                    if (el == "DecimalNumber") c.num_decimal_places = 2;  // the dict replaces the class's default config
+                    for (auto& [k, val] : dict_of(p.s("element_to_mobject_config"))) {
+                        auto yes = [&] { return val == "True"; };
+                        if (k == "num_decimal_places") c.num_decimal_places = std::atoi(val.c_str());
+                        else if (k == "font_size") c.font_size = std::atof(val.c_str());
+                        else if (k == "unit") { c.unit = val; for (size_t i; (i = c.unit.find("\\\\")) != std::string::npos;) c.unit.replace(i, 2, "\\"); }
+                        else if (k == "color") { try { c.color = parse_color(val); c.has_color = true; } catch (std::exception&) {} }
+                        else if (k == "include_sign") c.include_sign = yes();
+                        else if (k == "group_with_commas") c.group_with_commas = yes();
+                        else if (k == "show_ellipsis") c.show_ellipsis = yes();
+                        else if (ctx.warnings) ctx.warnings->push_back("element_to_mobject_config: `" + k + "` is not used by the editor");
+                    }
+                }
+                return c;
+            };
+            // element_to_mobject: a class name, or lambda x: Ctor(x, font_size=.., color=..) (the constructor and its keyword arguments)
+            auto element_of = [](const std::string& given, EntryConfig& base, BuildCtx& ctx) -> std::string {
+                static const std::set<std::string> known = {"Text", "Paragraph", "Tex", "MathTex", "Integer", "DecimalNumber"};
+                std::string t = trimmed(given), name = t;
+                auto warn = [&](const std::string& why) {
+                    if (ctx.warnings) ctx.warnings->push_back("element_to_mobject: " + why + "; MathTex is used for the entries");
+                    return std::string("MathTex");
+                };
+                std::vector<std::string> args;
+                if (t.rfind("lambda", 0) == 0) {
+                    size_t colon = t.find(':');
+                    if (colon == std::string::npos) return warn("`" + t + "` is not understood");
+                    std::string var = trimmed(t.substr(6, colon - 6)), body = trimmed(t.substr(colon + 1));
+                    size_t open = body.find('(');
+                    if (open == std::string::npos || body.back() != ')') return warn("`" + t + "` is not a call of a class");
+                    name = trimmed(body.substr(0, open));
+                    if (name.rfind("manim.", 0) == 0) name = name.substr(6);
+                    args = top_level_split(body.substr(open + 1, body.size() - open - 2));
+                    if (args.empty() || trimmed(args[0]) != var) return warn("`" + t + "` does not pass its argument as the first one");
+                    for (size_t i = 1; i < args.size(); ++i) {
+                        std::string a = trimmed(args[i]);
+                        size_t eq = a.find('=');
+                        if (eq == std::string::npos) return warn("`" + t + "` has positional arguments");
+                        std::string k = trimmed(a.substr(0, eq)), val = trimmed(a.substr(eq + 1));
+                        try {
+                            if (k == "font_size") base.font_size = eval_number_text(val);
+                            else if (k == "color") { base.color = parse_color(val); base.has_color = true; }
+                            else if (k == "num_decimal_places") base.num_decimal_places = (int)eval_number_text(val);
+                            else if (ctx.warnings) ctx.warnings->push_back("element_to_mobject: the argument `" + k + "` is not used by the editor");
+                        } catch (std::exception&) { return warn("cannot read `" + a + "`"); }
+                    }
+                } else if (t.rfind("manim.", 0) == 0) name = t.substr(6);
+                if (name.size() >= 2 && (name[0] == '"' || name[0] == '\'') && name.back() == name[0]) name = name.substr(1, name.size() - 2);
+                if (!known.count(name)) return warn("`" + name + "` is not one of Text, Paragraph, Tex, MathTex, Integer, DecimalNumber");
+                return name;
+            };
+            struct Kind { const char* name; const char* element; const char* def; int places; };
+            for (Kind k : {Kind{"Matrix", "MathTex", "[[1, 2], [3, 4]]", 1}, Kind{"DecimalMatrix", "DecimalNumber", "[[1.5, 2.0], [3.1, 4.2]]", 1},
+                           Kind{"IntegerMatrix", "Integer", "[[1, 2], [3, 4]]", 0}, Kind{"MobjectMatrix", "", "[[a, b], [c, d]]", 0}}) {
+                std::string name = k.name, element = k.element;
+                int places = k.places;
+                std::vector<ParamDef> ps = {pos(P("matrix", PK::Python, k.def, "rows of entries")), Pf("v_buff", 0.8, 0, 3), Pf("h_buff", 1.3, 0, 3),
+                                            Pf("bracket_h_buff", 0.25, 0, 2), Pf("bracket_v_buff", 0.25, 0, 2),
+                                            P("left_bracket", PK::String, "["), P("right_bracket", PK::String, "]"),
+                                            P("stretch_brackets", PK::Bool, true),
+                                            P("add_background_rectangles_to_entries", PK::Bool, false), P("include_background_rectangle", PK::Bool, false),
+                                            Pv("element_alignment_corner", V(DR)),
+                                            P("bracket_config", PK::Python, nullptr, "{\"color\": RED}")};
+                if (name != "MobjectMatrix") ps.push_back(P("element_to_mobject_config", PK::Python, nullptr, "{\"num_decimal_places\": 2, \"font_size\": 24}"));
+                if (name == "Matrix") ps.push_back(P("element_to_mobject", PK::Python, nullptr, "MathTex (default), Tex, Text, Integer or DecimalNumber"));
+                v.push_back(M(name, "Matrix", ps, [grid, entry_config, element_of, name, element, places](auto& p, BuildCtx& ctx) {
+                    MatrixConfig c;
+                    c.v_buff = p.f("v_buff", 0.8); c.h_buff = p.f("h_buff", 1.3);
+                    c.bracket_h_buff = p.f("bracket_h_buff", 0.25); c.bracket_v_buff = p.f("bracket_v_buff", 0.25);
+                    c.left_bracket = p.s("left_bracket", "["); c.right_bracket = p.s("right_bracket", "]");
+                    c.stretch_brackets = p.b("stretch_brackets", true);
+                    c.add_background_rectangles_to_entries = p.b("add_background_rectangles_to_entries");
+                    c.include_background_rectangle = p.b("include_background_rectangle");
+                    c.element_alignment_corner = p.vec("element_alignment_corner", DR);
+                    if (p.is_set("bracket_config")) {
+                        auto d = dict_of(p.s("bracket_config"));
+                        if (d.count("color")) { c.bracket_color = parse_color(d["color"]); c.has_bracket_color = true; }
+                    }
+                    bool custom = name == "Matrix" && p.is_set("element_to_mobject");
+                    EntryConfig base;
+                    std::string el = custom ? element_of(p.s("element_to_mobject"), base, ctx) : element;
+                    auto m = Matrix(grid(p, ctx, "matrix", el, entry_config(p, ctx, el, places, custom, base)), c);
+                    m->type_name = name;
+                    return m;
+                }, "A matrix with brackets."));
+            }
+            for (Kind k : {Kind{"Table", "Paragraph", "[[\"a\", \"b\"], [\"c\", \"d\"]]", 1}, Kind{"MathTable", "MathTex", "[[\"x\", \"x^2\"], [1, 2]]", 1},
+                           Kind{"IntegerTable", "Integer", "[[1, 2], [3, 4]]", 0}, Kind{"DecimalTable", "DecimalNumber", "[[1.5, 2.0], [3.1, 4.2]]", 1},
+                           Kind{"MobjectTable", "", "[[a, b], [c, d]]", 0}}) {
+                std::string name = k.name, element = k.element;
+                int places = k.places;
+                std::vector<ParamDef> ps = {pos(P("table", PK::Python, k.def, "rows of entries")), P("row_labels", PK::MobjectList, nullptr),
+                                            P("col_labels", PK::MobjectList, nullptr), P("top_left_entry", PK::Mobject, nullptr),
+                                            Pf("v_buff", 0.8, 0, 3), Pf("h_buff", 1.3, 0, 3), P("include_outer_lines", PK::Bool, false),
+                                            P("include_inner_lines", PK::Bool, true),
+                                            P("add_background_rectangles_to_entries", PK::Bool, false),
+                                            P("entries_background_color", PK::Color, "#000000"), P("include_background_rectangle", PK::Bool, false),
+                                            P("background_rectangle_color", PK::Color, "#000000"),
+                                            P("arrange_in_grid_config", PK::Python, nullptr, "{\"cell_alignment\": RIGHT, \"col_alignments\": \"lcr\"}"),
+                                            P("line_config", PK::Python, nullptr, "{\"stroke_width\": 1, \"color\": YELLOW}")};
+                if (name != "MobjectTable") ps.push_back(P("element_to_mobject_config", PK::Python, nullptr, "{\"num_decimal_places\": 2, \"font_size\": 24}"));
+                if (name == "Table") ps.push_back(P("element_to_mobject", PK::Python, nullptr, "Paragraph (default), Text, MathTex, Tex, Integer or DecimalNumber"));
+                v.push_back(M(name, "Table", ps, [grid, entry_config, element_of, name, element, places](auto& p, BuildCtx& ctx) {
+                    auto labels = [&](const char* n) {
+                        std::vector<MobPtr> out;
+                        for (auto& id : p.strings(n)) if (auto m = ctx.lookup(id)) out.push_back(m);
+                        return out;
+                    };
+                    bool custom = name == "Table" && p.is_set("element_to_mobject");
+                    EntryConfig base;
+                    std::string el = custom ? element_of(p.s("element_to_mobject"), base, ctx) : element;
+                    TableOptions o;
+                    o.add_background_rectangles_to_entries = p.b("add_background_rectangles_to_entries");
+                    o.entries_background_color = p.color("entries_background_color", parse_color("BLACK"));
+                    o.include_background_rectangle = p.b("include_background_rectangle");
+                    o.background_rectangle_color = p.color("background_rectangle_color", parse_color("BLACK"));
+                    if (p.is_set("arrange_in_grid_config"))
+                        for (auto& [k, val] : dict_of(p.s("arrange_in_grid_config"))) {
+                            if (k == "cell_alignment") o.cell_alignment = eval_vec_text(val);
+                            else if (k == "row_alignments") o.row_alignments = val;
+                            else if (k == "col_alignments") o.col_alignments = val;
+                            else if (ctx.warnings) ctx.warnings->push_back("arrange_in_grid_config: `" + k + "` is not used by the editor");
+                        }
+                    if (p.is_set("line_config")) {
+                        auto cfg = dict_of(p.s("line_config"));
+                        for (auto& [k, val] : cfg)
+                            if (k != "color" && k != "stroke_color" && k != "stroke_width" && k != "stroke_opacity" && ctx.warnings)
+                                ctx.warnings->push_back("line_config: `" + k + "` is not used by the editor");
+                        o.line_style = [cfg](VMobject& line) mutable {  // Line(..., **line_config)
+                            for (auto& [k, val] : cfg) {
+                                if (k == "color" || k == "stroke_color") line.set_color(parse_color(val));
+                                else if (k == "stroke_width") line.stroke_width = eval_number_text(val);
+                                else if (k == "stroke_opacity") line.stroke_opacity = eval_number_text(val);
+                            }
+                        };
+                    }
+                    auto m = Table(grid(p, ctx, "table", el, entry_config(p, ctx, el, places, custom, base)), labels("row_labels"), labels("col_labels"),
+                                   p.is_set("top_left_entry") ? ctx.lookup(p.s("top_left_entry")) : nullptr, p.f("v_buff", 0.8), p.f("h_buff", 1.3),
+                                   p.b("include_outer_lines"), p.b("include_inner_lines", true), o);
+                    m->type_name = name;
+                    return m;
+                }, "A table with lines between the cells."));
+            }
+        }
+        // ---- graphs of Python lambdas (core/expr.h evaluates them)
+        {
+            auto fn = [](const char* n, const char* def) { auto f = P(n, PK::Python, def, "a Python lambda"); f.positional = f.required = true; return f; };
+            auto rest = [] {
+                return std::vector<ParamDef>{P("use_smoothing", PK::Bool, true), P("discontinuities", PK::FloatList, nullptr), Pf("dt", 1e-8)};
+            };
+            std::vector<ParamDef> pf = {fn("function", "lambda t: np.array([np.cos(t), np.sin(t), 0])"), P("t_range", PK::FloatList, json::array({0, 1})),
+                                        P("scaling", PK::Python, nullptr, "LogBase(base=10) / LinearBase(scale_factor): applied to the sample times")};
+            std::vector<ParamDef> fg = {fn("function", "lambda x: np.sin(x)"), P("x_range", PK::FloatList, nullptr)};
+            for (auto& r : rest()) { pf.push_back(r); fg.push_back(r); }
+            v.push_back(M("ParametricFunction", "Graphing", pf, [](auto& p, auto&) {
+                NumberLineOptions sc;
+                if (p.is_set("scaling")) apply_scaling_text(sc, p.s("scaling"));
+                return ParametricFunction(p.s("function"), p.floats("t_range"), p.b("use_smoothing", true), p.floats("discontinuities"), p.f("dt", 1e-8),
+                                          sc.scale_base, sc.scale_factor);
+            }, "A curve t -> point, given as a Python lambda."));
+            v.push_back(M("FunctionGraph", "Graphing", fg, [](auto& p, auto&) {
+                return FunctionGraph(p.s("function"), p.floats("x_range"), p.b("use_smoothing", true), p.floats("discontinuities"), p.f("dt", 1e-8));
+            }, "The graph of a function x -> y, given as a Python lambda."));
+        }
+        // ---- coordinate systems and charts built from other mobjects (core/graphing.h)
+        v.push_back(M("PolarPlane", "Coordinate systems",
+                      {Pf("radius_max", 4.0, 0.5, 8), Pf("size", nullptr, 0.5, 14), Pf("radius_step", 1.0, 0.1, 4), Pf("azimuth_step", nullptr, 1, 72),
+                       P("azimuth_units", PK::String, "PI radians", "PI radians, TAU radians, degrees or gradians"),
+                       P("azimuth_compact_fraction", PK::Bool, true), Pa("azimuth_offset", 0.0), P("azimuth_direction", PK::String, "CCW", "CCW or CW"),
+                       Pf("azimuth_label_buff", 0.1, 0, 1), Pf("azimuth_label_font_size", 24.0, 4, 100), Pi("faded_line_ratio", 1, 1, 8),
+                       P("radius_config", PK::Python, nullptr, "options of the radius axes, e.g. {\"font_size\": 33.6, \"include_numbers\": True}"),
+                       P("background_line_style", PK::Python, nullptr, "e.g. {\"stroke_color\": TEAL, \"stroke_width\": 4, \"stroke_opacity\": 0.6}"),
+                       P("faded_line_style", PK::Python, nullptr, "the style of the faded lines (default: the background style, halved)")},
+                      [](auto& p, BuildCtx& ctx) {
+                          PolarConfig c;
+                          if (p.is_set("radius_config")) apply_nl_dict(c.radius, dict_of(p.s("radius_config")), "PolarPlane", &ctx);
+                          if (p.is_set("background_line_style")) apply_plane_style(c.background, dict_of(p.s("background_line_style")));
+                          if (p.is_set("faded_line_style")) {
+                              c.faded = c.background;
+                              apply_plane_style(c.faded, dict_of(p.s("faded_line_style")));
+                              c.has_faded = true;
+                          }
+                          c.radius_max = p.f("radius_max", 4); c.size = p.f("size", -1); c.radius_step = p.f("radius_step", 1);
+                          c.azimuth_step = p.f("azimuth_step", -1); c.azimuth_units = p.s("azimuth_units", "PI radians");
+                          if (c.azimuth_units == "None") c.azimuth_units.clear();
+                          c.azimuth_compact_fraction = p.b("azimuth_compact_fraction", true); c.azimuth_offset = p.f("azimuth_offset");
+                          c.azimuth_direction = p.s("azimuth_direction", "CCW"); c.azimuth_label_buff = p.f("azimuth_label_buff", 0.1);
+                          c.azimuth_label_font_size = p.f("azimuth_label_font_size", 24); c.faded_line_ratio = p.i("faded_line_ratio", 1);
+                          return PolarPlane(c);
+                      }, "Polar coordinates: circles and rays. The method add_coordinates() labels them."));
+        {
+            auto values = P("values", PK::FloatList, json::array({3, 5, 2, 4})); values.positional = values.required = true;
+            v.push_back(M("BarChart", "Graphing",
+                          {values, P("bar_names", PK::StringList, nullptr), P("y_range", PK::FloatList, nullptr), Pf("x_length", nullptr, 0.5, 14),
+                           Pf("y_length", nullptr, 0.5, 8), P("bar_colors", PK::Python, nullptr, "a list of colours, e.g. [BLUE, GREEN, RED]"),
+                           Pf("bar_width", 0.6, 0.05, 1), Pf("bar_fill_opacity", 0.7, 0, 1), Pf("bar_stroke_width", 3.0, 0, 20),
+                           P("tips", PK::Bool, false),
+                           P("axis_config", PK::Python, nullptr, "e.g. {\"font_size\": 24, \"color\": BLUE}"),
+                           P("x_axis_config", PK::Python, nullptr, "e.g. {\"font_size\": 36}: the size of the bar names too"),
+                           P("y_axis_config", PK::Python, nullptr)},
+                          [](auto& p, BuildCtx& c) {
+                              auto configure = [&p, &c](NumberLineOptions& o, int axis) {
+                                  o.include_tip = p.b("tips", false);
+                                  if (p.is_set("axis_config")) apply_nl_dict(o, dict_of(p.s("axis_config")), "BarChart", &c);
+                                  const char* own = axis == 0 ? "x_axis_config" : "y_axis_config";
+                                  if (p.is_set(own)) apply_nl_dict(o, dict_of(p.s(own)), "BarChart", &c);
+                              };
+                              return BarChart(p.floats("values"), p.strings("bar_names"), p.floats("y_range"), p.f("x_length", -1), p.f("y_length", -1),
+                                              p.is_set("bar_colors") ? colors_in(p.s("bar_colors")) : std::vector<Color>{}, p.f("bar_width", 0.6),
+                                              p.f("bar_fill_opacity", 0.7), p.f("bar_stroke_width", 3), configure);
+                          }, "A bar chart with numbered y axis."));
+        }
+        v.push_back(M("SampleSpace", "Graphing", {Pf("height", 3.0, 0.1, 8), Pf("width", 3.0, 0.1, 14)},
+                      [](auto& p, auto&) { return SampleSpace(p.f("height", 3), p.f("width", 3)); },
+                      "A rectangle for probabilities; divide_horizontally / divide_vertically split it."));
+        {
+            auto fn = [](const char* n, const char* def) { auto f = P(n, PK::Python, def, "a Python lambda"); f.positional = f.required = true; return f; };
+            auto field_params = [&](bool arrows) {
+                std::vector<ParamDef> ps = {fn("func", "lambda pos: np.array([-pos[1], pos[0], 0])"),
+                                            P("color_scheme", PK::Python, nullptr, "lambda vec: number; the colour follows it (default: the length)"),
+                                            Pf("min_color_scheme_value", 0.0), Pf("max_color_scheme_value", 2.0),
+                                            P("colors", PK::Python, nullptr, "a list of colours (default [BLUE_E, GREEN, YELLOW, RED])"),
+                                            P("x_range", PK::FloatList, nullptr), P("y_range", PK::FloatList, nullptr),
+                                            P("z_range", PK::FloatList, nullptr, "a third layer of vectors / start points (three_dimensions is then True)"),
+                                            P("three_dimensions", PK::Bool, false, "z_range defaults to the y range")};
+                if (arrows) {
+                    ps.push_back(P("length_func", PK::Python, nullptr, "lambda norm: length of the arrow"));
+                    ps.push_back(P("vector_config", PK::Python, nullptr, "e.g. {\"stroke_width\": 2}: the keyword arguments of every Vector"));
+                }
+                else for (auto& x : {Pf("noise_factor", nullptr, 0, 2), Pf("n_repeats", 1, 1, 5), Pf("dt", 0.05, 0.005, 0.5), Pf("virtual_time", 3.0, 0.1, 20),
+                                     Pf("max_anchors_per_line", 100, 2, 500), Pf("padding", 3.0, 0, 10), Pf("stroke_width", 1.0, 0, 20)}) ps.push_back(x);
+                ps.push_back(Pf("opacity", 1.0, 0, 1));
+                return ps;
+            };
+            // ArrowVectorField(vector_config={...}): Vector(output, **vector_config)
+            auto vector_factory = [](const std::string& text) -> std::function<MobPtr(const Vec3&)> {
+                auto cfg = dict_of(text);
+                if (cfg.empty()) return nullptr;
+                return [cfg](const Vec3& dir) -> MobPtr {
+                    auto* def = Registry::get().mobject("Vector");
+                    json vals = Registry::get().default_params(def->params);
+                    vals["direction"] = json::array({dir.x, dir.y, dir.z});
+                    for (auto& [k, val] : cfg) {
+                        const ParamDef* pd = def->param(k);
+                        if (!pd) continue;
+                        if (pd->kind == PK::Float) vals[k] = eval_number_text(val);
+                        else if (pd->kind == PK::Int) vals[k] = (long long)std::llround(eval_number_text(val));
+                        else if (pd->kind == PK::Bool) vals[k] = val == "True";
+                        else vals[k] = val;
+                    }
+                    ParamReader r(def->params, vals);
+                    BuildCtx ctx;
+                    MobPtr m = def->build(r, ctx);
+                    if (!m) return nullptr;
+                    for (auto& [k, val] : cfg)
+                        for (auto* f : m->family()) {
+                            if (k == "stroke_opacity") f->stroke_opacity = eval_number_text(val);
+                            else if (k == "fill_opacity") f->fill_opacity = eval_number_text(val);
+                        }
+                    return m;
+                };
+            };
+            auto config = [vector_factory](const ParamReader& p) {
+                FieldConfig c;
+                c.func = p.s("func");
+                c.z_range = p.floats("z_range");
+                c.three_dimensions = p.b("three_dimensions", false);
+                if (p.is_set("vector_config")) { c.vector_config = p.s("vector_config"); c.make_vector = vector_factory(c.vector_config); }
+                c.single_color = p.is_set("color");
+                if (c.single_color) c.color = p.color("color");
+                c.color_scheme = p.s("color_scheme");
+                c.min_color_scheme_value = p.f("min_color_scheme_value", 0); c.max_color_scheme_value = p.f("max_color_scheme_value", 2);
+                if (p.is_set("colors")) c.colors = colors_in(p.s("colors"));
+                c.x_range = p.floats("x_range"); c.y_range = p.floats("y_range");
+                c.length_func = p.s("length_func");
+                c.opacity = p.f("opacity", 1);
+                c.noise_factor = p.f("noise_factor", -1); c.n_repeats = p.i("n_repeats", 1); c.dt = p.f("dt", 0.05);
+                c.virtual_time = p.f("virtual_time", 3); c.max_anchors_per_line = p.i("max_anchors_per_line", 100);
+                c.padding = p.f("padding", 3); c.stroke_width = p.f("stroke_width", 1);
+                return c;
+            };
+            v.push_back(M("ArrowVectorField", "Vector fields", field_params(true),
+                          [config](auto& p, auto&) { return ArrowVectorField(config(p)); }, "A vector field drawn as arrows; func is a Python lambda."));
+            v.push_back(M("StreamLines", "Vector fields", field_params(false),
+                          [config](auto& p, auto&) { return StreamLines(config(p)); }, "The flow lines of a vector field."));
+            v.push_back(M("VectorField", "Vector fields", {fn("func", "lambda pos: pos")},
+                          [](auto& p, auto&) { auto m = VMobject::make("VectorField"); m->tex_string = p.s("func"); return m; }, "The base class of the vector fields: draws nothing."));
+            v.push_back(M("ImplicitFunction", "Graphing",
+                          {fn("func", "lambda x, y: x**2 + y**2 - 4"), P("x_range", PK::FloatList, nullptr), P("y_range", PK::FloatList, nullptr),
+                           Pi("min_depth", 5, 1, 9), Pi("max_quads", 1500, 100, 20000), P("use_smoothing", PK::Bool, true)},
+                          [](auto& p, auto&) {
+                              return ImplicitFunction(p.s("func"), p.floats("x_range"), p.floats("y_range"), p.i("min_depth", 5), p.i("max_quads", 1500),
+                                                      p.b("use_smoothing", true));
+                          }, "The curve func(x, y) = 0; func is a Python lambda."));
+        }
+        // ---- three dimensions. The style parameters go to the faces the way Manim's constructors hand them on.
+        {
+            auto surface = [](const ParamReader& p, int default_resolution) {
+                SurfaceConfig c;
+                if (p.is_set("fill_color")) { c.fill_color = p.color("fill_color"); }
+                if (p.is_set("fill_opacity")) c.fill_opacity = p.f("fill_opacity");
+                if (p.is_set("stroke_color")) c.stroke_color = p.color("stroke_color");
+                if (p.is_set("stroke_width")) c.stroke_width = p.f("stroke_width");
+                if (p.is_set("stroke_opacity")) c.stroke_opacity = p.f("stroke_opacity");
+                if (p.is_set("checkerboard_colors")) {
+                    std::string cb = p.s("checkerboard_colors");
+                    if (cb.find("False") != std::string::npos || cb.find("None") != std::string::npos) c.checkerboard_colors.clear();
+                    else c.checkerboard_colors = colors_in(cb);
+                }
+                c.u_resolution = c.v_resolution = default_resolution;
+                if (p.is_set("resolution") && p.raw("resolution").is_string()) {
+                    auto r = numbers_in(p.s("resolution"));
+                    if (r.empty() || r[0] < 1 || r.back() < 1) throw std::runtime_error("resolution must be a number or a pair of numbers");
+                    c.u_resolution = (int)r[0];
+                    c.v_resolution = (int)r.back();
+                }
+                return c;
+            };
+            auto resolution = [](const char* def) { return P("resolution", PK::Python, nullptr, std::string("a number or (u, v); Manim's default is ") + def); };
+            // Line3D / Arrow3D: an int is (2, resolution), a tuple is taken as it is (three_dimensions.py:1010)
+            auto line_resolution = [](const ParamReader& p, int& u, int& v) {
+                u = 2; v = 24;
+                auto& r = p.raw("resolution");
+                if (r.is_number()) { v = (int)r.get<double>(); return; }
+                if (!r.is_string()) return;
+                auto n = numbers_in(r.get<std::string>());
+                if (n.empty() || n[0] < 1 || n.back() < 1) throw std::runtime_error("resolution must be a number or a pair of numbers");
+                if (n.size() == 1) v = (int)n[0];
+                else { u = (int)n[0]; v = (int)n.back(); }
+            };
+            auto checker = P("checkerboard_colors", PK::Python, nullptr, "e.g. [BLUE_D, BLUE_E], or False for one colour");
+            auto range = [](const char* n, double lo, double hi) { return P(n, PK::FloatList, json::array({lo, hi})); };
+            auto pair_of = [](const ParamReader& p, const char* n, double lo, double hi) {
+                auto r = p.floats(n);
+                return r.size() >= 2 ? r : std::vector<double>{lo, hi};
+            };
+            v.push_back(M("ThreeDVMobject", "Three dimensions", {}, [](auto&, auto&) { return ThreeDVMobject(); }));
+            v.push_back(M("Surface", "Three dimensions",
+                          {pos(P("func", PK::Python, "lambda u, v: np.array([u, v, np.sin(u) * np.cos(v)])", "a Python lambda (u, v) -> point")),
+                           range("u_range", 0, 1), range("v_range", 0, 1), resolution("32"), checker,
+                           P("should_make_jagged", PK::Bool, false, "straight edges between the corners (make_jagged)")},
+                          [surface, pair_of](auto& p, auto&) {
+                              Lambda f(p.s("func"));
+                              if (f.arity() != 2) throw std::runtime_error("Surface: func takes two arguments (u, v)");
+                              auto c = surface(p, 32);
+                              c.should_make_jagged = p.b("should_make_jagged", false);
+                              c.u_range = pair_of(p, "u_range", 0, 1);
+                              c.v_range = pair_of(p, "v_range", 0, 1);
+                              return Surface([&](double u, double w) {
+                                  ExprValue a, b;
+                                  a.v.x = u; b.v.x = w;
+                                  ExprValue r = f.call({a, b});
+                                  if (!r.is_vec) throw std::runtime_error("Surface: func must return a point, e.g. np.array([u, v, 0])");
+                                  return r.v;
+                              }, c);
+                          }, "A surface func(u, v) made of shaded faces."));
+            {
+                auto d = M("plot_surface", "Made by a method",
+                           {Pm("mobject", false), pos(P("function", PK::Python, "lambda u, v: np.sin(u) * np.cos(v)", "a Python lambda (u, v) -> height")),
+                            range("u_range", 0, 1), range("v_range", 0, 1), resolution("32"), checker,
+                            P("colorscale", PK::Python, nullptr, "[BLUE, GREEN, RED] or [(BLUE, -2), (RED, 2)]: colours the faces by their height"),
+                            Pi("colorscale_axis", 2, 0, 2)},
+                           [surface, pair_of](auto& p, BuildCtx& ctx) {
+                               auto axes = ctx.lookup(p.s("mobject"));
+                               if (!axes) throw std::runtime_error("there is no object named '" + p.s("mobject") + "'");
+                               Lambda f(p.s("function"));
+                               if (f.arity() != 2) throw std::runtime_error("plot_surface: function takes two arguments (u, v)");
+                               auto c = surface(p, 32);
+                               c.u_range = pair_of(p, "u_range", 0, 1);
+                               c.v_range = pair_of(p, "v_range", 0, 1);
+                               auto surf = Surface([&](double u, double w) { return coords_to_point(*axes, u, w, f.number(u, w)); }, c);
+                               if (p.is_set("colorscale")) fill_by_value(*surf, *axes, p.i("colorscale_axis", 2), p.s("colorscale"));
+                               return surf;
+                           }, "axes.plot_surface(lambda u, v: ...): the surface z = function(u, v) in the coordinates of ThreeDAxes.");
+                d.mobject_method = "plot_surface";
+                v.push_back(d);
+            }
+            v.push_back(M("Sphere", "Three dimensions",
+                          {Pv("center", V(ORIGIN)), Pf("radius", 1.0, 0.05, 5), resolution("(24, 12)"), range("u_range", 0, TAU), range("v_range", 0, PI), checker},
+                          [surface, pair_of](auto& p, auto&) {
+                              auto c = surface(p, -1);
+                              c.u_range = pair_of(p, "u_range", 0, TAU);
+                              c.v_range = pair_of(p, "v_range", 0, PI);
+                              return Sphere(p.vec("center"), p.f("radius", 1), c);
+                          }));
+            v.push_back(M("Dot3D", "Three dimensions", {Pv("point", V(ORIGIN)), Pf("radius", 0.08, 0.01, 1), resolution("(8, 8)")},
+                          [surface](auto& p, auto&) {
+                              auto c = surface(p, 8);  // fill_opacity, stroke_width, checkerboard_colors... go to the Sphere
+                              return Dot3D(p.vec("point"), p.f("radius", 0.08), p.color("color", Color{1, 1, 1, 1}), c.u_resolution, c.v_resolution, &c);
+                          }));
+            auto solid_style = [](const ParamReader& p, VMobject& m) {  // what apply_common would do, but for the faces
+                // Cube(color=...): Manim's constructor colours the faces, then fill_color (BLUE) is set again: only the stroke is left
+                if (p.is_set("color")) for (auto* x : m.family()) x->stroke_color = p.color("color");
+                if (p.is_set("stroke_color")) for (auto* x : m.family()) x->stroke_color = p.color("stroke_color");
+            };
+            v.push_back(M("Cube", "Three dimensions", {Pf("side_length", 2.0, 0.1, 8)},
+                          [solid_style](auto& p, auto&) {
+                              auto m = Cube(p.f("side_length", 2), p.f("fill_opacity", 0.75), p.color("fill_color", parse_color("BLUE")), p.f("stroke_width", 0));
+                              solid_style(p, *m);
+                              return m;
+                          }));
+            v.push_back(M("Prism", "Three dimensions", {P("dimensions", PK::FloatList, json::array({3, 2, 1}))},
+                          [solid_style](auto& p, auto&) {
+                              auto d = p.floats("dimensions");
+                              if (d.size() != 3) throw std::runtime_error("Prism: dimensions needs three numbers");
+                              auto m = Prism({d[0], d[1], d[2]}, p.f("fill_opacity", 0.75), p.color("fill_color", parse_color("BLUE")), p.f("stroke_width", 0));
+                              solid_style(p, *m);
+                              return m;
+                          }));
+            v.push_back(M("Cone", "Three dimensions",
+                          {Pf("base_radius", 1.0, 0.05, 5), Pf("height", 1.0, 0.05, 8), Pv("direction", V(OUT)), P("show_base", PK::Bool, false),
+                           range("v_range", 0, TAU), Pf("u_min", 0.0, 0, 5), checker, resolution("32")},
+                          [surface, pair_of](auto& p, auto&) {
+                              auto c = surface(p, 32);
+                              if (!p.is_set("checkerboard_colors")) c.checkerboard_colors.clear();
+                              return Cone(p.f("base_radius", 1), p.f("height", 1), p.vec("direction", OUT), p.b("show_base"), pair_of(p, "v_range", 0, TAU),
+                                          p.f("u_min", 0), c);
+                          }));
+            v.push_back(M("Cylinder", "Three dimensions",
+                          {Pf("radius", 1.0, 0.05, 5), Pf("height", 2.0, 0.05, 8), Pv("direction", V(OUT)), range("v_range", 0, TAU),
+                           P("show_ends", PK::Bool, true), resolution("(24, 24)"), checker},
+                          [surface, pair_of](auto& p, auto&) {
+                              return Cylinder(p.f("radius", 1), p.f("height", 2), p.vec("direction", OUT), pair_of(p, "v_range", 0, TAU), p.b("show_ends", true),
+                                              surface(p, 24));
+                          }));
+            // start / end: a point, or a mobject (its centre, then its boundary point towards the other end: Line3D.pointify)
+            v.push_back(M("Line3D", "Three dimensions", {Pend("start", LEFT), Pend("end", RIGHT), Pf("thickness", 0.02, 0.005, 0.5), resolution("(2, 24)"), checker},
+                          [surface, line_resolution](auto& p, BuildCtx& ctx) {
+                              Vec3 s0, e0;
+                              line_endpoints(p, ctx, s0, e0);
+                              Color c = p.color("color");
+                              auto cfg = surface(p, 24);  // the keyword arguments of the Cylinder
+                              int u, rv;
+                              line_resolution(p, u, rv);
+                              return Line3D(s0, e0, p.f("thickness", 0.02), p.is_set("color") ? &c : nullptr, rv, &cfg, u);
+                          }));
+            v.push_back(M("Arrow3D", "Three dimensions",
+                          {Pend("start", LEFT), Pend("end", RIGHT), Pf("thickness", 0.02, 0.005, 0.5), Pf("height", 0.3, 0.05, 2),
+                           Pf("base_radius", 0.08, 0.01, 1), resolution("(2, 24)"), checker},
+                          [surface, line_resolution](auto& p, BuildCtx& ctx) {
+                              Vec3 s0, e0;
+                              line_endpoints(p, ctx, s0, e0);
+                              auto cfg = surface(p, 24);
+                              int u, rv;
+                              line_resolution(p, u, rv);
+                              return Arrow3D(s0, e0, p.f("thickness", 0.02), p.f("height", 0.3), p.f("base_radius", 0.08),
+                                             p.color("color", Color{1, 1, 1, 1}), rv, &cfg, u);
+                          }));
+            // Line3D.parallel_to(line, point=ORIGIN, length=5) / perpendicular_to(...): classmethods that build a Line3D
+            for (bool perpendicular : {false, true}) {
+                std::string name = perpendicular ? "Line3D.perpendicular_to" : "Line3D.parallel_to";
+                v.push_back(M(name, "Three dimensions",
+                              {Pm("line"), Pv("point", V(ORIGIN)), Pf("length", 5.0, 0.1, 20), Pf("thickness", 0.02, 0.005, 0.5), resolution("(2, 24)"), checker},
+                              [surface, line_resolution, perpendicular](auto& p, BuildCtx& ctx) -> MobPtr {
+                                  auto line = ctx.lookup(p.s("line"));
+                                  if (!line || !line->attrs.count("start_x")) throw std::runtime_error("Line3D.parallel_to / perpendicular_to need a Line3D");
+                                  auto a = [&](const char* k) { return line->attrs.at(k); };
+                                  Vec3 start{a("start_x"), a("start_y"), a("start_z")}, end{a("end_x"), a("end_y"), a("end_z")}, vect = end - start;
+                                  Vec3 point = p.vec("point"), dir;
+                                  double length = p.f("length", 5);
+                                  if (!perpendicular) dir = vect.normalized();
+                                  else {
+                                      Vec3 norm = vect.cross(point - start);
+                                      if (norm.norm() == 0) throw std::runtime_error("Line3D.perpendicular_to: could not find the perpendicular");
+                                      Vec3 direction = (start - end).cross(norm);  // perpendicular_bisector([start, end], norm)
+                                      dir = (direction * -2.0).normalized();      // normalize(end - start) of the bisector
+                                  }
+                                  Color c = p.color("color");
+                                  auto cfg = surface(p, 24);
+                                  int u, rv;
+                                  line_resolution(p, u, rv);
+                                  return Line3D(point + dir * (length / 2), point - dir * (length / 2), p.f("thickness", 0.02), p.is_set("color") ? &c : nullptr,
+                                                rv, &cfg, u);
+                              }, perpendicular ? "Line3D.perpendicular_to(line, point, length)" : "Line3D.parallel_to(line, point, length)"));
+            }
+            v.push_back(M("Torus", "Three dimensions",
+                          {Pf("major_radius", 3.0, 0.2, 6), Pf("minor_radius", 1.0, 0.05, 3), range("u_range", 0, TAU), range("v_range", 0, TAU),
+                           resolution("(24, 24)"), checker},
+                          [surface, pair_of](auto& p, auto&) {
+                              auto c = surface(p, 24);
+                              c.u_range = pair_of(p, "u_range", 0, TAU);
+                              c.v_range = pair_of(p, "v_range", 0, TAU);
+                              return Torus(p.f("major_radius", 3), p.f("minor_radius", 1), c);
+                          }));
+            auto faces_config = P("faces_config", PK::Python, nullptr, "style of the faces, e.g. {\"fill_opacity\": 1, \"fill_color\": RED}");
+            auto graph_config = P("graph_config", PK::Python, nullptr, "the graph of vertices and edges: {\"vertex_config\": {\"radius\": 0.1, \"color\": RED}, \"edge_config\": {\"stroke_opacity\": 1}}");
+            // faces_config / graph_config: styles for the faces, the vertex dots and the edge lines
+            auto poly_style = [](const ParamReader& p, BuildCtx& c) {
+                PolyhedronStyle st;
+                if (p.is_set("faces_config")) st.faces = style_function(py_dict_items(p.s("faces_config")), c, "faces_config", {"shade_in_3d"});
+                if (p.is_set("graph_config")) {
+                    for (auto& [k, val] : py_dict_items(p.s("graph_config"))) {
+                        if (k == "vertex_config") {
+                            auto items = py_dict_items(val);
+                            for (auto& [vk, vv] : items) { double r = 0; if (vk == "radius" && number_value(vv, r)) st.vertex_radius = r; }
+                            st.vertices = style_function(items, c, "graph_config vertex_config", {"radius", "shade_in_3d"});
+                        } else if (k == "edge_config") st.edges = style_function(py_dict_items(val), c, "graph_config edge_config");
+                        else if (k == "vertex_type" && val == "Dot3D") continue;
+                        else if (c.warnings) c.warnings->push_back("graph_config: '" + k + "' is not supported and was ignored (vertex_config, edge_config)");
+                    }
+                }
+                return st;
+            };
+            v.push_back(M("Polyhedron", "Three dimensions",
+                          {pos(P("vertex_coords", PK::PointList, json::array({V({1, 1, 1}), V({1, -1, -1}), V({-1, 1, -1}), V({-1, -1, 1})}))),
+                           pos(P("faces_list", PK::Python, "[[0, 1, 2], [3, 0, 2], [0, 1, 3], [3, 1, 2]]", "one list of vertex numbers per face")),
+                           faces_config, graph_config},
+                          [poly_style](auto& p, BuildCtx& c) {
+                              std::vector<std::vector<int>> faces;
+                              for (auto& row : rows_of(p.s("faces_list"))) {
+                                  std::vector<int> f;
+                                  for (auto& item : row) f.push_back(std::atoi(item.c_str()));
+                                  faces.push_back(f);
+                              }
+                              auto st = poly_style(p, c);
+                              return Polyhedron(p.points("vertex_coords"), faces, &st);
+                          }));
+            struct Solid { const char* name; MobPtr (*make)(double, const PolyhedronStyle*); };
+            for (Solid s : {Solid{"Tetrahedron", Tetrahedron}, Solid{"Octahedron", Octahedron}, Solid{"Icosahedron", Icosahedron}, Solid{"Dodecahedron", Dodecahedron}})
+                v.push_back(M(s.name, "Three dimensions", {Pf("edge_length", 1.0, 0.1, 6), faces_config, graph_config},
+                              [s, poly_style](auto& p, BuildCtx& c) { auto st = poly_style(p, c); return s.make(p.f("edge_length", 1), &st); }));
+            auto hull_points = P("points", PK::PointList, json::array({V({-1, -1, -1}), V({1, -1, -1}), V({0, 1, -1}), V({0, 0, 1})}));
+            hull_points.positional = hull_points.variadic = true;
+            v.push_back(M("ConvexHull3D", "Three dimensions", {hull_points, Pf("tolerance", 1e-5, 0, 0.01), faces_config, graph_config},
+                          [poly_style](auto& p, BuildCtx& c) { auto st = poly_style(p, c); return ConvexHull3D(p.points("points"), p.f("tolerance", 1e-5), &st); }));
+            v.push_back(M("ThreeDAxes", "Coordinate systems",
+                          {P("x_range", PK::FloatList, json::array({-6, 6, 1})), P("y_range", PK::FloatList, json::array({-5, 5, 1})),
+                           P("z_range", PK::FloatList, json::array({-4, 4, 1})), Pf("x_length", 10.5, 0.5, 14), Pf("y_length", 10.5, 0.5, 14),
+                           Pf("z_length", 6.5, 0.5, 14), P("tips", PK::Bool, true), Pi("num_axis_pieces", 20, 1, 100),
+                           P("axis_config", PK::Python, nullptr, "e.g. {\"include_numbers\": True, \"font_size\": 24, \"color\": BLUE}"),
+                           P("x_axis_config", PK::Python, nullptr), P("y_axis_config", PK::Python, nullptr), P("z_axis_config", PK::Python, nullptr),
+                           Pv("z_normal", V(DOWN)), Pv("light_source", V(Vec3{-7, -9, 10}), "default 9 * DOWN + 7 * LEFT + 10 * OUT")},
+                          [](auto& p, BuildCtx& c) {
+                              std::vector<double> ranges[3] = {p.floats("x_range"), p.floats("y_range"), p.floats("z_range")};
+                              const char* lengths[3] = {"x_length", "y_length", "z_length"};
+                              const double length_default[3] = {10.5, 10.5, 6.5};
+                              const char* own[3] = {"x_axis_config", "y_axis_config", "z_axis_config"};
+                              NumberLineOptions o[3];
+                              for (int axis = 0; axis < 3; ++axis) {
+                                  auto& r = ranges[axis];
+                                  while (r.size() < 3) r.push_back(1);
+                                  o[axis].x_min = r[0]; o[axis].x_max = r[1]; o[axis].x_step = r[2];
+                                  o[axis].length = p.f(lengths[axis], length_default[axis]);
+                                  o[axis].include_tip = p.b("tips", true);
+                                  o[axis].numbers_to_exclude = {0};
+                                  if (axis == 1) { o[axis].rotation = PI / 2; o[axis].label_direction = LEFT; }
+                                  o[axis].num_decimal_places = 0;  // _decimal_places_from_step
+                                  double st = r[2];
+                                  while (o[axis].num_decimal_places < 8 && std::abs(st - std::nearbyint(st)) > 1e-9) { st *= 10; ++o[axis].num_decimal_places; }
+                                  if (p.is_set("axis_config")) apply_nl_dict(o[axis], dict_of(p.s("axis_config")), "ThreeDAxes", &c);
+                                  if (p.is_set(own[axis])) apply_nl_dict(o[axis], dict_of(p.s(own[axis])), "ThreeDAxes", &c);
+                                  o[axis].exclude_origin_tick = o[axis].scale_base <= 0;
+                              }
+                              return ThreeDAxes(o[0], o[1], o[2], p.i("num_axis_pieces", 20), p.vec("z_normal", DOWN), p.vec("light_source", Vec3{-7, -9, 10}));
+                          }));
+        }
+        // ---- logo, point cloud, mobjects that change with time
+        v.push_back(M("ManimBanner", "Logo", {P("dark_theme", PK::Bool, true)}, [](auto& p, auto&) { return ManimBanner(p.b("dark_theme", true)); },
+                      "Manim's logo (the shapes and the M; create() and expand() need Python Manim)."));
+        v.push_back(M("PointCloudDot", "Point cloud mobject", {Pv("center", V(ORIGIN)), Pf("radius", 2.0, 0.1, 6), Pf("density", 10.0, 1, 50)},
+                      [](auto& p, auto&) {
+                          return PointCloudDot(p.vec("center"), p.f("radius", 2), p.f("stroke_width", 2), p.f("density", 10), p.color("color", Color{1, 1, 0, 1}));
+                      }, "A disc of points, drawn as pixels."));
+        v.push_back(M("AnimatedBoundary", "Changing",
+                      {Pm("vmobject"), P("colors", PK::Python, nullptr, "e.g. [BLUE_D, BLUE_B, BLUE_E, GREY_BROWN]"), Pf("max_stroke_width", 3.0, 0.5, 12),
+                       Pf("cycle_rate", 0.5, 0.05, 4), P("back_and_forth", PK::Bool, true), P("draw_rate_func", PK::RateFunc, nullptr),
+                       P("fade_rate_func", PK::RateFunc, nullptr)},
+                      [](auto& p, auto& c) -> MobPtr {
+                          auto target = c.lookup(p.s("vmobject"));
+                          if (!target) return nullptr;
+                          BoundaryConfig b;
+                          if (p.is_set("colors")) b.colors = colors_in(p.s("colors"));
+                          b.max_stroke_width = p.f("max_stroke_width", 3);
+                          b.cycle_rate = p.f("cycle_rate", 0.5);
+                          b.back_and_forth = p.b("back_and_forth", true);
+                          b.draw_rate_func = p.s("draw_rate_func", "smooth");
+                          b.fade_rate_func = p.s("fade_rate_func", "smooth");
+                          return AnimatedBoundary(target, b);
+                      }, "Coloured strokes that keep running around a mobject while it is in the scene."));
+        v.push_back(M("TracedPath", "Changing",
+                      {pos(P("traced_point_func", PK::Python, "dot.get_center", "a point of an object: dot.get_center, line.get_end, ...")),
+                       Pf("dissipating_time", nullptr, 0.1, 10)},
+                      [](auto& p, auto&) {
+                          auto m = TracedPath({}, p.f("stroke_width", 2), p.color("stroke_color", Color{1, 1, 1, 1}));
+                          return m;
+                      }, "The path a point of another object has taken since this was added to the scene."));
+        // ---- boolean operations
+        {
+            auto shapes = P("vmobjects", PK::MobjectList, json::array());
+            shapes.positional = shapes.variadic = true;
+            for (const char* name : {"Union", "Intersection"})
+                v.push_back(M(name, "Boolean operations", {shapes}, [name](auto& p, BuildCtx& ctx) -> MobPtr {
+                    std::vector<MobPtr> keep;
+                    std::vector<const VMobject*> in;
+                    for (auto& id : p.strings("vmobjects"))
+                        if (auto m = ctx.lookup(id)) { keep.push_back(m); in.push_back(m.get()); }
+                    return in.size() < 2 ? nullptr : BooleanOperation(name, in);
+                }));
+            for (const char* name : {"Difference", "Exclusion"})
+                v.push_back(M(name, "Boolean operations", {Pm("subject"), Pm("clip")}, [name](auto& p, BuildCtx& ctx) -> MobPtr {
+                    auto a = ctx.lookup(p.s("subject")), b = ctx.lookup(p.s("clip"));
+                    return a && b ? BooleanOperation(name, {a.get(), b.get()}) : nullptr;
+                }));
+        }
+        for (bool directed : {false, true})
+            v.push_back(M(directed ? "DiGraph" : "Graph", "Graphs",
+                          {pos(P("vertices", PK::Python, "[1, 2, 3, 4]", "a list of numbers or strings")),
+                           pos(P("edges", PK::Python, "[(1, 2), (2, 3), (3, 4), (4, 1)]", "a list of pairs of vertices")),
+                           P("labels", PK::Python, nullptr, "True, or {vertex: MathTex(\"a\"), ...}"),
+                           P("label_fill_color", PK::Color, "#000000"),
+                           P("layout", PK::Python, "\"spring\"", "\"spring\", \"circular\", \"shell\", \"spiral\", \"random\", \"spectral\", \"kamada_kawai\", \"partite\", \"planar\", \"tree\" or {vertex: [x, y, 0], ...}"),
+                           Pf("layout_scale", 2.0, 0.2, 6),
+                           P("layout_config", PK::Python, nullptr, "e.g. {\"seed\": 3} or {\"nlist\": [[1, 2], [3, 4]]}"),
+                           P("vertex_config", PK::Python, nullptr, "{\"fill_color\": RED} for all, or {vertex: {\"fill_color\": RED}}"),
+                           P("partitions", PK::Python, nullptr, "[[1, 2], [3, 4]] for the partite layout"),
+                           P("root_vertex", PK::Python, nullptr, "the root of the tree layout"),
+                           P("edge_config", PK::Python, nullptr, "{\"stroke_color\": RED, \"tip_config\": {...}} for all, or {(u, v): {...}}")},
+                          [directed](auto& p, BuildCtx& ctx) { return Graph(graph_config_from(p, ctx, directed)); }, directed ? "Vertices joined by arrows." : "Vertices joined by lines."));
+        v.push_back(M("VDict", "Groups", {pos(P("mapping_or_iterable", PK::Python, "{}", "e.g. {\"a\": circle, \"b\": square}")), P("show_keys", PK::Bool, false)},
+                      [](auto& p, BuildCtx& ctx) {
+                          auto g = VMobject::make("VDict");
+                          std::string text = p.s("mapping_or_iterable");
+                          std::vector<std::pair<std::string, std::string>> items;
+                          if (text.find('{') != std::string::npos) {  // in the order of the literal (a Python dict keeps it)
+                              std::vector<std::string> order;
+                              auto d = dict_of(text, &order);
+                              for (auto& k : order) items.push_back({k, d[k]});
+                          } else for (auto& row : rows_of(text)) if (row.size() >= 2) items.push_back({row[0], row[1]});
+                          for (auto& [k, val] : items) {
+                              auto m = ctx.lookup(val);
+                              if (!m) throw std::runtime_error("VDict: there is no object named '" + val + "'");
+                              if (p.b("show_keys")) {  // Manim adds the key to the member itself
+                                  auto key = Tex({k});
+                                  key->next_to(*m, LEFT);
+                                  m->add(key);
+                              }
+                              g->add(m);
+                              g->dict_keys.push_back(k);
+                          }
+                          return g;
+                      }, "A group whose members have names."));
+        {   // PGroup(*pmobs) (point_cloud_mobject.py:310): the members are added like a Group's
+            auto mobs = P("mobjects", PK::MobjectList, json::array());
+            mobs.positional = mobs.variadic = true;
+            v.push_back(M("PGroup", "Groups", {mobs}, [](auto& p, BuildCtx& ctx) {
+                auto g = VGroup();
+                g->type_name = "PGroup";
+                for (auto& id : p.strings("mobjects"))
+                    if (auto m = ctx.lookup(id)) g->add(m);
+                return g;
+            }, "Groups point clouds; animating the group animates its members."));
+        }
+        v.push_back(M("TipableVMobject", "Other", {}, [](auto&, auto&) { return VMobject::make("TipableVMobject"); }, "An empty object."));
+        // PMobject / Mobject1D / Mobject2D: an empty point cloud; add_points / add_line / ... fill it (point_cloud_mobject.py:53-380)
+        for (const char* name : {"PMobject", "Mobject1D", "Mobject2D"}) {
+            std::vector<ParamDef> ps;
+            if (std::string(name) != "PMobject") ps.push_back(Pf("density", std::string(name) == "Mobject1D" ? 10.0 : 25.0, 1, 100));
+            v.push_back(M(name, "Point cloud mobject", ps, [name](auto& p, auto&) {
+                auto m = VMobject::make(name);
+                m->point_cloud = true;
+                m->stroke_color = m->fill_color = p.color("color", Color{1, 1, 1, 1});
+                m->stroke_width = p.f("stroke_width", 4);
+                if (std::string(name) != "PMobject") m->attrs["density"] = p.f("density", std::string(name) == "Mobject1D" ? 10.0 : 25.0);
+                return m;
+            }, "An empty point cloud."));
+        }
+        v.push_back(M("CurvesAsSubmobjects", "Geometry", {Pm("vmobject")}, [](auto& p, BuildCtx& ctx) -> MobPtr {
+            auto m = ctx.lookup(p.s("vmobject"));
+            return m ? CurvesAsSubmobjects(*m) : nullptr;
+        }, "Every curve of an object as its own submobject."));
+        v.push_back(M("VectorizedPoint", "Geometry", {pos(Pv("location", V(ORIGIN))), Pf("artificial_width", 0.01, 0, 1), Pf("artificial_height", 0.01, 0, 1)},
+                      [](auto& p, auto&) { return VectorizedPoint(p.vec("location"), p.f("artificial_width"), p.f("artificial_height")); },
+                      "An invisible point (useful as a transform source or target)."));
+        v.push_back(M("Point", "Geometry", {pos(Pv("location", V(ORIGIN)))}, [](auto& p, auto&) {
+            // Point(PMobject): one point drawn as a small square of stroke_width (4) pixels, colour BLACK by default (point_cloud_mobject.py:399)
+            auto m = VMobject::make("Point");
+            m->point_cloud = true;
+            m->points = {p.vec("location")};
+            m->stroke_color = m->fill_color = p.color("color", Color{0, 0, 0, 1});
+            m->stroke_width = p.f("stroke_width", 4);
+            return m;
+        }));
+        {
+            auto fn = P("func", PK::Python, "lambda: Dot(tracker.get_value() * RIGHT)", "a lambda returning a mobject; it is called again at every frame");
+            fn.positional = fn.required = true;
+            v.push_back(M("always_redraw", "Other", {fn}, [](auto& p, auto& c) -> MobPtr {
+                std::string f = p.s("func");
+                auto m = redrawn(f, c);
+                BuildCtx c2 = c;
+                m->updaters.push_back(std::make_shared<const std::function<void(VMobject&, double)>>(
+                    [f, c2](VMobject& self, double) mutable { self.become(*redrawn(f, c2)); }));
+                return m;
+            }, "always_redraw(lambda: ...): a mobject that is built again at every frame."));
+        }
+        for (const char* name : {"ValueTracker", "ComplexValueTracker"})
+            v.push_back(M(name, "Other", {[name] { auto d = pos(Pf("value", 0.0)); d.or_complex = std::string(name) == "ComplexValueTracker"; return d; }()},
+                          [name](auto& p, auto&) {
+                auto& r = p.raw("value");
+                double re = r.is_array() && r.size() >= 2 ? r[0].template get<double>() : p.f("value"), im = r.is_array() && r.size() >= 2 ? r[1].template get<double>() : 0;
+                auto m = VectorizedPoint({re, im, 0});  // Manim keeps the value in the first point as well (ComplexValueTracker: (re, im))
+                m->type_name = name;
+                return m;
+            }, "A number that animations can change (not drawn). ComplexValueTracker holds a complex number as (re, im)."));
+        for (const char* name : {"VMobject", "Mobject"})
+            v.push_back(M(name, "Other", {}, [name](auto&, auto&) { return VMobject::make(name); }, "An empty object."));
+        v.push_back(M("ImageMobject", "Images",
+                      {pos(P("filename_or_array", PK::String, "", "a PNG file, or an array of pixels (np.uint8([[0, 255], [100, 30]]))")), Pf("scale_to_resolution", 1080.0, 100, 4320),
+                       P("invert", PK::Bool, false)},
+                      [](auto& p, auto&) -> MobPtr {
+                          const json& raw = p.raw("filename_or_array");
+                          if (raw.is_array() && !raw.empty()) {
+                              // an array of pixels (image_mobject.py:198, utils/images.py:58 change_to_rgba_array): grey (rows of numbers),
+                              // one, three or four channels per pixel; grey and RGB get an opaque alpha
+                              int h = (int)raw.size(), w = 0, ch = 1;
+                              for (auto& row : raw) {
+                                  if (!row.is_array() || row.empty()) throw std::runtime_error("ImageMobject: the array must be a list of rows");
+                                  w = std::max(w, (int)row.size());
+                                  if (row[0].is_array()) ch = std::max(ch, (int)row[0].size());
+                              }
+                              if (ch != 1 && ch != 3 && ch != 4) throw std::runtime_error("ImageMobject: the pixels of the array need 1, 3 or 4 channels");
+                              auto im = std::make_shared<ImageData>();
+                              im->width = w; im->height = h;
+                              im->pixels.assign((size_t)w * h * 4, 0);
+                              auto byte = [](const json& v) { return (int)((long long)std::llround(v.is_number() ? v.get<double>() : 0.0) & 255); };
+                              for (int y = 0; y < h; ++y)
+                                  for (int x = 0; x < w; ++x) {
+                                      if (x >= (int)raw[y].size()) throw std::runtime_error("ImageMobject: the rows of the array differ in length");
+                                      const json& px = raw[y][x];
+                                      int c[4] = {0, 0, 0, 255};
+                                      if (px.is_array()) {
+                                          if ((int)px.size() != ch) throw std::runtime_error("ImageMobject: the pixels of the array differ in size");
+                                          if (ch == 1) c[0] = c[1] = c[2] = byte(px[0]);
+                                          else for (int k = 0; k < ch; ++k) c[k] = byte(px[k]);
+                                      } else c[0] = c[1] = c[2] = byte(px);
+                                      if (p.b("invert")) for (int k = 0; k < 3; ++k) c[k] = 255 - c[k];
+                                      unsigned char* d = &im->pixels[((size_t)y * w + x) * 4];  // premultiplied BGRA
+                                      d[0] = (unsigned char)std::lround(c[2] * c[3] / 255.0);
+                                      d[1] = (unsigned char)std::lround(c[1] * c[3] / 255.0);
+                                      d[2] = (unsigned char)std::lround(c[0] * c[3] / 255.0);
+                                      d[3] = (unsigned char)c[3];
+                                  }
+                              return ImageMobjectFromData(im, p.f("scale_to_resolution", 1080));
+                          }
+                          if (p.s("filename_or_array").empty()) return nullptr;
+                          return ImageMobject(p.s("filename_or_array"), p.f("scale_to_resolution", 1080), p.b("invert"));
+                      }, "A picture (PNG)."));
+        v.push_back(M("VMobjectFromSVGPath", "Geometry", {pos(P("path_obj", PK::Python, "se.Path(\"M 0 0 L 2 0 L 1 1.5 Z\")"))},
+                      [](auto& p, auto&) -> MobPtr {
+                          // the path data: the string inside se.Path("..."), or the text itself
+                          std::string t = p.s("path_obj"), d = t;
+                          size_t a = t.find_first_of("\"'");
+                          if (a != std::string::npos) {
+                              size_t b = t.find(t[a], a + 1);
+                              if (b != std::string::npos) d = t.substr(a + 1, b - a - 1);
+                          }
+                          auto m = VMobject::make("VMobjectFromSVGPath");
+                          m->points = svg_path_points(d);
+                          return m;
+                      }, "The curve of an SVG path (svgelements' Path), in the path's own coordinates."));
+        v.push_back(M("ArrowTip", "Geometry", {}, [](auto&, auto&) -> MobPtr {
+            throw std::runtime_error("ArrowTip is the base class of the tips: Manim raises 'Has to be implemented in inheriting subclasses.' Use ArrowTriangleFilledTip, StealthTip...");
+        }, "Base class of the arrow tips; not a mobject of its own (Manim raises an error)."));
+        v.push_back(M("ImageMobjectFromCamera", "Image mobject", {pos(P("camera", PK::Python, "self.zoomed_camera"))},
+                      [](auto& p, auto& c) -> MobPtr {
+                          // the camera is known by its frame: self.zoomed_camera is the object the importer makes for
+                          // self.zoomed_camera.frame ("zoomed_frame"); an object id works too
+                          std::string cam = p.s("camera");
+                          MobPtr frame = c.lookup(cam);
+                          if (!frame && cam.find("zoomed_camera") != std::string::npos) frame = c.lookup("zoomed_frame");
+                          if (!frame) throw std::runtime_error("ImageMobjectFromCamera: '" + cam + "' is not a camera of this scene (use self.zoomed_camera in a ZoomedScene)");
+                          auto m = std::make_shared<VMobject>();
+                          m->type_name = "ImageMobjectFromCamera";
+                          // AbstractImageMobject.reset_points: 3 high, as wide as the camera's picture is at that moment, and
+                          // that is still the whole frame's shape (16:9) until the zoomed camera has rendered once
+                          double h = 3, w = h * 16.0 / 9.0;
+                          m->points = {Vec3(-w / 2, h / 2, 0), Vec3(w / 2, h / 2, 0), Vec3(-w / 2, -h / 2, 0), Vec3(w / 2, -h / 2, 0)};
+                          auto black = std::make_shared<ImageData>();
+                          black->width = black->height = 2;
+                          black->pixels.assign(16, 0);
+                          for (int i = 3; i < 16; i += 4) black->pixels[(size_t)i] = 255;
+                          m->image = black;
+                          m->fill_opacity = 1;
+                          m->stroke_width = 0;
+                          m->view_of = frame;  // the renderer fills the picture in (capture_views)
+                          return m;
+                      }, "A picture of what a camera sees (the zoomed camera of a ZoomedScene)."));
+        auto svg_height = Pf("height", 2.0, 0.1, 8);
+        svg_height.or_none = true;  // height=None: the file's own size (stored as 0)
+        v.push_back(M("SVGMobject", "Geometry",
+                      {pos(P("file_name", PK::String, "")), svg_height, Pf("width", nullptr, 0.1, 14),
+                       P("should_center", PK::Bool, true)},
+                      [](auto& p, auto&) -> MobPtr {
+                          if (p.s("file_name").empty()) return nullptr;
+                          bool w = p.is_set("width");
+                          return SVGMobject(p.s("file_name"), w ? -1 : p.f("height", 2), w ? p.f("width") : -1, p.b("should_center", true));
+                      }, "The shapes of an SVG file."));
+    }
+
+    // ---- mobjects that a method of another object returns: graph = ax.plot(...), d2 = dot.copy()
+    {
+        auto owner = [](const ParamReader& p, BuildCtx& c) -> MobPtr {
+            auto m = c.lookup(p.s("mobject"));
+            if (!m) throw std::runtime_error("there is no object named '" + p.s("mobject") + "'");
+            return m;
+        };
+        auto other = [](const ParamReader& p, BuildCtx& c, const char* n) -> MobPtr {
+            auto m = c.lookup(p.s(n));
+            if (!m) throw std::runtime_error(std::string(n) + ": there is no object named '" + p.s(n) + "'");
+            return m;
+        };
+        auto F = [&v](const std::string& name, std::vector<ParamDef> params, MB build, const std::string& doc) {
+            params.insert(params.begin(), Pm("mobject", false));
+            auto d = M(name, "Made by a method", std::move(params), std::move(build), doc);
+            d.mobject_method = name;
+            v.push_back(d);
+        };
+        auto fn = [](const char* n, const char* def) { auto f = P(n, PK::Python, def, "a Python lambda"); f.positional = f.required = true; return f; };
+        auto graph = [] { auto g = Pm("graph"); g.required = true; return g; };
+        auto smooth = [] { return P("use_smoothing", PK::Bool, true); };
+        auto x_range = [] { return P("x_range", PK::FloatList, nullptr, "[min, max] or [min, max, step]"); };
+        // A label: "x^2" becomes MathTex, a name is that object.
+        auto label_of = [](const ParamReader& p, BuildCtx& c, const char* n, const char* fallback) -> MobPtr {
+            std::string text = p.is_set(n) ? p.s(n) : std::string(fallback), s;
+            if (py_string(text, s)) return MathTex({s});
+            std::string t = trimmed(text);
+            char* end = nullptr;
+            std::strtod(t.c_str(), &end);
+            if (!t.empty() && end && *end == 0) return MathTex({t});  // a number: MathTex(str(label))
+            if (auto m = c.lookup(text)) return m;
+            try { return built_from_expression(text, c); }  // Tex("x-axis").scale(0.7)
+            catch (std::exception& e) { throw std::runtime_error(std::string(n) + ": expected a string, a number or an object, got " + text + " (" + e.what() + ")"); }
+        };
+        // like label_of, but the label may be left out (null)
+        auto label_opt = [label_of](const ParamReader& p, BuildCtx& c, const char* n) -> MobPtr {
+            if (!p.is_set(n)) return nullptr;
+            std::string s;
+            if (py_string(p.s(n), s) && s.empty()) return nullptr;
+            return label_of(p, c, n, "\"\"");
+        };
+        auto dashed = [](const ParamReader& p) { return !p.is_set("line_func") || p.s("line_func").find("Dashed") != std::string::npos; };
+
+        F("plot", {fn("function", "lambda x: x**2"), x_range(), smooth(), P("discontinuities", PK::FloatList, nullptr), Pf("dt", 1e-8),
+                   P("colorscale", PK::Python, nullptr, "[BLUE, RED] or [(BLUE, -1), (RED, 1)]: colours the graph by its y (or x) values"),
+                   Pi("colorscale_axis", 1, 0, 1)},
+          [owner](auto& p, BuildCtx& c) {
+              Lambda f(p.s("function"));
+              auto cs = owner(p, c);
+              auto g = axes_plot(cs, [f](double x) { return f.number(x); }, p.floats("x_range"), p.b("use_smoothing", true),
+                                 p.floats("discontinuities"), p.f("dt", 1e-8));
+              if (p.is_set("colorscale")) plot_colorscale(*g, *cs, f, p.floats("x_range"), p.s("colorscale"), p.i("colorscale_axis", 1));
+              return g;
+          }, "axes.plot(lambda x: ...): the graph of a function in the coordinates of the axes.");
+        F("plot_parametric_curve", {fn("function", "lambda t: np.array([np.cos(t), np.sin(t), 0])"), P("t_range", PK::FloatList, json::array({0, 1})), smooth()},
+          [owner](auto& p, BuildCtx& c) { return axes_plot_parametric(owner(p, c), p.s("function"), p.floats("t_range"), p.b("use_smoothing", true)); },
+          "axes.plot_parametric_curve(lambda t: ...): a curve t -> (x, y) in the coordinates of the axes.");
+        F("plot_polar_graph", {fn("r_func", "lambda theta: 2 * np.sin(3 * theta)"), P("theta_range", PK::FloatList, nullptr), smooth()},
+          [owner](auto& p, BuildCtx& c) { return axes_plot_polar(owner(p, c), p.s("r_func"), p.floats("theta_range"), p.b("use_smoothing", true)); },
+          "axes.plot_polar_graph(lambda theta: ...): r as a function of the angle.");
+        F("plot_implicit_curve", {fn("func", "lambda x, y: x**2 + y**2 - 4"), Pi("min_depth", 5, 1, 9), Pi("max_quads", 1500, 100, 5000), smooth()},
+          [owner](auto& p, BuildCtx& c) {
+              return axes_plot_implicit(*owner(p, c), p.s("func"), p.i("min_depth", 5), p.i("max_quads", 1500), p.b("use_smoothing", true));
+          },
+          "axes.plot_implicit_curve(lambda x, y: ...): the curve where the function is 0.");
+        {
+            auto xs = pos(P("x_values", PK::FloatList, json::array({0, 1, 2, 3}))), ys = pos(P("y_values", PK::FloatList, json::array({1, 3, 2, 4})));
+            xs.required = ys.required = true;
+            F("plot_line_graph", {xs, ys, P("z_values", PK::FloatList, nullptr), P("line_color", PK::Color, "#FFFF00"), P("add_vertex_dots", PK::Bool, true),
+                                  Pf("vertex_dot_radius", 0.08, 0.01, 0.5), P("vertex_dot_style", PK::Python, nullptr, "e.g. {\"fill_color\": PURPLE, \"stroke_width\": 3}")},
+              [owner](auto& p, BuildCtx& c) {
+                  auto g = axes_plot_line_graph(*owner(p, c), p.floats("x_values"), p.floats("y_values"), p.floats("z_values"), p.color("line_color"),
+                                                p.b("add_vertex_dots", true), p.f("vertex_dot_radius", 0.08));
+                  if (p.is_set("stroke_width")) g->submobjects[0]->stroke_width = p.f("stroke_width");
+                  if (p.is_set("vertex_dot_style") && g->submobjects.size() > 1)
+                      for (auto& [k, val] : dict_of(p.s("vertex_dot_style")))
+                          for (auto& dot : g->submobjects[1]->submobjects) {
+                              if (k == "color") dot->set_color(parse_color(val));
+                              else if (k == "fill_color") dot->fill_color = parse_color(val);
+                              else if (k == "stroke_color") dot->stroke_color = parse_color(val);
+                              else if (k == "stroke_width") dot->stroke_width = std::atof(val.c_str());
+                              else if (k == "fill_opacity") dot->fill_opacity = std::atof(val.c_str());
+                              else throw std::runtime_error("plot_line_graph: the dot option '" + k + "' is not available in the C++ engine");
+                          }
+                  return g;
+              }, "axes.plot_line_graph(x_values, y_values): a line through the points, with a dot at each.");
+        }
+        F("get_bar_labels", {Pf("font_size", 24.0, 4, 200), Pf("buff", 0.25, 0, 2), P("label_constructor", PK::Python, "Tex", "Tex or MathTex")},
+          [owner](auto& p, BuildCtx& c) {
+              auto chart = owner(p, c);
+              return bar_chart_labels(*chart, nullptr, p.f("font_size", 24), p.f("buff", 0.25), p.s("label_constructor", "Tex") == "MathTex");
+          }, "chart.get_bar_labels(): the value of every bar as a label.");
+        {
+            auto labels = [] { auto l = pos(P("labels", PK::StringList, json::array({"a", "b"}))); l.required = true; return l; };
+            auto space_of = [owner](const ParamReader& p, BuildCtx& c) {
+                auto sp = owner(p, c);
+                if (sp->type_name != "SampleSpace") throw std::runtime_error("this method needs a SampleSpace");
+                return sp;
+            };
+            F("get_side_braces_and_labels", {labels(), Pv("direction", V(LEFT)), Pf("buff", 0.1, 0, 2), Pi("min_num_quads", 1, 1, 9)},
+              [space_of](auto& p, BuildCtx& c) {
+                  return sample_space_braces_and_labels(*space_of(p, c), true, p.strings("labels"), p.vec("direction", LEFT), p.f("buff", 0.1));
+              }, "space.get_side_braces_and_labels([...]): a brace and a label for every part of the horizontal division.");
+            F("get_top_braces_and_labels", {labels(), Pf("buff", 0.1, 0, 2), Pi("min_num_quads", 1, 1, 9)},
+              [space_of](auto& p, BuildCtx& c) {
+                  return sample_space_braces_and_labels(*space_of(p, c), false, p.strings("labels"), UP, p.f("buff", 0.1));
+              }, "space.get_top_braces_and_labels([...]): above the parts of the vertical division.");
+            F("get_bottom_braces_and_labels", {labels(), Pf("buff", 0.1, 0, 2), Pi("min_num_quads", 1, 1, 9)},
+              [space_of](auto& p, BuildCtx& c) {
+                  return sample_space_braces_and_labels(*space_of(p, c), false, p.strings("labels"), DOWN, p.f("buff", 0.1));
+              }, "space.get_bottom_braces_and_labels([...]): below the parts of the vertical division.");
+            for (int dim : {1, 0}) {
+                auto plist = pos(P("p_list", PK::FloatList, json::array({0.5})));
+                F(dim ? "get_horizontal_division" : "get_vertical_division",
+                  {plist, P("colors", PK::Python, nullptr, "a list of colours"), Pv("vect", V(dim ? DOWN : RIGHT))},
+                  [space_of, dim](auto& p, BuildCtx& c) -> MobPtr {
+                      auto copy = space_of(p, c)->copy();
+                      auto colors = p.is_set("colors") ? colors_in(p.s("colors"))
+                                  : dim ? std::vector<Color>{parse_color("GREEN_E"), parse_color("BLUE_E")}
+                                        : std::vector<Color>{parse_color("MAROON_B"), parse_color("YELLOW")};
+                      sample_space_divide(*copy, p.floats("p_list"), dim, colors, p.vec("vect", dim ? DOWN : RIGHT));
+                      return copy->submobjects.back();
+                  }, "space.get_horizontal_division([0.3]): the parts, without adding them to the space.");
+            }
+        }
+        F("plot_derivative_graph", {graph(), x_range(), smooth(), P("discontinuities", PK::FloatList, nullptr), Pf("dt", 1e-8)},
+          [owner, other](auto& p, BuildCtx& c) {
+              return axes_plot_derivative(owner(p, c), *other(p, c, "graph"), p.floats("x_range"), p.b("use_smoothing", true), p.floats("discontinuities"),
+                                          p.f("dt", 1e-8));
+          },
+          "axes.plot_derivative_graph(graph): the derivative of a graph made by plot.");
+        F("plot_antiderivative_graph", {graph(), Pf("y_intercept", 0.0, -5, 5), Pi("samples", 50, 2, 500), x_range(), smooth(),
+                                        P("discontinuities", PK::FloatList, nullptr), Pf("dt", 1e-8)},
+          [owner, other](auto& p, BuildCtx& c) {
+              return axes_plot_antiderivative(owner(p, c), *other(p, c, "graph"), p.f("y_intercept"), p.i("samples", 50), p.floats("x_range"),
+                                              p.b("use_smoothing", true), p.floats("discontinuities"), p.f("dt", 1e-8));
+          }, "axes.plot_antiderivative_graph(graph): the integral from 0 of a graph made by plot.");
+        auto bounded = [](const ParamReader& p, BuildCtx& c) -> MobPtr {
+            if (!p.is_set("bounded_graph")) return nullptr;
+            auto m = c.lookup(p.s("bounded_graph"));
+            if (!m) throw std::runtime_error("bounded_graph: there is no object named '" + p.s("bounded_graph") + "'");
+            return m;
+        };
+        F("get_area", {graph(), x_range(), P("color", PK::Python, nullptr, "a colour, or a list for a gradient: (BLUE, GREEN)"), Pf("opacity", 0.3, 0, 1),
+                       P("bounded_graph", PK::Mobject, nullptr)},
+          [owner, other, bounded](auto& p, BuildCtx& c) {
+              auto b = bounded(p, c);
+              return axes_get_area(*owner(p, c), *other(p, c, "graph"), p.floats("x_range"),
+                                   p.is_set("color") ? colors_in(p.s("color")) : std::vector<Color>{}, p.f("opacity", 0.3), b.get());
+          }, "axes.get_area(graph, x_range): the area under a graph, or between two graphs.");
+        F("get_riemann_rectangles",
+          {graph(), x_range(), Pf("dx", 0.1, 0.01, 2), Pe("input_sample_type", "left", {"left", "right", "center"}), Pf("stroke_width", 1.0, 0, 10),
+           P("stroke_color", PK::Color, "#000000"), Pf("fill_opacity", 1.0, 0, 1), P("color", PK::Python, nullptr, "a colour or a list: (BLUE, GREEN)"),
+           P("show_signed_area", PK::Bool, true), P("bounded_graph", PK::Mobject, nullptr), P("blend", PK::Bool, false),
+           Pf("width_scale_factor", 1.001, 0.5, 1.5)},
+          [owner, other, bounded](auto& p, BuildCtx& c) {
+              RiemannConfig r;
+              r.x_range = p.floats("x_range");
+              r.dx = p.f("dx", 0.1);
+              r.input_sample_type = p.s("input_sample_type", "left");
+              r.stroke_width = p.f("stroke_width", 1);
+              r.stroke_color = p.color("stroke_color", Color{0, 0, 0, 1});
+              r.fill_opacity = p.f("fill_opacity", 1);
+              if (p.is_set("color")) r.colors = colors_in(p.s("color"));
+              r.show_signed_area = p.b("show_signed_area", true);
+              r.blend = p.b("blend", false);
+              r.width_scale_factor = p.f("width_scale_factor", 1.001);
+              auto b = bounded(p, c);
+              return axes_riemann_rectangles(*owner(p, c), *other(p, c, "graph"), r, b.get());
+          }, "axes.get_riemann_rectangles(graph, x_range, dx): rectangles under a graph.");
+        F("get_graph_label",
+          {graph(), pos(P("label", PK::Python, "\"f(x)\"", "a string (MathTex) or an object")), Pf("x_val", nullptr), Pv("direction", V(RIGHT)),
+           Pf("buff", 0.25, 0, 2), P("color", PK::Color, nullptr), P("dot", PK::Bool, false),
+           P("dot_config", PK::Python, nullptr, "e.g. {\"color\": RED, \"radius\": 0.2}: the options of the Dot")},
+          [owner, other, label_of](auto& p, BuildCtx& c) {
+              Color col = p.color("color");
+              std::function<MobPtr(const Vec3&)> make_dot;
+              if (p.is_set("dot_config")) {  // Dot(point=point, **dot_config)
+                  auto cfg = dict_of(p.s("dot_config"));
+                  make_dot = [cfg](const Vec3& pt) {
+                      auto it = cfg.find("radius");
+                      auto d = Dot(pt, it == cfg.end() ? 0.08 : eval_number_text(it->second));
+                      for (auto& [k, val] : cfg) {
+                          if (k == "radius") continue;
+                          if (k == "color") d->set_color(parse_color(val));
+                          else if (k == "fill_color") d->fill_color = parse_color(val);
+                          else if (k == "stroke_color") d->stroke_color = parse_color(val);
+                          else if (k == "stroke_width") d->stroke_width = eval_number_text(val);
+                          else if (k == "fill_opacity") d->fill_opacity = eval_number_text(val);
+                          else if (k == "stroke_opacity") d->stroke_opacity = eval_number_text(val);
+                          else throw std::runtime_error("get_graph_label: the dot option '" + k + "' is not available in the C++ engine");
+                      }
+                      return d;
+                  };
+              }
+              return axes_graph_label(*owner(p, c), *other(p, c, "graph"), label_of(p, c, "label", "\"f(x)\""),
+                                      p.is_set("x_val") ? p.f("x_val") : std::nan(""), p.vec("direction", RIGHT), p.f("buff", 0.25),
+                                      p.is_set("color") ? &col : nullptr, p.b("dot", false), make_dot);
+          }, "axes.get_graph_label(graph, label): a label next to a graph.");
+        F("get_axis_labels", {pos(P("x_label", PK::Python, "\"x\"")), pos(P("y_label", PK::Python, "\"y\"")), P("z_label", PK::Python, nullptr)},
+          [owner, label_of](auto& p, BuildCtx& c) {
+              auto ax = owner(p, c);
+              return axes_axis_labels(*ax, label_of(p, c, "x_label", "\"x\""), label_of(p, c, "y_label", "\"y\""),
+                                      axis_of(*ax, 2) ? label_of(p, c, "z_label", "\"z\"") : nullptr);
+          }, "axes.get_axis_labels(x_label, y_label): the labels of the axes, as a group.");
+        for (int dim = 0; dim < 3; ++dim) {
+            std::string name = std::string("get_") + "xyz"[dim] + "_axis_label";
+            std::vector<ParamDef> ps = {pos(P("label", PK::Python, std::string("\"") + "xyz"[dim] + "\"")), Pv("edge", nullptr), Pv("direction", nullptr),
+                                        Pf("buff", 0.1, 0, 2)};
+            if (dim > 0) {  // ThreeDAxes only
+                ps.push_back(Pa("rotation", nullptr));
+                ps.push_back(Pv("rotation_axis", nullptr));
+            }
+            F(name, ps,
+              [owner, label_of, dim](auto& p, BuildCtx& c) {
+                  Vec3 e = p.vec("edge"), d = p.vec("direction"), ra = p.vec("rotation_axis");
+                  double rot = p.f("rotation");
+                  return axes_axis_label(*owner(p, c), dim, label_of(p, c, "label", "\"x\""), p.is_set("edge") ? &e : nullptr,
+                                         p.is_set("direction") ? &d : nullptr, p.f("buff", 0.1), p.is_set("rotation") ? &rot : nullptr,
+                                         p.is_set("rotation_axis") ? &ra : nullptr);
+              }, "axes." + name + "(label): the label of one axis.");
+        }
+        // line_config={"dashed_ratio": 0.85, ...}: the keywords of the line class (color / stroke_width are overwritten, like Manim)
+        auto line_to = [dashed](const ParamReader& p, const VMobject& ax, int index, const Vec3& point) {
+            double dash_length = 0.05, dashed_ratio = 0.5, buff = 0, path_arc = 0;
+            if (p.is_set("line_config"))
+                for (auto& [k, v] : dict_of(p.s("line_config"))) {
+                    if (k == "dash_length") dash_length = eval_number_text(v);
+                    else if (k == "dashed_ratio") dashed_ratio = eval_number_text(v);
+                    else if (k == "buff") buff = eval_number_text(v);
+                    else if (k == "path_arc") path_arc = eval_number_text(v);
+                }
+            return axes_line_to_point(ax, index, point, dashed(p), dash_length, dashed_ratio, buff, path_arc);
+        };
+        auto line_config = [] { return P("line_config", PK::Python, nullptr, "e.g. {\"dashed_ratio\": 0.85}"); };
+        for (int index = 0; index < 2; ++index)
+            F(index == 0 ? "get_vertical_line" : "get_horizontal_line",
+              {pos(Pv("point", V(UR))), P("line_func", PK::Python, nullptr, "Line or DashedLine"), line_config()},
+              [owner, line_to, index](auto& p, BuildCtx& c) { return line_to(p, *owner(p, c), index, p.vec("point")); },
+              index == 0 ? "axes.get_vertical_line(point): a dashed line from the x axis to the point."
+                         : "axes.get_horizontal_line(point): a dashed line from the y axis to the point.");
+        F("get_line_from_axis_to_point",
+          {pos(Pi("index", 0, 0, 2)), pos(Pv("point", V(UR))), P("line_func", PK::Python, nullptr, "Line or DashedLine"), line_config()},
+          [owner, line_to](auto& p, BuildCtx& c) { return line_to(p, *owner(p, c), p.i("index", 0), p.vec("point")); },
+          "axes.get_line_from_axis_to_point(index, point): a dashed line from an axis (0 = x, 1 = y) to the point.");
+        F("get_lines_to_point", {pos(Pv("point", V(UR))), P("line_func", PK::Python, nullptr, "Line or DashedLine"), line_config()},
+          [owner, line_to](auto& p, BuildCtx& c) {
+              auto ax = owner(p, c);
+              auto g = VGroup({line_to(p, *ax, 1, p.vec("point")), line_to(p, *ax, 0, p.vec("point"))});
+              for (auto* m : g->family()) {  // color= / stroke_width= go to both lines
+                  if (p.is_set("color")) m->stroke_color = m->fill_color = p.color("color");
+                  if (p.is_set("stroke_width")) m->stroke_width = p.f("stroke_width");
+              }
+              return g;
+          }, "axes.get_lines_to_point(point): the horizontal and the vertical dashed line to a point.");
+        {
+            auto coords = pos(P("coords", PK::FloatList, json::array({1, 1})));
+            coords.required = true;
+            F("get_vector", {coords, Pf("stroke_width", 6.0, 0, 20), Pf("tip_length", 0.35, 0.01, 2), Pf("max_tip_length_to_length_ratio", 0.25, 0, 1),
+                             Pf("max_stroke_width_to_length_ratio", 5.0, 0, 20)},
+              [owner](auto& p, BuildCtx& c) {  // Arrow(c2p(0, 0), c2p(*coords), buff=0)
+                  auto cs = owner(p, c);
+                  auto xy = p.floats("coords");
+                  auto m = Arrow(coords_to_point(*cs, 0, 0), coords_to_point(*cs, xy.size() > 0 ? xy[0] : 0, xy.size() > 1 ? xy[1] : std::nan(""),
+                                                                              xy.size() > 2 ? xy[2] : std::nan("")),
+                                 0.0, p.f("stroke_width", 6), p.f("max_tip_length_to_length_ratio", 0.25), p.f("max_stroke_width_to_length_ratio", 5),
+                                 p.f("tip_length", 0.35), false, "", "", 0.0, TipStyle());
+                  return m;
+              }, "plane.get_vector([x, y]): an arrow from the origin of the plane to the point.");
+        }
+        {
+            // PolarPlane.get_coordinate_labels(r_values, a_values) -> VGroup(r_mobs, a_mobs); ComplexPlane.get_coordinate_labels(*numbers) -> the
+            // number mobjects. Made on a copy of the plane (same positions); the plane itself is not changed.
+            auto nums = P("axes_numbers", PK::StringList, json::array(), "ComplexPlane: floats (x axis) and complex numbers (y axis); PolarPlane: r_values, a_values");
+            nums.positional = nums.variadic = nums.raw = true;
+            F("get_coordinate_labels", {nums, P("r_values", PK::FloatList, nullptr), P("a_values", PK::FloatList, nullptr), Pf("font_size", nullptr, 4, 100),
+                                        Pi("num_decimal_places", nullptr, 0, 8)},
+              [owner](auto& p, BuildCtx& c) -> MobPtr {
+                  auto plane = owner(p, c);
+                  auto cp = plane->copy();
+                  auto items = p.strings("axes_numbers");
+                  auto last_numbers = [](VMobject& axis, size_t before) -> MobPtr { return axis.submobjects.size() > before ? axis.submobjects.back() : VGroup(); };
+                  if (cp->type_name == "PolarPlane") {
+                      std::vector<double> rv = p.floats("r_values"), av = p.floats("a_values");
+                      bool has_r = p.is_set("r_values"), has_a = p.is_set("a_values");
+                      for (size_t i = 0; i < items.size() && i < 2; ++i) {
+                          std::string text = trimmed(items[i]);
+                          if (text == "None" || text.empty()) continue;
+                          (i == 0 ? rv : av) = numbers_or_range(text);
+                          (i == 0 ? has_r : has_a) = true;
+                      }
+                      size_t before = cp->submobjects.size() > 2 ? cp->submobjects[2]->submobjects.size() : 0;
+                      if (!polar_add_coordinates(*cp, has_r ? &rv : nullptr, has_a ? &av : nullptr)) throw std::runtime_error("get_coordinate_labels needs a PolarPlane or ComplexPlane");
+                      auto r_mobs = last_numbers(*cp->submobjects[2], before);
+                      auto a_mobs = cp->submobjects.back()->submobjects.empty() ? VGroup() : cp->submobjects.back()->submobjects[0];
+                      return VGroup({r_mobs, a_mobs});
+                  }
+                  if (cp->type_name != "ComplexPlane") throw std::runtime_error("get_coordinate_labels needs a PolarPlane or ComplexPlane");
+                  auto labels = VGroup();
+                  if (items.empty()) {  // x ticks, then complex(0, y) for the y ticks except 0
+                      for (int dim = 0; dim < 2; ++dim) {
+                          auto* axis = const_cast<VMobject*>(axis_of(*cp, dim));
+                          auto g = number_line_add_numbers(*axis, nullptr, nullptr, p.f("font_size", -1), p.is_set("num_decimal_places") ? p.i("num_decimal_places") : -1,
+                                                           dim == 1 ? "i" : "");
+                          for (auto& m : g->submobjects) labels->add(m);
+                      }
+                      return labels;
+                  }
+                  for (auto& item : items) {
+                      ExprValue z;
+                      try { z = Lambda("lambda t: " + trimmed(item)).call({ExprValue()}); } catch (std::exception&) { throw std::runtime_error("get_coordinate_labels: cannot read the number " + item); }
+                      double re = z.v.x, im = z.is_complex ? z.v.y : 0;
+                      bool imaginary = std::abs(im) > std::abs(re);
+                      auto* axis = const_cast<VMobject*>(axis_of(*cp, imaginary ? 1 : 0));
+                      std::vector<double> value = {imaginary ? im : re}, none;
+                      auto g = number_line_add_numbers(*axis, &value, &none, p.f("font_size", -1), p.is_set("num_decimal_places") ? p.i("num_decimal_places") : -1,
+                                                       imaginary ? "i" : "");
+                      for (auto& m : g->submobjects) labels->add(m);
+                  }
+                  return labels;
+              }, "plane.get_coordinate_labels(): the labels of a PolarPlane (VGroup(radius numbers, angle labels)) or ComplexPlane, without adding them.");
+            F("get_radian_label", {pos(Pf("number", 0.5)), Pf("font_size", 24.0, 4, 100)},
+              [owner](auto& p, BuildCtx& c) { return polar_get_radian_label(*owner(p, c), p.f("number", 0.5), p.f("font_size", 24)); },
+              "plane.get_radian_label(number, font_size): the MathTex of an angle in turns (PolarPlane with PI / TAU radians).");
+        }
+        F("get_vertical_lines_to_graph", {graph(), x_range(), Pi("num_lines", 20, 1, 200)},
+          [owner, other](auto& p, BuildCtx& c) {
+              return axes_vertical_lines_to_graph(*owner(p, c), *other(p, c, "graph"), p.floats("x_range"), p.i("num_lines", 20));
+          }, "axes.get_vertical_lines_to_graph(graph, x_range, num_lines): evenly spaced lines from the x axis to a graph.");
+        F("get_T_label",
+          {pos(Pf("x_val", 1.0, -10, 10)), graph(), P("label", PK::Python, nullptr, "a string"), P("label_color", PK::Color, nullptr),
+           Pf("triangle_size", 0.25, 0.05, 1), P("triangle_color", PK::Color, "#FFFFFF"), P("line_func", PK::Python, nullptr, "Line or DashedLine"),
+           P("line_color", PK::Color, "#FFFF00")},
+          [owner, other, label_opt](auto& p, BuildCtx& c) {
+              Color lc = p.color("label_color");
+              return axes_T_label(*owner(p, c), p.f("x_val"), *other(p, c, "graph"), label_opt(p, c, "label"), p.is_set("label_color") ? &lc : nullptr,
+                                  p.f("triangle_size", 0.25),
+                                  // triangle_color=None: set_fill(color=None) keeps the polygon's own colour (BLUE)
+                                  p.values().is_object() && p.values().contains("triangle_color") && p.values()["triangle_color"].is_null()
+                                      ? parse_color("BLUE") : p.color("triangle_color"),
+                                  p.color("line_color", parse_color("#FFFF00")),
+                                  p.is_set("line_func") && p.s("line_func").find("Dashed") != std::string::npos);
+          }, "axes.get_T_label(x_val, graph, label): a triangle on the x axis with a line up to the graph.");
+        F("get_secant_slope_group",
+          {pos(Pf("x", 1.0, -10, 10)), graph(), Pf("dx", nullptr, 0.01, 5), P("dx_line_color", PK::Color, "#FFFF00"), P("dy_line_color", PK::Color, nullptr),
+           P("dx_label", PK::Python, nullptr, "a string"), P("dy_label", PK::Python, nullptr, "a string"), P("include_secant_line", PK::Bool, true),
+           P("secant_line_color", PK::Color, "#83C167"), Pf("secant_line_length", 10.0, 0.5, 20)},
+          [owner, other, label_opt](auto& p, BuildCtx& c) {
+              SecantConfig s;
+              s.dx = p.is_set("dx") ? p.f("dx") : 0;
+              s.dx_line_color = p.color("dx_line_color", parse_color("#FFFF00"));
+              Color dy = p.color("dy_line_color");
+              if (p.is_set("dy_line_color")) s.dy_line_color = &dy;
+              s.dx_label = label_opt(p, c, "dx_label");
+              s.dy_label = label_opt(p, c, "dy_label");
+              s.include_secant_line = p.b("include_secant_line", true);
+              s.secant_line_color = p.color("secant_line_color", parse_color("GREEN"));
+              s.secant_line_length = p.f("secant_line_length", 10);
+              return axes_secant_slope_group(*owner(p, c), p.f("x"), *other(p, c, "graph"), s);
+          }, "axes.get_secant_slope_group(x, graph, dx): the dx and dy lines of a secant, with the secant.");
+        {
+            // Brace.get_text("a", "b") / get_tex(...): a Tex / MathTex put at the tip (put_at_tip: next_to the tip, buff 0.25)
+            auto text = P("text", PK::StringList, json::array({"text"}), "the strings of the label");
+            text.positional = text.variadic = true;
+            for (const char* which : {"get_text", "get_tex"}) {
+                bool tex = std::string(which) == "get_tex";
+                F(which, {text, P("use_next_to", PK::Bool, true), Pf("buff", 0.25, 0, 2)},
+                  [owner, tex](auto& p, BuildCtx& c) {
+                      auto brace = owner(p, c);
+                      auto strings = p.strings("text");
+                      MobPtr m = tex ? MathTex(strings) : Tex(strings);
+                      brace_put_at_tip(*brace, *m, p.b("use_next_to", true), p.f("buff", 0.25));
+                      return m;
+                  }, tex ? "brace.get_tex(\"a\"): a MathTex at the tip of the brace." : "brace.get_text(\"a\"): a Tex at the tip of the brace.");
+            }
+        }
+        {
+            auto at = P("pos", PK::Python, "(1, 1)", "(row, column), counted from 1");
+            at.positional = true;
+            auto cell_pos = [](const ParamReader& p) {
+                std::vector<int> at;
+                for (double x : numbers_in(p.is_set("pos") ? p.s("pos") : "(1, 1)")) at.push_back((int)x);
+                return at;
+            };
+            F("get_cell", {at}, [owner, cell_pos](auto& p, BuildCtx& c) { return table_cell(owner(p, c), cell_pos(p)); },
+              "table.get_cell((2, 2), color=RED): a Polygon around one cell.");
+            F("get_highlighted_cell", {at, P("color", PK::Color, "#FFFF00"), Pf("fill_opacity", 0.75, 0, 1), Pf("buff", 0.0, 0, 2)},
+              [owner, cell_pos](auto& p, BuildCtx& c) {
+                  auto cell = table_cell(owner(p, c), cell_pos(p));
+                  auto bg = BackgroundRectangle(*cell, p.f("buff", 0.0), p.f("fill_opacity", 0.75));
+                  bg->fill_color = bg->stroke_color = p.color("color", parse_color("#FFFF00"));
+                  return bg;
+              }, "table.get_highlighted_cell((2, 2), color=GREEN): a BackgroundRectangle of one cell.");
+        }
+        F("get_subcurve", {pos(Pf("a", 0.0, 0, 1)), pos(Pf("b", 1.0, 0, 1))}, [owner](auto& p, BuildCtx& c) {
+              auto src = owner(p, c);
+              double a = p.f("a"), b = p.f("b");
+              auto vm = src->copy();
+              if (src->has_points() && src->is_closed() && a > b) {  // across the start of a closed curve
+                  vm->pointwise_become_partial(*src, a, 1, true);
+                  auto v2 = src->copy();
+                  v2->pointwise_become_partial(*src, 0, b, true);
+                  if (vm->has_new_path_started()) vm->points.pop_back();
+                  vm->points.insert(vm->points.end(), v2->points.begin(), v2->points.end());
+              } else vm->pointwise_become_partial(*src, a, b, true);
+              return vm;
+          }, "vmobject.get_subcurve(a, b): the part of the outline between the proportions a and b, as a new object.");
+        F("get_pieces", {pos(Pi("n_pieces", 4, 1, 100))}, [owner](auto& p, BuildCtx& c) {
+              auto src = owner(p, c);
+              auto tmpl = src->copy();
+              tmpl->submobjects.clear();
+              int n = p.i("n_pieces", 4);
+              auto g = VMobject::make("Group");
+              for (int k = 0; k < n; ++k) {  // np.linspace(0, 1, n + 1), pairwise
+                  double a1 = (double)k / n, a2 = (double)(k + 1) / n;
+                  auto piece = tmpl->copy();
+                  piece->pointwise_become_partial(*src, a1, a2, true);
+                  g->add(piece);
+              }
+              return g;
+          }, "mobject.get_pieces(n): a group of n parts of the outline.");
+        F("get_tips", {}, [owner](auto& p, BuildCtx& c) -> MobPtr {  // TipableVMobject.get_tips(): a VGroup of the tips
+              auto m = owner(p, c);
+              std::vector<MobPtr> tips;
+              for (auto& sm : m->submobjects) if (is_arrow_tip(*sm)) tips.push_back(sm->copy());
+              return VGroup(tips);
+          }, "arrow.get_tips(): a group with the tips.");
+        F("get_tip", {}, [owner](auto& p, BuildCtx& c) -> MobPtr {  // the (first) tip; Manim raises when there is none
+              auto m = owner(p, c);
+              for (auto& sm : m->submobjects) if (is_arrow_tip(*sm)) return sm->copy();
+              throw std::runtime_error("get_tip(): tip not found");
+          }, "arrow.get_tip(): the tip.");
+        F("get_lines", {}, [owner](auto& p, BuildCtx& c) -> MobPtr {  // Angle.get_lines(): VGroup(*self.lines)
+              auto m = owner(p, c);
+              auto a = m->hidden_parts.find("line1"), b = m->hidden_parts.find("line2");
+              if (a == m->hidden_parts.end() || b == m->hidden_parts.end()) throw std::runtime_error("get_lines() is a method of Angle");
+              return VGroup({a->second->copy(), b->second->copy()});
+          }, "angle.get_lines(): the two lines the angle was made from.");
+        F("coordinate_label", {P("integer_labels", PK::Bool, true), Pi("n_dim", 2, 1, 3), P("color", PK::Color, nullptr)},
+          [owner](auto& p, BuildCtx& c) -> MobPtr {  // Vector.coordinate_label(): a Matrix of the coordinates next to the tip
+              auto m = owner(p, c);
+              Vec3 s0, end;
+              line_ends(*m, s0, end);
+              double comp[3] = {end.x, end.y, end.z};
+              int n = std::max(1, std::min(3, p.i("n_dim", 2)));
+              std::string rows = "[";
+              for (int k = 0; k < n; ++k) rows += std::string(k ? ", " : "") + "[" + num_text(p.b("integer_labels", true) ? std::nearbyint(comp[k]) : comp[k]) + "]";
+              auto label = built_from_expression("Matrix(" + rows + "])", c);
+              if (!label) throw std::runtime_error("coordinate_label: cannot build the Matrix");
+              label->scale(1.0 - 0.2);  // LARGE_BUFF - 0.2
+              Vec3 shift = end;
+              if (end.x >= 0) shift = shift - (label->get_critical_point(LEFT) + LEFT * 0.25);  // pointing right
+              else shift = shift - (label->get_critical_point(RIGHT) + RIGHT * 0.25);           // pointing left
+              label->shift(shift);
+              if (p.is_set("color")) label->set_color(p.color("color"));
+              return label;
+          }, "vector.coordinate_label(): the coordinates as a Matrix next to the tip.");
+        {
+            MobjectDef d;  // no parameters of its own: what follows .copy() are method calls
+            d.name = "copy"; d.category = "Made by a method"; d.native = true; d.style_family = false;
+            d.params = {Pm("mobject", false)};
+            d.mobject_method = "copy";
+            d.build = [owner](const ParamReader& p, BuildCtx& c) { return owner(p, c)->copy(); };
+            d.doc = "mobject.copy(): a second, independent object that looks the same.";
+            v.push_back(d);
+        }
+    }
+    return v;
+}
+
+// Table.create(lag_ratio=1, ...): Create(lines), Create(entries, z_index 2), Write(labels), FadeIn(entry background rectangles)
+namespace {
+class TableCreateGroup : public AnimationGroup {
+public:
+    MobPtr table;
+    TableCreateGroup(std::vector<AnimPtr> a, double lag, MobPtr t) : AnimationGroup(std::move(a), lag), table(std::move(t)) {}
+    void setup_scene(Scene& s) override {
+        if (!s.in_family(table.get())) s.add(table);  // Manim adds the parts; they all belong to the table
+        AnimationGroup::setup_scene(s);
+    }
+};
+}  // namespace
+static AnimPtr table_create(const MobPtr& table, const ParamReader& p) {
+    auto lines = VGroup();
+    lines->add(matrix_table_part(table, "get_vertical_lines"));
+    lines->add(matrix_table_part(table, "get_horizontal_lines"));
+    auto entries = matrix_table_part(table, "get_entries_without_labels");
+    for (auto* x : entries->family()) x->z_index = 2;  // set_z_index(2)
+    auto labels = matrix_table_part(table, "get_labels");
+    std::vector<AnimPtr> anims = {std::make_shared<Create>(lines), std::make_shared<Create>(entries)};
+    if (!labels->submobjects.empty()) anims.push_back(std::make_shared<Write>(labels));
+    auto all_entries = matrix_table_part(table, "get_entries");
+    for (auto& e : entries->submobjects) {
+        MobPtr bg;
+        auto h = e->hidden_parts.find("background_rectangle");
+        if (h != e->hidden_parts.end()) bg = h->second;
+        else if (!e->submobjects.empty() && e->submobjects[0]->type_name == "BackgroundRectangle") bg = e->submobjects[0];
+        if (bg) anims.push_back(FadeIn(bg));
+    }
+    (void)all_entries;
+    if (p.is_set("run_time"))  // the keyword arguments go to every creation animation
+        for (auto& a : anims) a->run_time = p.f("run_time");
+    if (p.is_set("rate_func"))
+        for (auto& a : anims) a->rate_func = rate_func_by_name(p.s("rate_func"));
+    auto g = std::make_shared<TableCreateGroup>(anims, p.is_set("lag_ratio") ? p.f("lag_ratio") : 1.0, table);
+    g->own_timing = true;
+    return g;
+}
+
+// ------------------------------------------------------------------ native animations
+using AB = std::function<AnimPtr(const ParamReader&, BuildCtx&)>;
+
+static AnimationDef A(const std::string& name, const std::string& cat, std::vector<ParamDef> params, AB build,
+                      const std::string& doc = "") {
+    AnimationDef d;
+    d.name = name; d.category = cat; d.native = true; d.doc = doc;
+    d.params = std::move(params);
+    for (auto& c : common_anim_params()) if (!d.param(c.name)) d.params.push_back(c);
+    // Manim's default of suspend_mobject_updating is False for these (the others: True)
+    static const std::set<std::string> keeps_updaters = {"UpdateFromFunc", "UpdateFromAlphaFunc", "ChangingDecimal", "ChangeDecimalToValue",
+        "ShowIncreasingSubsets", "ShowSubmobjectsOneByOne", "AddTextLetterByLetter", "RemoveTextLetterByLetter", "TypeWithCursor",
+        "UntypeWithCursor", "PhaseFlow", "MoveAlongPath"};  // Homotopy and its subclasses keep Animation's True (movement.py:31-143)
+    bool keep = keeps_updaters.count(name) > 0;
+    d.build = [build, keep](const ParamReader& p, BuildCtx& ctx) -> AnimPtr {
+        auto a = build(p, ctx);
+        if (a && keep) a->suspend_mobject_updating = false;
+        if (a) { apply_path_params(*a, p, &ctx); apply_anim_common(*a, p); }
+        return a;
+    };
+    return d;
+}
+
+// ------------------------------------------------------------------ mobject methods
+const ParamDef* MethodDef::param(const std::string& n) const {
+    for (auto& p : params) if (p.name == n) return &p;
+    return nullptr;
+}
+
+using MA = std::function<void(VMobject&, const ParamReader&, BuildCtx&)>;
+
+static MethodDef Mth(const std::string& name, std::vector<ParamDef> params, MA apply, const std::string& doc = "") {
+    MethodDef d;
+    d.name = name; d.params = std::move(params); d.apply = std::move(apply);
+    d.doc = doc.empty() ? "mobject." + name + "(...)" : doc;
+    return d;
+}
+
+static double coord(const Vec3& v, int dim) { return dim == 0 ? v.x : dim == 1 ? v.y : v.z; }
+static Vec3 unit(int dim) { return dim == 0 ? RIGHT : dim == 1 ? UP : OUT; }
+static double length_over_dim(const VMobject& m, int dim) {
+    Vec3 lo, hi;
+    m.bounding_box(lo, hi);
+    return coord(hi, dim) - coord(lo, dim);
+}
+// Mobject.set_coord: move so that the critical point in `direction` has this coordinate.
+static void set_coord(VMobject& m, double value, int dim, const Vec3& direction) {
+    m.shift(unit(dim) * (value - coord(m.get_critical_point(direction), dim)));
+}
+// Mobject.rescale_to_fit
+static void rescale_to_fit(VMobject& m, double length, int dim, bool stretch) {
+    double old = length_over_dim(m, dim);
+    if (old < 1e-12) return;
+    if (stretch) m.stretch(length / old, dim);
+    else if (m.attrs.count("arrow")) arrow_scale(m, length / old);  // Arrow.scale: the tips keep their size
+    else m.scale(length / old);
+}
+static Vec3 about(const VMobject& m, const ParamReader& p);
+// rescale_to_fit(length, dim, stretch, **kwargs): the keyword arguments (about_point, about_edge) go to scale / stretch
+static void rescale_to_fit(VMobject& m, double length, int dim, bool stretch, const ParamReader& kw) {
+    if (!kw.is_set("about_point") && !kw.is_set("about_edge")) { rescale_to_fit(m, length, dim, stretch); return; }
+    double old = length_over_dim(m, dim);
+    if (old < 1e-12) return;
+    double f = length / old;
+    Vec3 q = about(m, kw);
+    if (stretch) {
+        m.apply_points([&](const Vec3& pt) {
+            Vec3 r = pt;
+            double& c = dim == 0 ? r.x : dim == 1 ? r.y : r.z;
+            c = coord(q, dim) + f * (c - coord(q, dim));
+            return r;
+        });
+    } else if (m.attrs.count("arrow")) arrow_scale(m, f, kw.is_set("about_point") ? &q : nullptr, kw.vec("about_edge", ORIGIN));
+    else m.scale(f, q);
+}
+// The point a scale or rotation is done about: about_point, else the about_edge of the bounding box.
+static Vec3 about(const VMobject& m, const ParamReader& p) {
+    if (p.is_set("about_point")) return p.vec("about_point");
+    return m.get_critical_point(p.vec("about_edge", ORIGIN));
+}
+
+// ------------------------------------------------------------------ parts of objects
+MobPtr object_part(const std::function<MobPtr(const std::string&)>& lookup, const std::string& ref) {
+    size_t i = 0;
+    while (i < ref.size() && (std::isalnum((unsigned char)ref[i]) || ref[i] == '_')) ++i;
+    MobPtr m = lookup ? lookup(ref.substr(0, i)) : nullptr;
+    while (m && i < ref.size()) {
+        if (ref[i] == '[') {
+            size_t close = ref.find(']', i);
+            if (close == std::string::npos) return nullptr;
+            std::string inner = ref.substr(i + 1, close - i - 1);
+            if (m->graph_info) {  // Graph.__getitem__: a vertex name or an edge (u, v), not the index of a submobject
+                m = graph_item(*m, inner);
+                i = close + 1;
+                continue;
+            }
+            if (m->type_name == "SampleSpace") {  // SampleSpace.__getitem__: horizontal_parts[i], else vertical_parts[i], else the submobjects
+                MobPtr horizontal, vertical;
+                for (auto& x : m->submobjects) { if (x->attrs.count("horizontal_parts")) horizontal = x; if (x->attrs.count("vertical_parts")) vertical = x; }
+                if (horizontal || vertical) m = horizontal ? horizontal : vertical;
+            }
+            // Mobject.__getitem__ (mobject.py:2626): with points of its own, index 0 is the mobject itself and k is
+            // submobjects[k - 1]; len() and slices count it; any Python slice (start:stop:step, negative steps) works
+            std::vector<MobPtr> items;
+            if (m->has_points()) items.push_back(m);
+            items.insert(items.end(), m->submobjects.begin(), m->submobjects.end());
+            if (m->type_name == "VDict") {  // VDict.__getitem__: the key, not the position
+                std::string key = inner;
+                size_t a = key.find_first_not_of(" \t\"'"), b = key.find_last_not_of(" \t\"'");
+                key = a == std::string::npos ? "" : key.substr(a, b - a + 1);
+                MobPtr found;
+                for (size_t k = 0; k < m->submobjects.size() && k < m->dict_keys.size(); ++k) if (m->dict_keys[k] == key) found = m->submobjects[k];
+                if (!found) throw std::runtime_error(ref + ": the VDict has no key " + inner);
+                m = found;
+                i = close + 1;
+                continue;
+            }
+            long long n = (long long)items.size();
+            auto number = [&](const std::string& t, bool& blank, bool& ok) -> long long {
+                blank = t.find_first_not_of(" ") == std::string::npos;
+                if (blank) return 0;
+                char* end = nullptr;
+                long long v = std::strtoll(t.c_str(), &end, 10);
+                ok &= end != t.c_str() && std::string(end).find_first_not_of(" ") == std::string::npos;
+                return v;
+            };
+            bool ok = true;
+            std::vector<std::string> fields;
+            for (size_t from = 0;;) {
+                size_t c = inner.find(':', from);
+                fields.push_back(inner.substr(from, c == std::string::npos ? std::string::npos : c - from));
+                if (c == std::string::npos) break;
+                from = c + 1;
+            }
+            if (fields.size() == 1) {
+                bool blank;
+                long long k = number(inner, blank, ok);
+                if (!ok || blank) return nullptr;
+                if (k < 0) k += n;
+                if (k < 0 || k >= n) throw std::runtime_error(ref + ": the index is out of range (" + std::to_string(n) + " parts)");
+                m = items[(size_t)k];
+            } else if (fields.size() <= 3) {  // slice.indices(n)
+                bool b0, b1, b2;
+                long long start = number(fields[0], b0, ok), stop = number(fields[1], b1, ok), step = fields.size() == 3 ? number(fields[2], b2, ok) : 1;
+                if (fields.size() == 3 && b2) step = 1;
+                if (!ok) return nullptr;
+                if (step == 0) throw std::runtime_error(ref + ": slice step cannot be zero");
+                long long lo = step < 0 ? -1 : 0, hi = step < 0 ? n - 1 : n;
+                auto clampi = [&](long long v, bool blank, long long dflt) {
+                    if (blank) return dflt;
+                    if (v < 0) { v += n; if (v < lo) v = lo; }
+                    else if (v > hi) v = hi;
+                    return v;
+                };
+                start = clampi(start, b0, step < 0 ? hi : lo);
+                stop = clampi(stop, b1, step < 0 ? lo : hi);
+                auto g = VGroup();
+                for (long long k = start; step > 0 ? k < stop : k > stop; k += step) g->add(items[(size_t)k]);
+                m = g;
+            } else return nullptr;
+            i = close + 1;
+        } else if (ref[i] == '.') {
+            size_t e = i + 1;
+            while (e < ref.size() && (std::isalnum((unsigned char)ref[e]) || ref[e] == '_')) ++e;
+            std::string member = ref.substr(i + 1, e - i - 1);
+            if (e < ref.size() && ref[e] == '(' && is_matrix_or_table(*m)) {  // t.get_rows(), t.get_entries((2, 2)), m.get_brackets()
+                int d = 0;
+                size_t close = e;
+                for (; close < ref.size(); ++close) { if (ref[close] == '(') ++d; else if (ref[close] == ')' && --d == 0) break; }
+                if (close >= ref.size()) return nullptr;
+                std::vector<int> at;
+                for (double x : numbers_in(ref.substr(e + 1, close - e - 1))) at.push_back((int)x);
+                auto part = matrix_table_part(m, member, at);
+                if (!part) return nullptr;
+                m = part;
+                i = close + 1;
+                continue;
+            }
+            if (member == "get_part_by_tex" && e < ref.size() && ref[e] == '(') {  // t.get_part_by_tex("=")
+                size_t close = e + 1;
+                char quote = 0;
+                for (int d = 1; close < ref.size(); ++close) {
+                    char ch = ref[close];
+                    if (quote) { if (ch == '\\') ++close; else if (ch == quote) quote = 0; }
+                    else if (ch == '"' || ch == '\'') quote = ch;
+                    else if (ch == '(') ++d;
+                    else if (ch == ')' && --d == 0) break;
+                }
+                if (close >= ref.size()) return nullptr;
+                std::string tex, arg = ref.substr(e + 1, close - e - 1);
+                size_t eq = arg.find_first_not_of(" ");
+                if (arg.compare(eq == std::string::npos ? 0 : eq, 4, "tex=") == 0) arg = arg.substr(arg.find('=') + 1);
+                if (!py_string(arg, tex)) return nullptr;
+                m = tex_part_by_tex(*m, tex);
+                if (!m) return nullptr;
+                i = close + 1;
+                continue;
+            }
+            if (e + 1 < ref.size() && ref[e] == '(' && ref[e + 1] == ')') {  // ax.get_x_axis(), ax.get_axes()
+                e += 2;
+                if (member.rfind("get_", 0) == 0) member = member.substr(4);
+                if (member == "x_axis" || member == "y_axis" || member == "z_axis" || member == "axes") {} else return nullptr;
+            }
+            int dim = member == "x_axis" ? 0 : member == "y_axis" ? 1 : member == "z_axis" ? 2 : -1;
+            auto flagged = [&](const char* flag, bool last) -> MobPtr {  // a part that the builder marked (ticks, numbers, lines...)
+                MobPtr found;
+                for (auto& s : m->submobjects) if (s->attrs.count(flag) && (last || !found)) found = s;
+                return found;
+            };
+            bool is_line = m->attrs.count("x_min") > 0, is_plane = m->type_name == "NumberPlane" || m->type_name == "ComplexPlane";
+            if (dim >= 0) {
+                const VMobject* axis = axis_of(*m, dim);
+                MobPtr found;
+                for (auto& s : m->submobjects) if (s.get() == axis) found = s;
+                m = found;
+            } else if (member == "axes" && axis_of(*m, 0) && !is_line) {  // the group of the axes
+                auto g = VGroup();
+                for (int d = 0; d < 3; ++d)
+                    if (auto* axis = axis_of(*m, d)) for (auto& s : m->submobjects) if (s.get() == axis) g->add(s);
+                m = g;
+            } else if (is_line && member == "ticks") m = flagged("is_ticks", true);
+            else if (is_line && member == "numbers") m = flagged("is_numbers", true);
+            else if (is_line && member == "labels") m = flagged("is_labels", true);
+            else if (is_line && member == "tip") {
+                MobPtr tip;
+                for (auto& s : m->submobjects) if (!tip && is_arrow_tip(*s)) tip = s;
+                m = tip;
+            } else if (m->attrs.count("is_polyhedron") && (member == "faces" || member == "graph") && m->submobjects.size() >= 2) {
+                m = m->submobjects[member == "faces" ? 0 : 1];  // Polyhedron.faces (a VGroup) and .graph
+            } else if (member == "grid_lines" && (m->type_name == "Rectangle" || m->type_name == "Square")) {  // Rectangle.grid_lines (an empty VGroup without steps)
+                MobPtr found = flagged("is_grid_lines", false);
+                m = found ? found : VGroup();
+            } else if (is_plane && member == "background_lines") m = flagged("is_background_lines", false);
+            else if (is_plane && member == "faded_lines") m = flagged("is_faded_lines", false);
+            else if (is_plane && (member == "x_lines" || member == "y_lines")) {
+                auto bg = flagged("is_background_lines", false);
+                if (!bg) return nullptr;
+                size_t nx = (size_t)bg->attrs["x_lines_n"];
+                auto g = VGroup();
+                for (size_t k = 0; k < bg->submobjects.size(); ++k) if ((k < nx) == (member == "x_lines")) g->add(bg->submobjects[k]);
+                m = g;
+            } else if (m->type_name == "BarChart" && member == "bars" && !m->submobjects.empty() && m->submobjects[0]->attrs.count("is_bars")) {
+                m = m->submobjects[0];  // BarChart.bars (the first submobject: add_to_back)
+            } else if (m->type_name == "SampleSpace" && (member == "horizontal_parts" || member == "vertical_parts" || member == "title")) {
+                MobPtr found;  // the last division made (Manim assigns the attribute again); title: add_title
+                for (auto& x : m->submobjects) if (x->attrs.count(member)) found = x;
+                m = found;
+            } else if (member == "chars" && (m->type_name == "Text" || m->type_name == "MarkupText" || m->type_name == "Paragraph")) {
+                // Text.chars is VGroup(*submobjects), Paragraph.chars the group of its lines: x.chars[i] is x[i]
+            } else if (m->type_name == "Code" && (member == "code_lines" || member == "line_numbers" || member == "background")) {
+                const char* flag = member == "code_lines" ? "code_lines" : member == "line_numbers" ? "code_line_numbers" : "code_background";
+                MobPtr found = flagged(flag, false);  // line_numbers is absent without add_line_numbers
+                if (!found) return nullptr;
+                m = found;
+            } else if (m->type_name == "Title" && member == "underline") {
+                MobPtr found = flagged("title_underline", false);
+                if (!found) return nullptr;
+                m = found;
+            } else if (member == "target") m = m->target;
+            else if (member == "display_frame") m = m->submobjects.empty() ? nullptr : m->submobjects[0];
+            else if ((member == "vertices" || member == "edges") && m->graph_info) m = graph_member(m, member);
+            else if ((m->type_name == "BraceLabel" || m->type_name == "BraceText") && (member == "brace" || member == "label") && m->submobjects.size() >= 2) {
+                auto h = m->hidden_parts.find(member);  // shift_brace assigns a new brace that is not added
+                m = h != m->hidden_parts.end() ? h->second : m->submobjects[member == "brace" ? 0 : 1];
+            } else if (m->type_name == "Variable" && member == "tracker") { auto h = m->hidden_parts.find("tracker"); m = h == m->hidden_parts.end() ? nullptr : h->second; }
+            else if (m->type_name == "Variable" && (member == "label" || member == "value") && m->submobjects.size() >= 2) m = m->submobjects[member == "label" ? 0 : 1];
+            else return nullptr;
+            i = e;
+        } else return nullptr;
+    }
+    return m;
+}
+
+// ------------------------------------------------------------------ updaters
+static std::string num_text(double v) {
+    char buf[40];
+    std::snprintf(buf, sizeof buf, "(%.17g)", v);
+    return buf;
+}
+static std::string vec_text(const Vec3& v) {
+    char buf[120];
+    std::snprintf(buf, sizeof buf, "np.array([%.17g, %.17g, %.17g])", v.x, v.y, v.z);
+    return buf;
+}
+static bool ident_char(char ch) { return std::isalnum((unsigned char)ch) || ch == '_'; }
+
+// The text with every `name` (an identifier on its own, not a keyword argument) replaced by `value`.
+static std::string substitute_name(const std::string& text, const std::string& name, const std::string& value) {
+    std::string out;
+    for (size_t i = 0; i < text.size();) {
+        char quote = text[i];
+        if (quote == '"' || quote == '\'') {
+            size_t end = text.find(quote, i + 1);
+            end = end == std::string::npos ? text.size() : end + 1;
+            out += text.substr(i, end - i);
+            i = end;
+            continue;
+        }
+        bool here = text.compare(i, name.size(), name) == 0 && (i == 0 || (!ident_char(text[i - 1]) && text[i - 1] != '.')) &&
+                    (i + name.size() >= text.size() || !ident_char(text[i + name.size()]));
+        if (here) {
+            size_t after = text.find_first_not_of(' ', i + name.size());
+            if (after != std::string::npos && text[after] == '=' && (after + 1 >= text.size() || text[after + 1] != '=')) here = false;
+        }
+        if (here) { out += value; i += name.size(); } else out += text[i++];
+    }
+    return out;
+}
+
+// A number or a truth value written as Python: "not True", "3 > 2 and 1", "0.5 * 2"
+static bool number_value(const std::string& text, double& out) {
+    try {
+        ExprValue v = Lambda("lambda: " + text).call({});
+        if (v.is_vec) return false;
+        out = v.num();
+        return true;
+    } catch (std::exception&) { return false; }
+}
+
+// dot.get_center(), tracker.get_value(), sq.get_corner(UL), sq.width ... -> the value as text. False: not such a call.
+static std::vector<std::string> top_level_split(const std::string& s) {
+    std::vector<std::string> out;
+    std::string cur;
+    int depth = 0;
+    for (char ch : s) {
+        if (ch == '(' || ch == '[' || ch == '{') ++depth;
+        else if (ch == ')' || ch == ']' || ch == '}') --depth;
+        if (ch == ',' && depth == 0) { out.push_back(cur); cur.clear(); } else cur += ch;
+    }
+    if (cur.find_first_not_of(" \t\n") != std::string::npos) out.push_back(cur);
+    return out;
+}
+
+// colorscale=[BLUE, RED] or [(BLUE, -1), (RED, 1)]: the colours, and the pivots of the pairs (empty for a plain list)
+static void parse_colorscale(const std::string& text, std::vector<Color>& colors, std::vector<double>& pivots, const char* who) {
+    size_t a = text.find('['), b = text.rfind(']');
+    if (a == std::string::npos || b == std::string::npos) throw std::runtime_error(std::string(who) + ": colorscale is a list of colours");
+    for (auto item : top_level_split(text.substr(a + 1, b - a - 1))) {
+        size_t open = item.find('('), comma = item.rfind(','), close = item.rfind(')');
+        bool pair = open != std::string::npos && comma != std::string::npos && close != std::string::npos && comma > open &&
+                    item.find_first_not_of(" \t\n") == open;
+        auto cs = colors_in(pair ? item.substr(open + 1, comma - open - 1) : item);
+        if (cs.empty()) throw std::runtime_error(std::string(who) + ": cannot read the colour " + item);
+        colors.push_back(cs[0]);
+        if (pair) pivots.push_back(std::atof(item.substr(comma + 1, close - comma - 1).c_str()));
+    }
+}
+
+static void fill_by_value(VMobject& t, const VMobject& axes, int axis, const std::string& text) {
+    const VMobject* line = axis_of(axes, axis);
+    if (!line) throw std::runtime_error("set_fill_by_value needs the axes the surface is drawn in");
+    std::vector<Color> colors;
+    std::vector<double> pivots;
+    parse_colorscale(text, colors, pivots, "set_fill_by_value");
+    if (colors.size() < 2) throw std::runtime_error("set_fill_by_value needs at least two colours");
+    if (pivots.size() != colors.size()) {
+        double lo = line->attrs.count("x_min") ? line->attrs.at("x_min") : -1, hi = line->attrs.count("x_max") ? line->attrs.at("x_max") : 1;
+        pivots.clear();
+        for (size_t i = 0; i < colors.size(); ++i) pivots.push_back(lo + (hi - lo) * i / (colors.size() - 1.0));
+    }
+    for (auto* m : t.family_with_points()) {
+        Vec3 co = point_to_coords(axes, m->point_from_proportion(0.5));
+        double val = axis == 0 ? co.x : axis == 1 ? co.y : co.z;
+        Color col = colors.back();
+        if (val <= pivots.front()) col = colors.front();
+        else if (val < pivots.back())
+            for (size_t i = 1; i < pivots.size(); ++i)
+                if (pivots[i] > val) {
+                    double k = std::min(1.0, (val - pivots[i - 1]) / (pivots[i] - pivots[i - 1]));
+                    const Color& c0 = colors[i - 1]; const Color& c1 = colors[i];
+                    col = Color{c0.r + (c1.r - c0.r) * k, c0.g + (c1.g - c0.g) * k, c0.b + (c1.b - c0.b) * k, 1};
+                    break;
+                }
+        double fa = m->fill_color.a, sa = m->stroke_color.a;
+        m->fill_color = col; m->stroke_color = col;
+        m->fill_color.a = fa; m->stroke_color.a = sa;
+    }
+}
+
+// CoordinateSystem.plot(colorscale=..., colorscale_axis=...): one colour per sample point, as a stroke gradient towards RIGHT
+static void plot_colorscale(VMobject& g, const VMobject& cs, const Lambda& f, const std::vector<double>& x_range, const std::string& text, int axis) {
+    if (axis < 0 || axis > 1) throw std::runtime_error("plot: colorscale_axis must be 0 or 1");
+    if (x_range.empty()) throw std::runtime_error("plot: colorscale needs an x_range (Manim: object of type 'NoneType' has no len())");
+    std::vector<Color> colors;
+    std::vector<double> pivots;
+    parse_colorscale(text, colors, pivots, "plot");
+    if (colors.empty()) return;
+    if (pivots.size() != colors.size()) {
+        pivots.clear();
+        const VMobject* line = axis_of(cs, axis);
+        double lo = line ? line->attrs.at("x_min") : -1, hi = line ? line->attrs.at("x_max") : 1;
+        double freq = (hi - lo) / (colors.size() - 1.0);  // np.arange(lo, hi + freq, freq)
+        long n = freq > 0 ? (long)std::ceil((hi + freq - lo) / freq) : 0;
+        for (long i = 0; i < n; ++i) pivots.push_back(lo + i * freq);
+    }
+    if (pivots.empty()) return;
+    double res = x_range.size() == 2 ? 0.01 : x_range[2];
+    if (res <= 0) return;
+    long n = std::max(0L, (long)std::ceil((x_range[1] + res - x_range[0]) / res));  // np.arange(x0, x1 + res, res)
+    std::vector<Color> list;
+    for (long k = 0; k < n; ++k) {
+        double x = x_range[0] + k * res, y = f.number(x), val = axis == 0 ? x : y;
+        if (val <= pivots.front()) list.push_back(colors.front());
+        else if (val >= pivots.back()) list.push_back(colors.back());
+        else
+            for (size_t i = 1; i < pivots.size() && i < colors.size(); ++i)
+                if (pivots[i] > val) {
+                    double a = std::min((val - pivots[i - 1]) / (pivots[i] - pivots[i - 1]), 1.0);
+                    const Color &c0 = colors[i - 1], &c1 = colors[i];
+                    list.push_back(Color{c0.r * (1 - a) + c1.r * a, c0.g * (1 - a) + c1.g * a, c0.b * (1 - a) + c1.b * a, c0.a * (1 - a) + c1.a * a});
+                    break;
+                }
+    }
+    if (list.empty()) return;
+    g.stroke_color = list[0];
+    g.stroke_gradient = list.size() > 1 ? list : std::vector<Color>{};
+    g.sheen_direction = RIGHT;  // set_sheen_direction(RIGHT)
+}
+
+// Line3D / Arrow3D / Cone: Manim keeps their ends in attributes (Line3D.start / end) or in VectorizedPoint children.
+static bool solid_ends(const VMobject& m, Vec3& s, Vec3& e) {
+    std::vector<const VMobject*> vps;
+    for (auto& c : m.submobjects) if (c->type_name == "VectorizedPoint" && c->has_points()) vps.push_back(c.get());
+    if (m.type_name == "Cone" && vps.size() >= 2) { s = vps[0]->points[0]; e = vps[1]->points[0]; return true; }
+    if ((m.type_name == "Line3D" || m.type_name == "Arrow3D") && m.attrs.count("start_x")) {
+        auto a = [&](const char* k) { return m.attrs.at(k); };
+        s = {a("start_x"), a("start_y"), a("start_z")};
+        e = {a("end_x"), a("end_y"), a("end_z")};
+        if (m.type_name == "Arrow3D" && !vps.empty()) e = vps[0]->points[0];  // Arrow3D.get_end: end_point.get_center()
+        return true;
+    }
+    return false;
+}
+
+static bool live_value(const VMobject& m, const std::string& member, const std::string* args, std::string& out, BuildCtx* ctx = nullptr) {
+    static const std::map<std::string, Vec3> edges = {{"get_center", ORIGIN}, {"get_top", UP}, {"get_bottom", DOWN},
+                                                      {"get_left", LEFT}, {"get_right", RIGHT}};
+    if (!args) {
+        if ((member == "t_min" || member == "t_max") && m.attrs.count(member)) { out = num_text(m.attrs.at(member)); return true; }
+        if (member == "width") { out = num_text(m.width()); return true; }
+        if (member == "height") { out = num_text(m.height()); return true; }
+        if (member == "font_size" && (m.attrs.count("text_initial_height") || m.attrs.count("tex_initial_height"))) {  // the font_size properties
+            bool text = m.attrs.count("text_initial_height") != 0;
+            double ih = m.attrs.at(text ? "text_initial_height" : "tex_initial_height");
+            if (ih > 0) { out = num_text(m.height() / ih * (text ? m.attrs.at("text_font_size") : 960.0)); return true; }
+        }
+        if (member == "stop_angle") { std::string none; return live_value(m, member, &none, out, ctx); }  // Arc.stop_angle is a property
+        if (member == "pole" && m.attrs.count("pole_x")) { out = vec_text({m.attrs.at("pole_x"), m.attrs.at("pole_y"), 0}); return true; }  // LabeledPolygram.pole
+        if (member == "radius" && m.type_name == "LabeledPolygram" && m.attrs.count("radius")) { out = num_text(m.attrs.at("radius")); return true; }
+        if (member == "side_length" && m.points.size() >= 8 && (m.type_name == "Square" || m.type_name == "Rectangle")) {  // Square.side_length
+            out = num_text((m.points[0] - m.points[4]).norm());
+            return true;
+        }
+        if (member == "aspect_ratio" && (m.type_name == "ScreenRectangle" || m.type_name == "FullScreenRectangle") && m.height() > 0) {  // ScreenRectangle.aspect_ratio
+            out = num_text(m.width() / m.height());
+            return true;
+        }
+        if (auto own = m.attrs.find("@" + member); own != m.attrs.end()) { out = num_text(own->second); return true; }  // mob.set(flag=True)
+        if (member == "x_length" || member == "y_length" || member == "z_length") {
+            auto axis = axis_of(m, member[0] - 'x');
+            if (!axis) return false;
+            Vec3 s, e;
+            line_ends(*axis, s, e);
+            out = num_text((e - s).norm());
+            return true;
+        }
+        return false;
+    }
+    bool none = args->find_first_not_of(" \t\n") == std::string::npos;
+    json j;
+    if (none) {
+        auto e = edges.find(member);
+        if (e != edges.end()) { out = vec_text(m.get_critical_point(e->second)); return true; }
+        if (member == "get_start" || member == "get_end" || member == "get_start_and_end") {
+            Vec3 s, e;
+            if (!solid_ends(m, s, e)) line_ends(m, s, e);  // the tip point of an arrow, the first / last dash of a DashedLine
+            out = member == "get_start" ? vec_text(s) : member == "get_end" ? vec_text(e) : "[" + vec_text(s) + ", " + vec_text(e) + "]";
+            return true;
+        }
+        if ((member == "get_tip" || member == "get_direction") && m.attrs.count("tip_index") && (size_t)m.attrs.at("tip_index") < m.points.size()) {
+            Vec3 tip = m.points[(size_t)m.attrs.at("tip_index")];  // Brace.get_tip(); get_direction() = unit vector from the centre to the tip
+            out = vec_text(member == "get_tip" ? tip : (tip - m.get_center()).normalized());
+            return true;
+        }
+        if (member == "get_x") { out = num_text(m.get_center().x); return true; }
+        if (member == "get_y") { out = num_text(m.get_center().y); return true; }
+        if (member == "get_z") { out = num_text(m.get_center().z); return true; }
+        if (member == "get_height") { out = num_text(m.height()); return true; }
+        if (member == "get_width") { out = num_text(m.width()); return true; }
+        if (member == "get_vertices") {  // the corners of a polygon: the first anchor of every curve
+            out = "[";
+            for (size_t i = 0; i + 3 < m.points.size(); i += 4) out += (i ? ", " : "") + vec_text(m.points[i]);
+            out += "]";
+            return true;
+        }
+        if (member == "get_fill_opacity" || member == "get_stroke_width" || member == "get_stroke_opacity" || member == "stroke_width") {
+            // vectorized_mobject.py:583-628: the mobject's own first value (stroke width: max(0, width))
+            out = num_text(member == "get_fill_opacity" ? m.fill_opacity : member == "get_stroke_opacity" ? m.stroke_opacity : std::max(0.0, m.stroke_width));
+            return true;
+        }
+        if (member == "get_color" || member == "get_fill_color" || member == "get_stroke_color") {  // the mobject's own colours (not the family's)
+            const VMobject* part = &m;
+            bool fill = member == "get_fill_color" || (member == "get_color" && part->fill_opacity != 0);  // as Manim's get_color
+            out = "\"" + (fill ? part->fill_color : part->stroke_color).to_hex() + "\"";
+            return true;
+        }
+        {  // VMobject point and curve getters (vectorized_mobject.py:1057, 1577, 1741-1797)
+            auto list = [](const std::vector<Vec3>& pts) {
+                std::string o = "[";
+                for (size_t i = 0; i < pts.size(); ++i) o += (i ? ", " : "") + vec_text(pts[i]);
+                return o + "]";
+            };
+            std::vector<Vec3> starts, ends;
+            for (size_t i = 0; i + 3 < m.points.size(); i += 4) { starts.push_back(m.points[i]); ends.push_back(m.points[i + 3]); }
+            if (member == "get_start_anchors") { out = list(starts); return true; }
+            if (member == "get_end_anchors") { out = list(ends); return true; }
+            if (member == "get_anchors") {  // start and end anchors, interleaved (a single point is returned as it is)
+                if (m.points.size() == 1) { out = list(m.points); return true; }
+                std::vector<Vec3> all;
+                for (size_t i = 0; i < starts.size(); ++i) { all.push_back(starts[i]); all.push_back(ends[i]); }
+                out = list(all);
+                return true;
+            }
+            if (member == "get_all_points") {
+                std::vector<Vec3> all;
+                for (auto* f : m.family()) all.insert(all.end(), f->points.begin(), f->points.end());
+                out = list(all);
+                return true;
+            }
+            if ((member == "get_last_point" || member == "get_first_point") && m.has_points()) { out = vec_text(member == "get_last_point" ? m.points.back() : m.points.front()); return true; }
+            if (member == "get_num_curves") { out = num_text((double)m.num_curves()); return true; }
+            if (member == "get_arc_length") { out = num_text(m.arc_length()); return true; }
+        }
+        if (member == "get_center_of_mass") { out = vec_text(m.center_of_mass()); return true; }
+        if (member == "get_midpoint") { out = vec_text(m.point_from_proportion(0.5)); return true; }
+        if (member == "get_length") { Vec3 s, e; line_ends(m, s, e); out = num_text((e - s).norm()); return true; }
+        if (member == "get_zenith" || member == "get_nadir") { out = vec_text(m.get_critical_point(member == "get_zenith" ? OUT : IN)); return true; }
+        if (member == "get_arc_center") { Vec3 c; arc_center_of(m, c); out = vec_text(c); return true; }  // Arc.get_arc_center
+        if (member == "stop_angle" && m.points.size() >= 4) {  // Arc.stop_angle: angle_of_vector(points[-1] - get_arc_center()) % TAU
+            Vec3 c, d;
+            arc_center_of(m, c);
+            d = m.points.back() - c;
+            double a = std::fmod(std::atan2(d.y, d.x), TAU);
+            out = num_text(a < 0 ? a + TAU : a);
+            return true;
+        }
+        if ((member == "get_vector" || member == "get_unit_vector" || member == "get_angle" || member == "get_slope") && !m.attrs.count("x_min") &&
+            m.has_points()) {  // Line.get_vector / get_unit_vector / get_angle / get_slope (get_end() - get_start(), the tips included)
+            Vec3 s, e;
+            line_ends(m, s, e);
+            Vec3 d = e - s;
+            if (member == "get_vector") out = vec_text(d);
+            else if (member == "get_unit_vector") out = vec_text(d.norm() == 0 ? d : d.normalized());
+            else if (member == "get_angle") out = num_text(std::atan2(d.y, d.x));
+            else out = num_text(std::tan(std::atan2(d.y, d.x)));
+            return true;
+        }
+        if (member == "get_value" && m.attrs.count("angle_value")) { out = num_text(m.attrs.at("angle_value")); return true; }  // Angle.get_value()
+        {
+            // NumberLine.get_unit_size(): the length over the range; get_unit_vector(): the direction times that
+            auto unit_size = [](const VMobject& line) {
+                Vec3 s, e;
+                line_ends(line, s, e);
+                double span = line.attrs.count("x_max") ? line.attrs.at("x_max") - line.attrs.at("x_min") : 1;
+                return span == 0 ? 0.0 : (e - s).norm() / span;
+            };
+            const VMobject* line = m.attrs.count("x_min") ? &m : nullptr;
+            if (member == "get_unit_size" && line) { out = num_text(unit_size(*line)); return true; }
+            if (member == "get_unit_vector" && line) {
+                Vec3 s, e;
+                line_ends(*line, s, e);
+                out = vec_text((e - s).normalized() * unit_size(*line));
+                return true;
+            }
+            int unit_dim = member == "get_x_unit_size" ? 0 : member == "get_y_unit_size" ? 1 : member == "get_z_unit_size" ? 2 : -1;
+            if (unit_dim >= 0 && !line && axis_of(m, unit_dim)) { out = num_text(unit_size(*axis_of(m, unit_dim))); return true; }
+        }
+        if (member == "get_origin" && axis_of(m, 0)) { out = vec_text(coords_to_point(m, 0, 0, 0)); return true; }
+        if (member == "get_x" || member == "get_y" || member == "get_z") {
+            Vec3 c = m.get_center();
+            out = num_text(member == "get_x" ? c.x : member == "get_y" ? c.y : c.z);
+            return true;
+        }
+        if (member == "get_width") { out = num_text(m.width()); return true; }
+        if (member == "get_height") { out = num_text(m.height()); return true; }
+        if (member == "get_value") {
+            auto n = m.attrs.find("number");
+            if (n != m.attrs.end()) out = num_text(m.type_name == "Integer" ? std::nearbyint(n->second) : n->second);  // int(np.round(..))
+            else if (!m.points.empty()) out = num_text(m.points[0].x);
+            else return false;
+            return true;
+        }
+        return false;
+    }
+    if (member == "get_boundary_point") {  // the anchor of the family farthest in that direction
+        if (!python_value(*args, true, j)) return false;
+        out = vec_text(boundary_point(m, Vec3(j[0].get<double>(), j[1].get<double>(), j[2].get<double>())));
+        return true;
+    }
+    if (member == "get_x" || member == "get_y" || member == "get_z") {  // get_coord(dim, direction): the critical point's coordinate
+        if (!python_value(*args, true, j)) return false;
+        Vec3 c = m.get_critical_point(Vec3(j[0].get<double>(), j[1].get<double>(), j[2].get<double>()));
+        out = num_text(member == "get_x" ? c.x : member == "get_y" ? c.y : c.z);
+        return true;
+    }
+    if (member == "get_projection" && !m.attrs.count("x_min") && m.has_points()) {  // Line.get_projection(point)
+        if (!python_value(*args, true, j)) return false;
+        Vec3 s, e;
+        line_ends(m, s, e);
+        Vec3 pt(j[0].get<double>(), j[1].get<double>(), j[2].get<double>()), u = (e - s).norm() == 0 ? e - s : (e - s).normalized();
+        out = vec_text(s + u * (pt - s).dot(u));
+        return true;
+    }
+    if (member == "get_point_from_function" && m.curve && m.attrs.count("t_min")) {  // ParametricFunction.get_point_from_function(t) = function(t)
+        if (!python_value(*args, false, j)) return false;
+        try { out = vec_text((*m.curve)(j.get<double>())); } catch (std::exception&) { return false; }
+        return true;
+    }
+    if (member == "point_at_angle" && m.has_points()) {  // Circle.point_at_angle: the proportion angle / TAU, taken modulo 1
+        if (!python_value(*args, false, j)) return false;
+        double pr = j.get<double>() / TAU;
+        out = vec_text(m.point_from_proportion(pr - std::floor(pr)));
+        return true;
+    }
+    if (member == "get_value" && m.attrs.count("angle_value")) {  // Angle.get_value(degrees=False)
+        std::string t = trimmed(*args);
+        if (t.rfind("degrees", 0) == 0) { size_t eq = t.find('='); t = eq == std::string::npos ? t : trimmed(t.substr(eq + 1)); }
+        double v = m.attrs.at("angle_value");
+        out = num_text(t == "True" || t == "1" ? v / DEGREES : v);
+        return true;
+    }
+    if (member == "get_corner" || member == "get_edge_center" || member == "get_critical_point") {
+        if (!python_value(*args, true, j)) return false;
+        out = vec_text(m.get_critical_point(Vec3(j[0].get<double>(), j[1].get<double>(), j[2].get<double>())));
+        return true;
+    }
+    if (member == "get_nth_curve_points") {
+        if (!python_value(*args, false, j)) return false;
+        long long n = (long long)j.get<double>(), c = (long long)m.num_curves();
+        if (n < 0) n += c;
+        if (n < 0 || n >= c) return false;
+        std::string o = "[";
+        for (int k = 0; k < 4; ++k) o += (k ? ", " : "") + vec_text(m.points[(size_t)n * 4 + k]);
+        out = o + "]";
+        return true;
+    }
+    if (member == "proportion_from_point") {
+        if (!python_value(*args, true, j)) return false;
+        try { out = num_text(m.proportion_from_point(Vec3(j[0].get<double>(), j[1].get<double>(), j[2].get<double>()))); } catch (std::exception&) { return false; }
+        return true;
+    }
+    if (member == "point_from_proportion") {
+        if (!python_value(*args, false, j)) return false;
+        // Manim raises for alpha outside [0, 1] and for a mobject without points (a group, a Text)
+        double alpha = j.get<double>();
+        if (alpha < 0 || alpha > 1) return false;
+        if (m.type_name != "CurvesAsSubmobjects" && !m.has_points()) return false;
+        try { out = vec_text(m.point_from_proportion(alpha)); } catch (std::exception&) { return false; }
+        return true;
+    }
+    // coordinate systems
+    static const std::set<std::string> coords = {"c2p", "coords_to_point", "n2p", "number_to_point", "p2n", "point_to_number", "i2gp",
+                                                 "input_to_graph_point", "pr2pt", "polar_to_point", "p2c", "point_to_coords", "i2gc",
+                                                 "input_to_graph_coords", "angle_of_tangent", "slope_of_tangent", "pt2pr", "point_to_polar"};
+    if (coords.count(member) && axis_of(m, 0)) {
+        auto parts = top_level_split(*args);
+        std::vector<double> n;
+        auto numbers = [&](size_t count) {
+            for (size_t i = 0; i < count && i < parts.size(); ++i) {
+                if (!python_value(parts[i], false, j)) return false;
+                n.push_back(j.get<double>());
+            }
+            return !n.empty();
+        };
+        if (member == "c2p" || member == "coords_to_point") {
+            if (!numbers(3)) return false;
+            out = vec_text(coords_to_point(m, n[0], n.size() > 1 ? n[1] : std::nan(""), n.size() > 2 ? n[2] : std::nan("")));
+        } else if ((member == "n2p" || member == "number_to_point") && m.type_name == "ComplexPlane") {
+            if (parts.size() != 1) return false;
+            ExprValue z;
+            try { z = Lambda("lambda t: " + parts[0]).call({ExprValue()}); } catch (...) { return false; }  // 2 + 1j, complex(1, 3), 3
+            out = vec_text(coords_to_point(m, z.v.x, z.is_complex ? z.v.y : 0));
+        } else if (member == "n2p" || member == "number_to_point") {
+            if (!numbers(1)) return false;
+            out = vec_text(number_to_point(*axis_of(m, 0), n[0]));
+        } else if ((member == "p2n" || member == "point_to_number") && m.type_name == "ComplexPlane") {
+            if (parts.size() != 1 || !python_value(parts[0], true, j)) return false;
+            Vec3 c = point_to_coords(m, Vec3(j[0].get<double>(), j[1].get<double>(), j[2].get<double>()));
+            out = "complex(" + num_text(c.x) + ", " + num_text(c.y) + ")";
+        } else if (member == "p2n" || member == "point_to_number") {
+            if (parts.size() != 1 || !python_value(parts[0], true, j)) return false;
+            out = num_text(point_to_number(*axis_of(m, 0), Vec3(j[0].get<double>(), j[1].get<double>(), j[2].get<double>())));
+        } else if (member == "p2c" || member == "point_to_coords") {
+            if (parts.size() != 1 || !python_value(parts[0], true, j)) return false;
+            Vec3 c = point_to_coords(m, Vec3(j[0].get<double>(), j[1].get<double>(), j[2].get<double>()));
+            out = "[" + num_text(c.x) + ", " + num_text(c.y) + (axis_of(m, 2) ? ", " + num_text(c.z) : "") + "]";
+        } else if (member == "pt2pr" || member == "point_to_polar") {  // (sqrt(x**2 + y**2), arctan2(y, x)) of p2c(point)
+            if (parts.size() != 1 || !python_value(parts[0], true, j)) return false;
+            Vec3 c = point_to_coords(m, Vec3(j[0].get<double>(), j[1].get<double>(), j[2].get<double>()));
+            out = "[" + num_text(std::sqrt(c.x * c.x + c.y * c.y)) + ", " + num_text(std::atan2(c.y, c.x)) + "]";
+        } else if (member == "pr2pt" || member == "polar_to_point") {
+            if (!numbers(2) || n.size() < 2) return false;
+            out = vec_text(coords_to_point(m, n[0] * std::cos(n[1]), n[0] * std::sin(n[1])));
+        } else if (member == "i2gc" || member == "input_to_graph_coords" || member == "angle_of_tangent" || member == "slope_of_tangent") {
+            // i2gc(x, graph) = (x, graph.underlying_function(x)); the tangent from the points at x and x + dx (dx = 1e-8)
+            if (parts.size() < 2 || parts.size() > 3 || !ctx || !ctx->lookup) return false;
+            auto bare = [](std::string t, const char* kw) {
+                t.erase(0, t.find_first_not_of(" \t\n"));
+                t.erase(t.find_last_not_of(" \t\n") + 1);
+                size_t k = std::strlen(kw);
+                if (t.compare(0, k, kw) == 0 && t.size() > k && t[k] == '=') t.erase(0, k + 1);
+                return t;
+            };
+            if (!python_value(bare(parts[0], "x"), false, j)) return false;
+            double x = j.get<double>(), dx = 1e-8;
+            if (parts.size() == 3) {
+                if (member == "i2gc" || member == "input_to_graph_coords" || !python_value(bare(parts[2], "dx"), false, j)) return false;
+                dx = j.get<double>();
+            }
+            auto graph = ctx->lookup(bare(parts[1], "graph"));
+            if (!graph || !graph->underlying_function) return false;
+            if (member == "angle_of_tangent") out = num_text(angle_of_tangent(*graph, x, dx));
+            else if (member == "slope_of_tangent") out = num_text(std::tan(angle_of_tangent(*graph, x, dx)));
+            else out = "[" + num_text(x) + ", " + num_text((*graph->underlying_function)(x)) + "]";
+        } else {
+            if (parts.size() != 2 || !numbers(1) || !ctx || !ctx->lookup) return false;
+            std::string id = parts[1];
+            id.erase(0, id.find_first_not_of(" "));
+            id.erase(id.find_last_not_of(" ") + 1);
+            if (id.rfind("graph=", 0) == 0) id.erase(0, 6);
+            auto graph = ctx->lookup(id);
+            if (!graph) return false;
+            out = vec_text(input_to_graph_point(m, n[0], *graph));
+        }
+        return true;
+    }
+    return false;
+}
+
+// Replaces the values read from the scene in a piece of Python by their current value.
+static std::string live_values(const std::string& text, BuildCtx& ctx, const VMobject* self, const std::string& self_name) {
+    std::string out;
+    for (size_t i = 0; i < text.size();) {
+        char ch = text[i];
+        if (ch == '"' || ch == '\'') {
+            size_t end = text.find(ch, i + 1);
+            end = end == std::string::npos ? text.size() : end + 1;
+            bool f = i > 0 && (text[i - 1] == 'f' || text[i - 1] == 'F') && (i < 2 || !ident_char(text[i - 2]));
+            if (!f) out += text.substr(i, end - i);
+            else  // f"{tracker.get_value():.2f}": what is inside the braces
+                for (size_t k = i; k < end; ++k) {
+                    size_t close = text[k] == '{' && k + 1 < end && text[k + 1] != '{' ? text.find('}', k) : std::string::npos;
+                    if (close == std::string::npos || close >= end) {
+                        out += text[k];
+                        if (text[k] == '{' && k + 1 < end && text[k + 1] == '{') out += text[++k];
+                        continue;
+                    }
+                    out += "{" + live_values(text.substr(k + 1, close - k - 1), ctx, self, self_name) + "}";
+                    k = close;
+                }
+            i = end;
+            continue;
+        }
+        if (!ident_char(ch) || std::isdigit((unsigned char)ch) || (i > 0 && (ident_char(text[i - 1]) || text[i - 1] == '.'))) { out += text[i++]; continue; }
+        size_t e = i;
+        while (e < text.size() && ident_char(text[e])) ++e;
+        std::string id = text.substr(i, e - i);
+        if (e < text.size() && text[e] == '[' && ctx.lookup) {  // text[1].get_center(): a part of an object
+            size_t rb = text.find(']', e);
+            if (rb != std::string::npos && rb + 1 < text.size() && text[rb + 1] == '.' && rb > e + 1 &&
+                text.find_first_not_of("0123456789-", e + 1) == rb && ctx.lookup(id + text.substr(e, rb - e + 1))) {
+                id += text.substr(e, rb - e + 1);
+                e = rb + 1;
+            }
+        }
+        if ((id == "hasattr" || id == "getattr") && e < text.size() && text[e] == '(') {  // attributes set by mob.set(name=...)
+            int depth = 0;
+            size_t close = e;
+            for (; close < text.size(); ++close) {
+                if (text[close] == '(' || text[close] == '[') ++depth;
+                else if ((text[close] == ')' || text[close] == ']') && --depth == 0) break;
+            }
+            auto parts = close < text.size() ? top_level_split(text.substr(e + 1, close - e - 1)) : std::vector<std::string>();
+            if (parts.size() >= 2) {
+                auto strip = [](std::string t) {
+                    size_t a = t.find_first_not_of(" \t\n\"'"), b = t.find_last_not_of(" \t\n\"'");
+                    return a == std::string::npos ? std::string() : t.substr(a, b - a + 1);
+                };
+                std::string owner = strip(parts[0]), name = strip(parts[1]), value;
+                MobPtr o = !self_name.empty() && owner == self_name ? nullptr : ctx.lookup ? ctx.lookup(owner) : nullptr;
+                const VMobject* m = !self_name.empty() && owner == self_name ? self : o.get();
+                bool has = m && live_value(*m, name, nullptr, value);
+                if (m && (id == "hasattr" || has || parts.size() > 2)) {
+                    out += id == "hasattr" ? (has ? "True" : "False") : has ? value : "(" + live_values(parts[2], ctx, self, self_name) + ")";
+                    i = close + 1;
+                    continue;
+                }
+            }
+        }
+        size_t me = e + 1;
+        while (e < text.size() && text[e] == '.' && me < text.size() && ident_char(text[me])) ++me;
+        if (e >= text.size() || text[e] != '.' || me == e + 1) { out += id; i = e; continue; }
+        std::string member = text.substr(e + 1, me - e - 1);
+        MobPtr other = !self_name.empty() && id == self_name ? nullptr : ctx.lookup ? ctx.lookup(id) : nullptr;
+        const VMobject* m = !self_name.empty() && id == self_name ? self : other.get();
+        std::string value;
+        if (m && me < text.size() && text[me] == '(') {
+            int depth = 0;
+            size_t close = me;
+            for (; close < text.size(); ++close) {
+                if (text[close] == '(' || text[close] == '[') ++depth;
+                else if ((text[close] == ')' || text[close] == ']') && --depth == 0) break;
+            }
+            if (close < text.size()) {
+                std::string args = live_values(text.substr(me + 1, close - me - 1), ctx, self, self_name);
+                if (live_value(*m, member, &args, value, &ctx)) {
+                    i = close + 1;
+                    // tri.get_vertices()[2]: that item of the list
+                    size_t rb = i < text.size() && text[i] == '[' && value.size() > 1 && value[0] == '[' ? text.find(']', i) : std::string::npos;
+                    std::string index = rb == std::string::npos ? "" : text.substr(i + 1, rb - i - 1);
+                    if (!index.empty() && index.find_first_not_of("0123456789- ") == std::string::npos) {
+                        auto items = top_level_split(value.substr(1, value.size() - 2));
+                        long long k = std::atoll(index.c_str());
+                        if (k < 0) k += (long long)items.size();
+                        if (k >= 0 && k < (long long)items.size()) { value = items[(size_t)k]; i = rb + 1; }
+                    }
+                    out += value;
+                    continue;
+                }
+            }
+        } else if (m && live_value(*m, member, nullptr, value)) {
+            size_t after = text.find_first_not_of(' ', me);
+            bool assigned = after != std::string::npos && text[after] == '=' && (after + 1 >= text.size() || text[after + 1] != '=');
+            if (!assigned) { out += value; i = me; continue; }
+        }
+        out += id;
+        i = e;
+    }
+    return out;
+}
+
+// TracedPath(lambda: d.get_center() + UP): any expression that gives a point, read from the objects `ctx` knows.
+bool eval_point_expression(const std::string& expr, BuildCtx& ctx, Vec3& out) {
+    json j;
+    if (!python_value(live_values(expr, ctx, nullptr, ""), true, j) || !j.is_array() || j.size() < 2 || !j[0].is_number() || !j[1].is_number()) return false;
+    out = {j[0].get<double>(), j[1].get<double>(), j.size() > 2 && j[2].is_number() ? j[2].get<double>() : 0.0};
+    return true;
+}
+
+void apply_method_chain(VMobject& m, const std::string& chain, BuildCtx& ctx, const std::string& self_name, const VMobject* self) {
+    // m.stretch_to_fit_width(w, about_edge=LEFT).move_to([m.get_center()[0], y, 0]): the second call reads the mobject
+    // as the first one left it, so the values are put in call by call.
+    std::vector<std::string> pieces(1);
+    int depth = 0;
+    for (size_t i = 0; i < chain.size(); ++i) {
+        char ch = chain[i];
+        if (ch == '"' || ch == '\'') {
+            size_t end = chain.find(ch, i + 1);
+            end = end == std::string::npos ? chain.size() - 1 : end;
+            pieces.back() += chain.substr(i, end - i + 1);
+            i = end;
+            continue;
+        }
+        if (ch == '(' || ch == '[' || ch == '{') ++depth;
+        else if (ch == ')' || ch == ']' || ch == '}') --depth;
+        size_t before = pieces.back().find_last_not_of(" \t\n");
+        if (ch == '.' && depth == 0 && before != std::string::npos && pieces.back()[before] == ')') { pieces.emplace_back(); continue; }
+        pieces.back() += ch;
+    }
+    for (auto& piece : pieces) {
+        std::vector<MethodCall> calls;
+        std::string why;
+        // the lambda of an updater reads the scene when it is called, not now
+        bool later = piece.find("add_updater(") != std::string::npos || piece.find("remove_updater(") != std::string::npos;
+        std::string text = later ? piece : live_values(piece, ctx, self ? self : &m, self_name);
+        // m.become(Line(ORIGIN, d.get_center())): the argument is a mobject made on the spot, not the name of an object
+        BuildCtx made = ctx;
+        const std::string tmp = "__become_tmp";
+        MobPtr built;
+        {
+            std::string t = trimmed(text);
+            if (t.rfind("become(", 0) == 0 && t.back() == ')') {
+                auto args = top_level_split(t.substr(7, t.size() - 8));
+                std::string first = args.empty() ? "" : trimmed(args[0]);
+                size_t paren = first.find('(');
+                if (paren != std::string::npos && paren > 0 && std::isupper((unsigned char)first[0]) && first.find('=') != 0) {
+                    built = built_from_expression(first, ctx);
+                    args[0] = tmp;
+                    std::string joined;
+                    for (size_t k = 0; k < args.size(); ++k) joined += (k ? ", " : "") + args[k];
+                    text = "become(" + joined + ")";
+                    auto outer = ctx.lookup;
+                    made.lookup = [outer, built, tmp](const std::string& id) -> MobPtr { return id == tmp ? built : outer ? outer(id) : nullptr; };
+                }
+            }
+        }
+        if (!method_chain_from_python(text, calls, &why)) throw std::runtime_error(piece + ": " + why);
+        for (auto& call : calls) {
+            auto* md = Registry::get().method(call.name);
+            if (!md) continue;
+            ParamReader r(md->params, call.params);
+            md->apply(m, r, built ? made : ctx);
+        }
+    }
+}
+
+// The body of a lambda that does several things, as the importer writes a function with state or with calls on other
+// objects: "(m.set(on=not m.on), other.set_stroke(opacity=(1 if m.on else 0)), m.set_color(RED) if m.on else None)".
+// Each item reads the scene as the items before left it.
+void apply_statements(VMobject& m, const std::string& body, BuildCtx& ctx, const std::string& self_name) {
+    auto trim = [](const std::string& t) {
+        size_t a = t.find_first_not_of(" \t\n"), b = t.find_last_not_of(" \t\n");
+        return a == std::string::npos ? std::string() : t.substr(a, b - a + 1);
+    };
+    auto top_word = [](const std::string& t, const std::string& word, size_t from) {  // outside brackets and strings
+        int depth = 0;
+        for (size_t i = from; i < t.size(); ++i) {
+            char ch = t[i];
+            if (ch == '"' || ch == '\'') { i = t.find(ch, i + 1); if (i == std::string::npos) break; continue; }
+            if (ch == '(' || ch == '[' || ch == '{') ++depth;
+            else if (ch == ')' || ch == ']' || ch == '}') --depth;
+            else if (depth == 0 && t.compare(i, word.size(), word) == 0) return i;
+        }
+        return std::string::npos;
+    };
+    std::string s = trim(body);
+    if (s.empty() || s == "None") return;
+    if (s[0] == '(') {  // a tuple, when the bracket that opens it closes at the end
+        int depth = 0;
+        size_t close = 0;
+        for (; close < s.size(); ++close) {
+            char ch = s[close];
+            if (ch == '"' || ch == '\'') { close = s.find(ch, close + 1); if (close == std::string::npos) break; continue; }
+            if (ch == '(' || ch == '[' || ch == '{') ++depth;
+            else if ((ch == ')' || ch == ']' || ch == '}') && --depth == 0) break;
+        }
+        if (close == s.size() - 1) {
+            for (auto& item : top_level_split(s.substr(1, s.size() - 2))) apply_statements(m, item, ctx, self_name);
+            return;
+        }
+    }
+    size_t iff = top_word(s, " if ", 0), els = iff == std::string::npos ? iff : top_word(s, " else ", iff);
+    if (els != std::string::npos) {  // call if condition else call
+        std::string cond = live_values(s.substr(iff + 4, els - iff - 4), ctx, &m, self_name);
+        double yes = 0;
+        if (!number_value(cond, yes)) throw std::runtime_error("cannot evaluate the condition " + trim(s.substr(iff + 4, els - iff - 4)));
+        apply_statements(m, yes != 0 ? s.substr(0, iff) : s.substr(els + 6), ctx, self_name);
+        return;
+    }
+    // target.method(...): the target is the lambda's argument or another object
+    size_t i = 0, dot = std::string::npos;
+    while (i < s.size()) {
+        if (ident_char(s[i])) { ++i; continue; }
+        if (s[i] == '[') { i = s.find(']', i); if (i == std::string::npos) break; ++i; continue; }
+        if (s[i] != '.') break;
+        size_t e = i + 1;
+        while (e < s.size() && ident_char(s[e])) ++e;
+        if (e < s.size() && s[e] == '(') { dot = i; break; }
+        i = e;
+    }
+    if (dot == std::string::npos || dot == 0) throw std::runtime_error("cannot read " + s + " (expected object.method(...))");
+    std::string target = s.substr(0, dot), chain = s.substr(dot + 1);
+    if (target == self_name) { apply_method_chain(m, chain, ctx, self_name); return; }
+    auto other = ctx.lookup ? ctx.lookup(target) : nullptr;
+    if (!other) throw std::runtime_error(target + " is a Python-only or missing object");
+    apply_method_chain(*other, chain, ctx, self_name, &m);
+}
+
+MobPtr build_object(const ObjectEntry& o, BuildCtx& ctx) {
+    auto& reg = Registry::get();
+    auto* def = reg.mobject(o.type);
+    if (!def || !def->native) throw std::runtime_error(o.type + " is not available in the C++ engine");
+    ParamReader r(def->params, o.params);
+    auto m = def->build(r, ctx);
+    if (!m) throw std::runtime_error(o.type + " could not be built");
+    for (auto& call : o.methods) {
+        auto* md = reg.method(call.name);
+        if (!md) throw std::runtime_error("method " + call.name + " is not available in the C++ engine");
+        ParamReader mr(md->params, call.params);
+        md->apply(*m, mr, ctx);
+    }
+    return m;
+}
+
+static std::string trimmed(const std::string& t) {
+    size_t a = t.find_first_not_of(" \t\n"), b = t.find_last_not_of(" \t\n");
+    return a == std::string::npos ? std::string() : t.substr(a, b - a + 1);
+}
+
+// "lambda m, dt: m.rotate(dt).next_to(dot, UP)" -> an updater
+// ---- VectorField.nudge (vector_field.py:215-283): a Runge-Kutta step of the field's function. The function is kept as text on the field
+// (VMobject::tex_string).
+static std::shared_ptr<Lambda> field_function(const VMobject& field) {
+    if (field.tex_string.empty() || (field.type_name != "ArrowVectorField" && field.type_name != "StreamLines" && field.type_name != "VectorField"))
+        throw std::runtime_error("nudge: " + field.type_name + " is not a vector field");
+    static thread_local std::map<std::string, std::shared_ptr<Lambda>> cache;
+    auto& slot = cache[field.tex_string];
+    if (!slot) slot = std::make_shared<Lambda>(field.tex_string);
+    return slot;
+}
+static void field_nudge(const VMobject& field, VMobject& mob, double dt, int substeps, bool pointwise) {
+    auto fn = field_function(field);
+    double step = dt / std::max(1, substeps);
+    auto runge_kutta = [&](const Vec3& p) {
+        Vec3 k1 = fn->map(p), k2 = fn->map(p + (k1 * 0.5) * step), k3 = fn->map(p + (k2 * 0.5) * step), k4 = fn->map(p + k3 * step);
+        return (k1 + k2 * 2.0 + k3 * 2.0 + k4) * (step / 6.0);
+    };
+    for (int i = 0; i < substeps; ++i) {
+        if (pointwise) mob.apply_function([&](const Vec3& p) { return p + runge_kutta(p); });
+        else mob.shift(runge_kutta(mob.get_center()));
+    }
+}
+
+static std::function<void(VMobject&, double)> updater_from_lambda(const std::string& lambda, const BuildCtx& ctx) {
+    std::string s = trimmed(lambda);
+    {   // field.get_nudge_updater(speed=1, pointwise=False): lambda mob, dt: field.nudge(mob, dt * speed, pointwise=pointwise)
+        size_t open = s.find('(');
+        std::string head = open == std::string::npos ? std::string() : trimmed(s.substr(0, open));
+        static const std::string tail = ".get_nudge_updater";
+        if (head.size() > tail.size() && head.compare(head.size() - tail.size(), tail.size(), tail) == 0 && s.back() == ')') {
+            std::string field_id = head.substr(0, head.size() - tail.size());
+            double speed = 1;
+            bool pointwise = false;
+            size_t index = 0;
+            for (auto& arg : top_level_split(s.substr(open + 1, s.size() - open - 2))) {
+                std::string a = trimmed(arg), key, value = a;
+                size_t eq = a.find('=');
+                if (eq != std::string::npos && a.find("==") == std::string::npos) { key = trimmed(a.substr(0, eq)); value = trimmed(a.substr(eq + 1)); }
+                else key = index == 0 ? "speed" : "pointwise";
+                ++index;
+                if (key == "speed") speed = eval_number_text(value);
+                else if (key == "pointwise") pointwise = value == "True";
+            }
+            BuildCtx c = ctx;
+            return [field_id, speed, pointwise, c](VMobject& m, double dt) {
+                auto field = c.lookup ? c.lookup(field_id) : nullptr;
+                if (!field) throw std::runtime_error("get_nudge_updater: there is no vector field named '" + field_id + "'");
+                field_nudge(*field, m, dt * speed, 1, pointwise);
+            };
+        }
+    }
+    size_t colon = s.find(':');
+    if (s.rfind("lambda", 0) != 0 || colon == std::string::npos) throw std::runtime_error("add_updater: expected a lambda, e.g. lambda m: m.next_to(dot, UP)");
+    std::vector<std::string> names;
+    std::string name;
+    for (char ch : s.substr(6, colon - 6) + ",") {
+        if (ch == ',') { if (!trimmed(name).empty()) names.push_back(trimmed(name)); name.clear(); } else name += ch;
+    }
+    std::string body = trimmed(s.substr(colon + 1));
+    BuildCtx c0 = ctx;
+    if (body.rfind("__animation_updater__(", 0) == 0 && body.back() == ')') {
+        // turn_animation_into_updater(animation, cycle, delay) / cycle_animation (mobject_update_utils.py:184-248): the importer
+        // wrote it as __animation_updater__(EXPR, cycle=BOOL, delay=NUM). The animation begins at the first frame.
+        auto args = top_level_split(body.substr(22, body.size() - 23));
+        std::string expr = args.empty() ? std::string() : trimmed(args[0]);
+        bool cycle = false;
+        double delay = 0;
+        for (size_t i = 1; i < args.size(); ++i) {
+            std::string a = trimmed(args[i]);
+            size_t eq = a.find('=');
+            if (eq == std::string::npos) continue;
+            std::string k = trimmed(a.substr(0, eq)), v = trimmed(a.substr(eq + 1));
+            if (k == "cycle") cycle = v == "True";
+            else if (k == "delay") delay = std::atof(v.c_str());
+        }
+        struct State { AnimPtr anim; bool done = false, busy = false; double total = 0; };
+        auto st = std::make_shared<State>();
+        return [expr, cycle, delay, st, c0](VMobject&, double dt) mutable {
+            if (st->done || st->busy) return;  // busy: the copies the animation updates do not have this updater in Manim (begin() came first)
+            struct Busy { bool& b; explicit Busy(bool& x) : b(x) { b = true; } ~Busy() { b = false; } } busy(st->busy);
+            if (!st->anim) {
+                AnimEntry e;
+                std::string why;
+                if (!animation_from_python(expr, e, &why)) throw std::runtime_error("turn_animation_into_updater: " + expr + ": " + why);
+                auto* def = Registry::get().animation(e.type);
+                if (!def || !def->native) throw std::runtime_error("turn_animation_into_updater: " + e.type + " is not available in the C++ engine");
+                ParamReader r(def->params, e.params);
+                st->anim = def->build(r, c0);
+                if (!st->anim) throw std::runtime_error("turn_animation_into_updater: the object of " + expr + " is missing or Python-only");
+                st->anim->suspend_mobject_updating = false;
+                if (c0.scene) st->anim->setup_scene(*c0.scene);
+                st->anim->begin();
+                st->total = -delay;
+            }
+            auto& a = *st->anim;
+            if (st->total >= 0) {
+                double run_time = a.run_time;
+                if (run_time <= 0) { a.interpolate(1); a.update_mobjects(dt); a.finish(); st->done = true; return; }
+                double ratio = st->total / run_time, alpha = 0;
+                if (cycle) alpha = ratio - std::floor(ratio);
+                else {
+                    alpha = std::clamp(ratio, 0.0, 1.0);
+                    if (alpha >= 1) { a.finish(); st->done = true; return; }
+                }
+                a.interpolate(alpha);
+                a.update_mobjects(dt);
+            }
+            st->total += dt;
+        };
+    }
+    if (names.empty() || body.empty() || (body.rfind(names[0] + ".", 0) != 0 && body[0] != '('))
+        throw std::runtime_error("the C++ engine understands updaters that call methods on their argument: lambda m: m.next_to(dot, UP)");
+    std::string self = names[0], dt_name;
+    if (names.size() > 1) {
+        // Manim passes dt only to an updater with a parameter named exactly `dt` (mobject.py:1077, 1222); any other second
+        // parameter is a TypeError unless it has a default value
+        std::string second = names[1], base = trimmed(second.substr(0, second.find('=')));
+        if (base == "dt") dt_name = base;
+        else if (second.find('=') == std::string::npos)
+            throw std::runtime_error("the updater takes 2 positional arguments but Manim calls it with 1: its second parameter must be named dt");
+    }
+    BuildCtx c = ctx;
+    return [body, self, dt_name, c](VMobject& m, double dt) mutable {
+        apply_statements(m, dt_name.empty() ? body : substitute_name(body, dt_name, num_text(dt)), c, self);
+    };
+}
+
+// ---- what always_redraw built before
+// A scene with updaters is played frame by frame up to t, for every frame that is rendered: the same function is asked with
+// the same values again and again (frame 100 builds what frames 0..99 built). Two memories, both of pure results:
+//  - the object entries a Python expression parses to (always the same for the same text);
+//  - the mobject built from an expression that reads nothing but its own text (redraw_is_pure): given back as a copy.
+// Emptied when the registry is rebuilt (other defaults), and when they get large.
+namespace {
+struct RedrawMemory {
+    std::mutex mu;
+    std::unordered_map<std::string, std::shared_ptr<const std::vector<ObjectEntry>>> parsed;
+    std::unordered_map<std::string, std::shared_ptr<const VMobject>> built;
+    size_t built_bytes = 0;
+};
+RedrawMemory& redraw_memory() { static RedrawMemory m; return m; }
+const size_t kRedrawBytes = 256u << 20, kRedrawParsed = 20000;
+}  // namespace
+
+void clear_redraw_memory() {
+    auto& mem = redraw_memory();
+    std::lock_guard<std::mutex> l(mem.mu);
+    mem.parsed.clear();
+    mem.built.clear();
+    mem.built_bytes = 0;
+}
+
+// Nothing in the text names an object of the scene, the scene itself, a file or a random number: what it builds depends on
+// the text alone (and on the frame's size, which is in the key).
+static bool redraw_is_pure(const std::string& expr, BuildCtx& ctx) {
+    for (const char* word : {"random", "SVGMobject", "ImageMobject", "Code(", "open("})
+        if (expr.find(word) != std::string::npos) return false;
+    for (size_t i = 0; i < expr.size();) {
+        unsigned char ch = (unsigned char)expr[i];
+        if (!(std::isalpha(ch) || ch == '_')) { ++i; continue; }
+        size_t b = i;
+        while (i < expr.size() && (std::isalnum((unsigned char)expr[i]) || expr[i] == '_')) ++i;
+        if (b > 0 && (expr[b - 1] == '.' || std::isdigit((unsigned char)expr[b - 1]))) continue;  // an attribute, 1e5
+        std::string name = expr.substr(b, i - b);
+        if (name == "self" || name == "config") return false;
+        if (ctx.lookup && ctx.lookup(name)) return false;
+    }
+    return true;
+}
+
+// Nothing in the family that belongs to one evaluation (an updater holds that evaluation's context).
+static bool redraw_can_be_kept(const VMobject& m, size_t& bytes) {
+    if (!m.updaters.empty() || m.time_updater || m.target || m.saved_state || m.view_of || !m.hidden_parts.empty()) return false;
+    bytes += sizeof(VMobject) + m.points.size() * sizeof(Vec3) + 256;
+    for (auto& s : m.submobjects) if (!redraw_can_be_kept(*s, bytes)) return false;
+    return true;
+}
+
+// always_redraw(lambda: Line(dot.get_center(), ORIGIN)): what the function returns now
+static MobPtr redrawn(const std::string& lambda, BuildCtx& ctx) {
+    std::string s = trimmed(lambda);
+    size_t colon = s.find(':');
+    if (s.rfind("lambda", 0) != 0 || colon == std::string::npos) throw std::runtime_error("always_redraw: expected lambda: Class(...)");
+    try {
+        std::string lv = live_values(trimmed(s.substr(colon + 1)), ctx, nullptr, "");
+        MobPtr r;
+        auto& mem = redraw_memory();
+        std::string key;
+        if (redraw_is_pure(lv, ctx)) {
+            const FrameConfig& fc = frame_config();
+            char tail[160];
+            std::snprintf(tail, sizeof tail, "\x1f%.17g %.17g %.17g %.17g %.17g %.17g", fc.width, fc.height, fc.background[0], fc.background[1], fc.background[2], ctx.fps);
+            key = lv + tail;
+            std::shared_ptr<const VMobject> hit;
+            {
+                std::lock_guard<std::mutex> l(mem.mu);
+                auto it = mem.built.find(key);
+                if (it != mem.built.end()) hit = it->second;
+            }
+            if (hit) r = hit->copy();
+        }
+        if (!r) {
+            size_t warned = ctx.warnings ? ctx.warnings->size() : 0, bytes = 0;
+            r = built_from_expression(lv, ctx);
+            // (a build that had something to say is asked again next time, so that it says it again)
+            if (!key.empty() && r && (!ctx.warnings || ctx.warnings->size() == warned) && redraw_can_be_kept(*r, bytes)) {
+                std::shared_ptr<const VMobject> keep = r->copy();
+                std::lock_guard<std::mutex> l(mem.mu);
+                if (mem.built_bytes + bytes + key.size() > kRedrawBytes) { mem.built.clear(); mem.built_bytes = 0; }
+                if (mem.built.emplace(key, keep).second) mem.built_bytes += bytes + key.size();
+            }
+        }
+        return r;
+    }
+    catch (std::exception& e) { throw std::runtime_error(std::string("always_redraw: ") + e.what()); }
+}
+
+// The mobject a Python expression makes (the values it reads from the scene are already in it).
+static MobPtr built_from_expression(const std::string& expr, BuildCtx& ctx) {
+    std::shared_ptr<const std::vector<ObjectEntry>> known;
+    auto& mem = redraw_memory();
+    {
+        std::lock_guard<std::mutex> l(mem.mu);
+        auto it = mem.parsed.find(expr);
+        if (it != mem.parsed.end()) known = it->second;
+    }
+    if (!known) {
+        auto fresh = std::make_shared<std::vector<ObjectEntry>>();
+        std::string why;
+        if (!objects_from_python(expr, *fresh, &why) || fresh->empty())
+            throw std::runtime_error("cannot read " + (why.empty() ? (expr.size() > 120 ? expr.substr(0, 120) + "..." : expr) : why));
+        known = fresh;
+        std::lock_guard<std::mutex> l(mem.mu);
+        if (mem.parsed.size() >= kRedrawParsed) mem.parsed.clear();
+        mem.parsed.emplace(expr, known);
+    }
+    const std::vector<ObjectEntry>& entries = *known;
+    if (entries.size() == 1) return build_object(entries[0], ctx);
+    // VGroup(Line(...), Text(...).next_to(Line(...), DOWN)): the inner ones first, known by their name while this is built
+    std::map<std::string, MobPtr> inner;
+    BuildCtx c = ctx;
+    auto outer = ctx.lookup;
+    c.lookup = [&inner, outer](const std::string& id) -> MobPtr {
+        auto it = inner.find(id);
+        if (it != inner.end()) return it->second;
+        if (id.find_first_of("[.") != std::string::npos) {
+            std::string base = id.substr(0, id.find_first_of("[."));
+            if (inner.count(base)) return object_part([&inner](const std::string& n) -> MobPtr { auto f = inner.find(n); return f == inner.end() ? nullptr : f->second; }, id);
+        }
+        return outer ? outer(id) : nullptr;
+    };
+    MobPtr last;
+    for (auto& e : entries) {
+        last = build_object(e, c);
+        inner[e.id] = last;
+    }
+    return last;
+}
+
+// np-style list of numbers: [1, 2, 3], (0, 5, 1), range(-4, 5), range(0, 10, 2)
+static std::vector<double> numbers_or_range(const std::string& text) {
+    std::string t = trimmed(text);
+    if (t.rfind("range(", 0) == 0) {
+        auto a = numbers_in(t.substr(5));
+        double lo = 0, hi = 0, st = 1;
+        if (a.size() == 1) hi = a[0];
+        else if (a.size() >= 2) { lo = a[0]; hi = a[1]; if (a.size() >= 3) st = a[2]; }
+        std::vector<double> out;
+        if (st != 0) for (double x = lo; st > 0 ? x < hi : x > hi; x += st) out.push_back(x);
+        return out;
+    }
+    return numbers_in(t);
+}
+
+// NumberLine.add_labels({x: label}): a string becomes Tex, a number MathTex(str(n)), anything else is an expression
+static void number_line_add_labels(VMobject& line, const std::string& dict_text, BuildCtx& ctx, const Vec3* direction, double buff, double font_size) {
+    NumberLineOptions o = number_line_options(line);
+    Vec3 dir = direction ? *direction : o.label_direction;
+    if (buff < 0) buff = o.line_to_number_buff;
+    if (font_size <= 0) font_size = o.font_size;
+    std::vector<std::pair<double, std::string>> items;
+    for (auto& [k, val] : dict_of(dict_text)) items.push_back({eval_number_text(k), val});
+    std::stable_sort(items.begin(), items.end(), [](auto& a, auto& b) { return a.first < b.first; });
+    auto labels = VGroup();
+    labels->attrs["is_labels"] = 1;
+    for (auto& [x, val] : items) {
+        std::string t = trimmed(val);
+        char* end = nullptr;
+        std::strtod(t.c_str(), &end);
+        MobPtr label;
+        if (!t.empty() && end && *end == 0) label = MathTex({t}, font_size);
+        else if (t.find('(') != std::string::npos) label = built_from_expression(t, ctx);
+        else if (ctx.lookup && (label = ctx.lookup(t))) {}
+        else label = Tex({t}, font_size);
+        Vec3 point = number_to_point(line, x);
+        label->shift(point - label->get_critical_point(dir * -1.0) + dir * buff);  // next_to(point, direction, buff)
+        labels->add(label);
+    }
+    line.add(labels);
+}
+
+// ---- MovingCamera.auto_zoom (moving_camera.py:187-290)
+struct AutoZoom { double x = 0, y = 0, size = 1, margin = 0; bool by_width = true; };
+// the objects: Mobject.__iter__ gives the mobject itself (when it has points) and then its submobjects
+static std::vector<MobPtr> auto_zoom_list(const ParamReader& p, BuildCtx& c) {
+    std::vector<MobPtr> ms;
+    for (auto& id : p.strings("mobjects")) if (auto m = c.lookup(id)) ms.push_back(m);
+    if (ms.empty()) if (auto g = c.lookup(p.s("mobjects"))) {
+        if (!g->points.empty()) ms.push_back(g);
+        for (auto& m : g->submobjects) ms.push_back(m);
+    }
+    return ms;
+}
+static AutoZoom auto_zoom_target(const VMobject& frame, const std::vector<MobPtr>& ms, bool only_in_frame, double margin) {
+    double x0 = 0, x1 = 1, y0 = 0, y1 = 1;
+    bool found = false;
+    Vec3 fc = frame.get_center();
+    double fw = frame.width(), fh = frame.height();
+    for (auto& m : ms) {
+        if (m.get() == &frame) continue;
+        double l = m->get_critical_point(LEFT).x, r = m->get_critical_point(RIGHT).x;
+        double u = m->get_critical_point(UP).y, d = m->get_critical_point(DOWN).y;
+        // Camera.is_in_frame
+        if (only_in_frame && (r < fc.x - fw / 2 || d > fc.y + fh / 2 || l > fc.x + fw / 2 || u < fc.y - fh / 2)) continue;
+        if (!found) { x0 = l; x1 = r; y0 = d; y1 = u; found = true; }
+        else { x0 = std::min(x0, l); x1 = std::max(x1, r); y0 = std::min(y0, d); y1 = std::max(y1, u); }
+    }
+    if (!found) throw std::runtime_error("Could not determine bounding box of the mobjects given to 'auto_zoom'.");
+    AutoZoom z;
+    double w = std::abs(x0 - x1), h = std::abs(y1 - y0);
+    z.x = (x0 + x1) / 2; z.y = (y0 + y1) / 2; z.margin = margin;
+    z.by_width = w / fw > h / fh;
+    z.size = z.by_width ? w : h;
+    return z;
+}
+static void auto_zoom_apply(VMobject& t, const AutoZoom& z) {
+    Vec3 at = t.get_center();
+    t.shift(Vec3{z.x - at.x, z.y - at.y, 0});
+    rescale_to_fit(t, z.size + z.margin, z.by_width ? 0 : 1, false);
+}
+
+static std::vector<MethodDef> native_methods() {
+    std::vector<MethodDef> v;
+    auto other = [](BuildCtx& c, const ParamReader& p, const char* n) { return c.lookup(p.s(n)); };
+
+    // ---- moving
+    {
+        auto more = P("more_vectors", PK::StringList, json::array(), "shift(*vectors): the further vectors, added to the first");
+        more.positional = more.variadic = more.raw = true;
+        v.push_back(Mth("shift", {pos(Pv("vector", V(RIGHT))), more}, [](VMobject& t, auto& p, BuildCtx& c) {
+            Vec3 total = p.vec("vector");
+            for (auto& item : p.strings("more_vectors")) {  // shift(UP, RIGHT) moves by UP + RIGHT
+                json j;
+                if (!python_value(live_values(item, c, &t, ""), true, j) || !j.is_array() || j.size() < 3) throw std::runtime_error("shift: cannot read the vector " + item);
+                total = total + Vec3(j[0].get<double>(), j[1].get<double>(), j[2].get<double>());
+            }
+            t.shift(total);
+        }));
+    }
+    {
+        auto pt = Pmp("point"); pt.required = false;  // the editor's name; Manim's is point_or_mobject
+        auto pom = Pmp("point_or_mobject"); pom.required = false; pom.positional = false;
+        v.push_back(Mth("move_to", {pos(pt), Pv("aligned_edge", V(ORIGIN)), Pv("coor_mask", V(Vec3{1, 1, 1}))},
+                        [](VMobject& t, auto& p, BuildCtx& c) {  // a point, or another mobject (its centre or that edge)
+                            Vec3 edge = p.vec("aligned_edge", ORIGIN), mask = p.vec("coor_mask", Vec3{1, 1, 1}), at = ORIGIN;
+                            const char* name = !p.is_set("point") && p.is_set("point_or_mobject") ? "point_or_mobject" : "point";
+                            auto& r = p.raw(name);
+                            if (r.is_string()) {
+                                auto m = c.lookup(r.template get<std::string>());
+                                if (!m) return;
+                                at = m->get_critical_point(edge);
+                            } else if (r.is_array()) at = p.vec(name);
+                            Vec3 d = at - t.get_critical_point(edge);
+                            t.shift({d.x * mask.x, d.y * mask.y, d.z * mask.z});
+                        }));
+        v.back().params.push_back(pom);
+    }
+    {
+        auto sub = Pm("submobject_to_align", false); sub.required = false;
+        v.push_back(Mth("next_to", {pos(Pmp("mobject_or_point")), pos(Pv("direction", V(RIGHT))), pos(Pf("buff", 0.25, 0, 2)),
+                                    Pv("aligned_edge", V(ORIGIN)), sub, Pi("index_of_submobject_to_align", nullptr, -50, 50),
+                                    Pv("coor_mask", V(Vec3{1, 1, 1}))},
+                        [other](VMobject& t, auto& p, BuildCtx& c) {
+                            Vec3 dir = p.vec("direction"), edge = p.vec("aligned_edge", ORIGIN), mask = p.vec("coor_mask", Vec3{1, 1, 1}), target;
+                            bool has_index = p.is_set("index_of_submobject_to_align");
+                            int index = p.i("index_of_submobject_to_align", 0);
+                            auto sub_at = [&](VMobject& m) -> VMobject* {  // mob[index]
+                                int n = (int)m.submobjects.size();
+                                if (index < -n || index >= n) throw std::runtime_error("next_to: index_of_submobject_to_align is out of range");
+                                return m.submobjects[index < 0 ? index + n : index].get();
+                            };
+                            if (p.raw("mobject_or_point").is_array()) target = p.vec("mobject_or_point");
+                            else if (auto o = other(c, p, "mobject_or_point")) target = (has_index ? sub_at(*o) : o.get())->get_critical_point(edge + dir);
+                            else return;
+                            VMobject* aligner = &t;
+                            if (auto s = p.is_set("submobject_to_align") ? other(c, p, "submobject_to_align") : nullptr) aligner = s.get();
+                            else if (has_index) aligner = sub_at(t);
+                            Vec3 d = target - aligner->get_critical_point(edge - dir) + dir * p.f("buff");
+                            t.shift({d.x * mask.x, d.y * mask.y, d.z * mask.z});
+                        }));
+    }
+    v.push_back(Mth("to_edge", {pos(Pv("edge", V(LEFT))), pos(Pf("buff", 0.5, 0, 2))},
+                    [](VMobject& t, auto& p, auto&) { t.to_edge(p.vec("edge"), p.f("buff")); }));
+    v.push_back(Mth("to_corner", {pos(Pv("corner", V(DL))), pos(Pf("buff", 0.5, 0, 2))},
+                    [](VMobject& t, auto& p, auto&) { t.to_edge(p.vec("corner"), p.f("buff")); },
+                    "mobject.to_corner(corner, buff) - move to a corner of the frame."));
+    v.push_back(Mth("align_to", {pos(Pmp("mobject_or_point")), pos(Pv("direction", V(ORIGIN)))},
+                    [other](VMobject& t, auto& p, BuildCtx& c) {
+                        Vec3 dir = p.vec("direction"), target;
+                        if (p.raw("mobject_or_point").is_array()) target = p.vec("mobject_or_point");
+                        else if (auto o = other(c, p, "mobject_or_point")) target = o->get_critical_point(dir);
+                        else return;
+                        for (int dim = 0; dim < 3; ++dim)
+                            if (coord(dir, dim) != 0) set_coord(t, coord(target, dim), dim, dir);
+                    },
+                    "mobject.align_to(other, direction) - line up one side (UP = top edges, LEFT = left edges...)."));
+    v.push_back(Mth("center", {}, [](VMobject& t, auto&, auto&) { t.move_to(ORIGIN); }, "mobject.center() - move to the origin."));
+    for (int dim = 0; dim < 2; ++dim) {
+        std::string axis = dim == 0 ? "x" : "y";
+        v.push_back(Mth("set_" + axis, {pos(Pf(axis, 0.0, -8, 8)), Pv("direction", V(ORIGIN))},
+                        [dim, axis](VMobject& t, auto& p, auto&) { set_coord(t, p.f(axis), dim, p.vec("direction", ORIGIN)); },
+                        "mobject.set_" + axis + "(value) - set the " + axis + " coordinate of the centre."));
+    }
+
+    // ---- size and orientation
+    v.push_back(Mth("scale", {pos(Pf("scale_factor", 2.0, 0, 5)), pos(P("scale_stroke", PK::Bool, false, "scale the stroke widths too")), Pv("about_point", nullptr),
+                              Pv("about_edge", V(ORIGIN)), P("scale_tips", PK::Bool, false, "Arrow.scale: also scale the tips")},
+                    [](VMobject& t, auto& p, auto&) {
+                        if (p.b("scale_stroke"))  // VMobject.scale(scale_stroke=True): every member's widths times |factor|, before the scaling
+                            for (auto* m : t.family()) { m->stroke_width *= std::abs(p.f("scale_factor")); m->background_stroke_width *= std::abs(p.f("scale_factor")); }
+                        if (t.attrs.count("arrow")) {  // Arrow.scale keeps the tips and re-limits the stroke width
+                            Vec3 at = p.is_set("about_point") ? p.vec("about_point") : ORIGIN;
+                            arrow_scale(t, p.f("scale_factor"), p.is_set("about_point") ? &at : nullptr, p.vec("about_edge", ORIGIN), p.b("scale_tips"));
+                        } else t.scale(p.f("scale_factor"), about(t, p));
+                    }));
+    v.push_back(Mth("rotate", {pos(Pa("angle", PI / 2)), Pv("axis", V(OUT)), Pv("about_point", nullptr), Pv("about_edge", nullptr)},
+                    [](VMobject& t, auto& p, auto&) { t.rotate(p.f("angle"), p.vec("axis", OUT), about(t, p)); }));
+    v.push_back(Mth("rotate_about_origin", {pos(Pa("angle", PI / 2)), Pv("axis", V(OUT))},
+                    [](VMobject& t, auto& p, auto&) { t.rotate(p.f("angle"), p.vec("axis", OUT), ORIGIN); }));
+    v.push_back(Mth("flip", {pos(Pv("axis", V(UP))), Pv("about_point", nullptr), Pv("about_edge", nullptr)},
+                    [](VMobject& t, auto& p, auto&) { t.rotate(PI, p.vec("axis"), about(t, p)); }));
+    v.push_back(Mth("stretch", {pos(Pf("factor", 2.0, 0, 5)), pos(Pi("dim", 0, 0, 2)), Pv("about_point", nullptr), Pv("about_edge", nullptr)},
+                    [](VMobject& t, auto& p, auto&) {
+                        if (!p.is_set("about_point") && !p.is_set("about_edge")) { t.stretch(p.f("factor"), p.i("dim")); return; }
+                        Vec3 q = about(t, p);  // apply_points_function_about_point: the coordinate grows away from the point
+                        int dim = p.i("dim");
+                        double f = p.f("factor");
+                        t.apply_points([&](const Vec3& pt) {
+                            Vec3 r = pt;
+                            double& c = dim == 0 ? r.x : dim == 1 ? r.y : r.z;
+                            c = coord(q, dim) + f * (c - coord(q, dim));
+                            return r;
+                        });
+                    }));
+    struct Fit { const char* name; const char* param; int dim; bool stretch; };
+    for (Fit f : {Fit{"scale_to_fit_width", "width", 0, false}, Fit{"scale_to_fit_height", "height", 1, false},
+                  Fit{"stretch_to_fit_width", "width", 0, true}, Fit{"stretch_to_fit_height", "height", 1, true}}) {
+        std::string pn = f.param;
+        v.push_back(Mth(f.name, {pos(Pf(pn, 2.0, 0.01, 14)), Pv("about_edge", nullptr), Pv("about_point", nullptr)},
+                        [f, pn](VMobject& t, auto& p, auto&) { rescale_to_fit(t, p.f(pn), f.dim, f.stretch, p); }));
+    }
+    // Mobject.__getattr__: set_width(5) is `mob.width = 5`, whose setter is scale_to_fit_width
+    for (Fit f : {Fit{"set_width", "width", 0, false}, Fit{"set_height", "height", 1, false}, Fit{"set_depth", "depth", 2, false}}) {
+        std::string pn = f.param;
+        v.push_back(Mth(f.name, {pos(Pf(pn, 2.0, 0.01, 14))}, [f, pn](VMobject& t, auto& p, auto&) { rescale_to_fit(t, p.f(pn), f.dim, false); },
+                        std::string("mobject.") + f.name + "(value): the same as scale_to_fit_" + pn + "(value)."));
+    }
+    v.push_back(Mth("scale_to_fit_depth", {pos(Pf("depth", 2.0, 0.01, 14)), Pv("about_edge", nullptr), Pv("about_point", nullptr)},
+                    [](VMobject& t, auto& p, auto&) { rescale_to_fit(t, p.f("depth"), 2, false, p); }));
+    v.push_back(Mth("stretch_to_fit_depth", {pos(Pf("depth", 2.0, 0.01, 14)), Pv("about_edge", nullptr), Pv("about_point", nullptr)},
+                    [](VMobject& t, auto& p, auto&) { rescale_to_fit(t, p.f("depth"), 2, true, p); }));
+    v.push_back(Mth("set", {Pf("width", nullptr, 0.01, 30), Pf("height", nullptr, 0.01, 30), Pf("font_size", nullptr, 0.01, 1000),
+                            P("extra_kwargs", PK::Python, "", "other attributes (numbers, True / False): what mob.name = value does")},
+                    [](VMobject& t, auto& p, auto&) {  // the width / height setters: scale_to_fit_...
+                        if (p.is_set("width")) rescale_to_fit(t, p.f("width"), 0, false);
+                        if (p.is_set("height")) rescale_to_fit(t, p.f("height"), 1, false);
+                        if (p.is_set("font_size")) {
+                            // DecimalNumber.font_size setter: scale(font_val / self.font_size), font_size = height / initial_height * _font_size
+                            // Text / MarkupText: height / initial_height / 0.05 * 2.4 * _font_size / 48; MathTex / Tex: height / initial_height / (1 / 960)
+                            const bool text = t.attrs.count("text_initial_height") != 0, tex = t.attrs.count("tex_initial_height") != 0;
+                            if (!text && !tex && (!t.attrs.count("initial_height") || !t.attrs.count("number")))
+                                throw std::runtime_error("set(font_size=...) needs a DecimalNumber, Integer, Text, MarkupText, MathTex or Tex");
+                            if (p.f("font_size") <= 0) throw std::runtime_error("font_size must be greater than 0.");
+                            double ih = text ? t.attrs["text_initial_height"] : tex ? t.attrs["tex_initial_height"] : t.attrs["initial_height"], h = t.height();
+                            double unit = text ? t.attrs["text_font_size"] : tex ? 960.0 : t.attrs["font_size"];
+                            if (h > 0 && ih > 0) t.scale(p.f("font_size") / (h / ih * unit));
+                        }
+                        for (auto& item : top_level_split(p.s("extra_kwargs"))) {  // state a script keeps on the mobject
+                            size_t eq = item.find('=');
+                            double value = 0;
+                            if (eq == std::string::npos) continue;
+                            std::string name = item.substr(0, eq);
+                            name.erase(0, name.find_first_not_of(" \t\n"));
+                            name.erase(name.find_last_not_of(" \t\n") + 1);
+                            std::string text = item.substr(eq + 1);
+                            text.erase(0, text.find_first_not_of(" \t\n"));
+                            text.erase(text.find_last_not_of(" \t\n") + 1);
+                            // attributes that are real state of the mobject (setattr runs the property setters)
+                            if (name == "fill_color" || name == "stroke_color" || name == "color") {
+                                std::string c = text;
+                                if (c.size() > 1 && (c[0] == '"' || c[0] == '\'')) c = c.substr(1, c.size() - 2);
+                                Color col = parse_color(c);
+                                for (auto* x : t.family()) {
+                                    if (name != "stroke_color") { x->fill_color = col; x->fill_gradient.clear(); }
+                                    if (name != "fill_color") { x->stroke_color = col; x->stroke_gradient.clear(); }
+                                }
+                                continue;
+                            }
+                            if (number_value(text, value) && (name == "z_index" || name == "stroke_width" || name == "fill_opacity" || name == "stroke_opacity")) {
+                                for (auto* x : t.family()) {
+                                    if (name == "z_index") x->z_index = value;
+                                    else if (name == "stroke_width") x->stroke_width = value;
+                                    else if (name == "fill_opacity") x->fill_opacity = value;
+                                    else x->stroke_opacity = value;
+                                }
+                                continue;
+                            }
+                            if (!number_value(text, value)) throw std::runtime_error("set(" + name + "=...): only numbers and True / False are kept");
+                            t.attrs["@" + name] = value;
+                        }
+                    }, "mobject.set(width=...) or (height=...): scales it to that size. Any other name is kept as an attribute."));
+    // Mobject.replace(mobject, dim_to_match=0, stretch=False): scale (or stretch both sizes) to the other, then move to its centre
+    auto replace_with = [](VMobject& t, const VMobject& o, int dim, bool stretch) {
+        if (stretch) {
+            rescale_to_fit(t, length_over_dim(o, 0), 0, true);
+            rescale_to_fit(t, length_over_dim(o, 1), 1, true);
+        } else {
+            rescale_to_fit(t, length_over_dim(o, dim), dim, false);
+        }
+        t.shift(o.get_center() - t.get_center());
+    };
+    v.push_back(Mth("replace", {pos(Pm("mobject")), pos(Pi("dim_to_match", 0, 0, 2)), pos(P("stretch", PK::Bool, false))},
+                    [other, replace_with](VMobject& t, auto& p, BuildCtx& c) {
+                        auto o = other(c, p, "mobject");
+                        if (o) replace_with(t, *o, p.i("dim_to_match"), p.b("stretch"));
+                    },
+                    "mobject.replace(other): scale to the size of the other object (stretch=True: both sizes) and move to its centre."));
+    v.push_back(Mth("surround", {pos(Pm("mobject")), Pi("dim_to_match", 0, 0, 1), P("stretch", PK::Bool, false),
+                                 Pf("buff", 0.25, 0, 2), Pf("buffer_factor", 1.2, 0, 5, "Circle.surround: scales the circle by this factor")},
+                    [other, replace_with](VMobject& t, auto& p, BuildCtx& c) {
+                        auto o = other(c, p, "mobject");
+                        if (!o) return;
+                        int dim = p.i("dim_to_match");
+                        replace_with(t, *o, dim, p.b("stretch"));
+                        static const std::set<std::string> circles = {"Circle", "Dot", "AnnotationDot", "LabeledDot", "Ellipse", "Annulus"};
+                        if (circles.count(t.type_name)) {  // Circle.surround: width = hypot(width, height), then buffer_factor
+                            rescale_to_fit(t, std::hypot(o->width(), o->height()), 0, false);
+                            t.scale(p.f("buffer_factor", 1.2));
+                            return;
+                        }
+                        double len = length_over_dim(*o, dim);
+                        if (len > 1e-12) t.scale((len + p.f("buff")) / len);
+                    },
+                    "mobject.surround(other) - resize and move so that it encloses the other object."));
+
+    // ---- matching another object
+    struct Match { const char* name; int what; };  // 0 width, 1 height, 2 x, 3 y, 4 color, 5 style, 6 depth, 7 z
+    for (Match mt : {Match{"match_width", 0}, Match{"match_height", 1}, Match{"match_depth", 6}, Match{"match_x", 2}, Match{"match_y", 3},
+                     Match{"match_z", 7}, Match{"match_color", 4}, Match{"match_style", 5}}) {
+        std::vector<ParamDef> ps = {pos(Pm(mt.what == 5 ? "vmobject" : "mobject"))};
+        if (mt.what == 0 || mt.what == 1 || mt.what == 6)  // match_dim_size(**kwargs) -> rescale_to_fit(stretch, about_point, about_edge)
+            for (auto& d : {P("stretch", PK::Bool, false), Pv("about_point", nullptr), Pv("about_edge", nullptr)}) ps.push_back(d);
+        if (mt.what == 2 || mt.what == 3 || mt.what == 7) ps.push_back(pos(Pv("direction", V(ORIGIN))));
+        v.push_back(Mth(mt.name, ps,
+                        [other, mt](VMobject& t, auto& p, BuildCtx& c) {
+                            auto o = other(c, p, mt.what == 5 ? "vmobject" : "mobject");
+                            if (!o) return;
+                            switch (mt.what) {
+                                case 0: rescale_to_fit(t, length_over_dim(*o, 0), 0, p.b("stretch"), p); break;
+                                case 1: rescale_to_fit(t, length_over_dim(*o, 1), 1, p.b("stretch"), p); break;
+                                case 6: rescale_to_fit(t, length_over_dim(*o, 2), 2, p.b("stretch"), p); break;
+                                case 2: case 3: case 7: {  // match_coord(mobject, dim, direction): set_coord(mobject.get_coord(dim, direction), dim, direction)
+                                    int dim = mt.what == 2 ? 0 : mt.what == 3 ? 1 : 2;
+                                    Vec3 dir = p.vec("direction", ORIGIN);
+                                    set_coord(t, coord(o->get_critical_point(dir), dim), dim, dir);
+                                    break;
+                                }
+                                case 4: t.set_color(o->get_color()); break;
+                                case 5: t.match_style_family(*o); break;
+                            }
+                        }));
+    }
+    v.push_back(Mth("match_coord", {pos(Pm("mobject")), pos(Pi("dim", 0, 0, 2)), pos(Pv("direction", V(ORIGIN)))},
+                    [other](VMobject& t, auto& p, BuildCtx& c) {
+                        auto o = other(c, p, "mobject");
+                        if (!o) return;
+                        int dim = p.i("dim");
+                        Vec3 dir = p.vec("direction", ORIGIN);
+                        set_coord(t, coord(o->get_critical_point(dir), dim), dim, dir);
+                    }, "mobject.match_coord(other, dim, direction)"));
+    v.push_back(Mth("match_dim_size", {pos(Pm("mobject")), pos(Pi("dim", 0, 0, 2)), P("stretch", PK::Bool, false), Pv("about_point", nullptr), Pv("about_edge", nullptr)},
+                    [other](VMobject& t, auto& p, BuildCtx& c) {
+                        auto o = other(c, p, "mobject");
+                        if (o) rescale_to_fit(t, length_over_dim(*o, p.i("dim")), p.i("dim"), p.b("stretch"), p);
+                    }, "mobject.match_dim_size(other, dim, stretch=False)"));
+    v.push_back(Mth("match_points", {pos(Pm("mobject")), P("copy_submobjects", PK::Bool, true)},
+                    [other](VMobject& t, auto& p, BuildCtx& c) {  // the families are zipped: only the points are copied
+                        auto o = other(c, p, "mobject");
+                        if (!o) return;
+                        auto a = t.family();
+                        auto b = static_cast<const VMobject&>(*o).family();
+                        for (size_t k = 0; k < a.size() && k < b.size(); ++k) a[k]->points = b[k]->points;
+                    }, "mobject.match_points(other): the points of every family member become those of the other's."));
+
+    // ---- style
+    v.push_back(Mth("save_state", {}, [](VMobject& t, auto&, auto&) { t.saved_state = nullptr; t.saved_state = t.copy(); },
+                    "mobject.save_state() - remember the object as it is now, for Restore."));
+    v.push_back(Mth("restore", {}, [](VMobject& t, auto&, auto&) {
+        if (!t.saved_state) throw std::runtime_error("restore() without save_state()");
+        auto saved = t.saved_state;
+        t.become(*saved);
+        t.saved_state = saved;
+    }, "mobject.restore() - back to the saved state."));
+    {   // ---- PMobject / Mobject1D methods (point_cloud_mobject.py:88-277, 337)
+        auto need_cloud = [](VMobject& t, const char* what) { if (!t.point_cloud) throw std::runtime_error(std::string(what) + " is a method of a point cloud (PMobject)"); };
+        auto fill_colors = [](VMobject& m) { if (m.point_colors.size() != m.points.size()) m.point_colors.assign(m.points.size(), m.stroke_color); };
+        auto members = [](VMobject& t) { std::vector<VMobject*> out; for (auto* m : t.family_with_points()) if (m->point_cloud) out.push_back(m); return out; };
+        v.push_back(Mth("add_points", {pos(P("points", PK::PointList, json::array())), P("color", PK::Color, nullptr), Pf("alpha", 1.0, 0, 1)},
+                        [need_cloud, fill_colors](VMobject& t, auto& p, auto&) {
+            need_cloud(t, "add_points");
+            auto pts = p.points("points");
+            fill_colors(t);
+            Color c = p.is_set("color") ? p.color("color") : t.stroke_color;
+            c.a = p.f("alpha", 1.0);
+            for (auto& q : pts) { t.points.push_back(q); t.point_colors.push_back(c); }
+        }, "pmobject.add_points(points, color=None, alpha=1)."));
+        v.push_back(Mth("set_stroke_width", {pos(Pf("width", 4.0, 0, 20)), P("family", PK::Bool, true)}, [members](VMobject& t, auto& p, auto&) {
+            if (!t.point_cloud) { for (auto* m : t.family()) m->stroke_width = p.f("width", 4.0); return; }  // (only a point cloud has this method in Manim)
+            if (p.b("family", true)) for (auto* m : members(t)) m->stroke_width = p.f("width", 4.0);
+            else t.stroke_width = p.f("width", 4.0);
+        }, "pmobject.set_stroke_width(width): the size in pixels of every point."));
+        v.push_back(Mth("thin_out", {pos(Pi("factor", 5, 1, 1000))}, [need_cloud, fill_colors, members](VMobject& t, auto& p, auto&) {
+            need_cloud(t, "thin_out");
+            int factor = p.i("factor", 5);
+            if (factor == 0) throw std::runtime_error("arange: step must not be zero");
+            for (auto* m : members(t)) {  // arr[np.arange(0, n, factor)], for the points and the colours
+                fill_colors(*m);
+                std::vector<Vec3> pts; std::vector<Color> cols;
+                for (size_t i = 0; i < m->points.size(); i += (size_t)std::abs(factor)) { pts.push_back(m->points[i]); cols.push_back(m->point_colors[i]); }
+                m->points = pts; m->point_colors = cols;
+            }
+        }, "pmobject.thin_out(factor=5): keeps every factor-th point."));
+        auto fn_value = [](const Lambda& f, const Vec3& q) { return f.call({ExprValue{q, true, false}}); };
+        v.push_back(Mth("sort_points", {pos(P("function", PK::Python, "lambda p: p[0]"))}, [need_cloud, fill_colors, members, fn_value](VMobject& t, auto& p, auto&) {
+            need_cloud(t, "sort_points");
+            Lambda f(p.s("function", "lambda p: p[0]"));
+            for (auto* m : members(t)) {
+                fill_colors(*m);
+                std::vector<size_t> idx(m->points.size());
+                std::vector<double> key(m->points.size());
+                for (size_t i = 0; i < idx.size(); ++i) { idx[i] = i; key[i] = fn_value(f, m->points[i]).num(); }
+                std::stable_sort(idx.begin(), idx.end(), [&](size_t a, size_t b) { return key[a] < key[b]; });
+                std::vector<Vec3> pts; std::vector<Color> cols;
+                for (size_t i : idx) { pts.push_back(m->points[i]); cols.push_back(m->point_colors[i]); }
+                m->points = pts; m->point_colors = cols;
+            }
+        }, "pmobject.sort_points(function=lambda p: p[0]): the points sorted by the function."));
+        v.push_back(Mth("filter_out", {pos(P("condition", PK::Python, "lambda p: p[0] > 0"))}, [need_cloud, fill_colors, members, fn_value](VMobject& t, auto& p, auto&) {
+            need_cloud(t, "filter_out");
+            Lambda f(p.s("condition"));
+            for (auto* m : members(t)) {  // the points for which the condition holds are removed
+                fill_colors(*m);
+                std::vector<Vec3> pts; std::vector<Color> cols;
+                for (size_t i = 0; i < m->points.size(); ++i)
+                    if (!(fn_value(f, m->points[i]).num() != 0)) { pts.push_back(m->points[i]); cols.push_back(m->point_colors[i]); }
+                m->points = pts; m->point_colors = cols;
+            }
+        }, "pmobject.filter_out(lambda p: condition): removes the points for which it is true."));
+        v.push_back(Mth("add_line", {pos(Pv("start", V(ORIGIN))), pos(Pv("end", V(RIGHT))), P("color", PK::Color, nullptr)},
+                        [need_cloud, fill_colors](VMobject& t, auto& p, auto&) {
+            need_cloud(t, "add_line");
+            Vec3 a = p.vec("start"), b = p.vec("end");
+            double density = t.attrs.count("density") ? t.attrs["density"] : 10.0, length = (b - a).norm();
+            std::vector<Vec3> pts;
+            if (length == 0) pts = {a};
+            else {
+                double eps = (1.0 / density) / length;  // np.arange(0, 1, epsilon)
+                long n = (long)std::ceil(1.0 / eps);
+                for (long i = 0; i < n; ++i) pts.push_back(a + (b - a) * (i * eps));
+            }
+            fill_colors(t);
+            Color c = p.is_set("color") ? p.color("color") : t.stroke_color;
+            for (auto& q : pts) { t.points.push_back(q); t.point_colors.push_back(c); }
+        }, "mobject1d.add_line(start, end, color=None): points along the line."));
+    }
+    v.push_back(Mth("add_display_frame", {Pf("buff", 0.0, 0, 2), Pf("stroke_width", 3.0, 0, 20), P("stroke_color", PK::Color, "#FFFFFF")},
+                    [](VMobject& t, auto& p, auto&) {
+        // ImageMobjectFromCamera.add_display_frame (image_mobject.py:337): SurroundingRectangle(self, stroke_width=3, stroke_color=WHITE, buff=0)
+        if (t.type_name != "ImageMobjectFromCamera") throw std::runtime_error("add_display_frame is a method of ImageMobjectFromCamera");
+        auto border = SurroundingRectangle(t, p.f("buff", 0.0));
+        border->set_stroke(p.color("stroke_color", Color{1, 1, 1, 1}), p.f("stroke_width", 3.0));
+        t.add(border);
+    }, "image.add_display_frame(): a white border around the picture (ImageMobjectFromCamera)."));
+    v.push_back(Mth("set_resampling_algorithm", {pos(P("resampling_algorithm", PK::Python, "RESAMPLING_ALGORITHMS['nearest']", "an int of PIL's Resampling, or RESAMPLING_ALGORITHMS['bicubic']")) },
+                    [](VMobject& t, auto& p, auto&) {
+        // ImageMobject.set_resampling_algorithm (image_mobject.py:106): PIL's Resampling NEAREST 0, LANCZOS 1, BILINEAR 2, BICUBIC 3, BOX 4, HAMMING 5
+        static const std::map<std::string, int> names = {{"nearest", 0}, {"none", 0}, {"lanczos", 1}, {"antialias", 1}, {"linear", 2}, {"bilinear", 2},
+                                                         {"cubic", 3}, {"bicubic", 3}, {"box", 4}, {"hamming", 5}};
+        if (t.type_name != "ImageMobject") throw std::runtime_error("set_resampling_algorithm: only an ImageMobject has a resampling algorithm");
+        auto& r = p.raw("resampling_algorithm");
+        int value = -1;
+        if (r.is_number()) value = (int)r.template get<double>();
+        else if (r.is_string()) {
+            std::string text = r.template get<std::string>(), key;
+            size_t a = text.find_first_of("'\""), b = a == std::string::npos ? a : text.find_first_of("'\"", a + 1);
+            if (a != std::string::npos && b != std::string::npos && text.find("RESAMPLING_ALGORITHMS") != std::string::npos) {
+                auto it = names.find(text.substr(a + 1, b - a - 1));
+                if (it != names.end()) value = it->second;
+            } else if (!text.empty() && std::all_of(text.begin(), text.end(), [](char ch) { return std::isdigit((unsigned char)ch); })) value = std::stoi(text);
+        }
+        if (value < 0 || value > 5) throw std::runtime_error("resampling_algorithm has to be an int, one of: the values of RESAMPLING_ALGORITHMS");
+        t.attrs["resampling_algorithm"] = value;
+    }, "image.set_resampling_algorithm(RESAMPLING_ALGORITHMS['nearest']): how the image is scaled when it is drawn."));
+    v.push_back(Mth("update", {pos(Pf("dt", 0.0, 0, 10)), P("recursive", PK::Bool, true)}, [](VMobject& t, auto& p, auto&) {
+        // Mobject.update (mobject.py:1050): the updaters once with dt (nothing while updating is suspended)
+        double dt = p.f("dt", 0);
+        bool recursive = p.b("recursive", true);
+        std::function<void(VMobject&)> run = [&](VMobject& m) {
+            if (m.updating_suspended) return;
+            auto fs = m.updaters;
+            for (auto& f : fs) (*f)(m, dt);
+            if (!recursive) return;
+            auto subs = m.submobjects;
+            for (auto& s : subs) run(*s);
+        };
+        run(t);
+    }, "mobject.update(dt=0): calls every updater once."));
+    v.push_back(Mth("generate_target", {P("use_deepcopy", PK::Bool, false)}, [](VMobject&, auto&, auto&) {},
+                    "mobject.generate_target() - the methods after it shape mobject.target, for MoveToTarget."));
+    v.push_back(Mth("set_value", {[] { auto d = pos(Pf("number", 0.0)); d.or_complex = true; return d; }()}, [](VMobject& t, auto& p, auto&) {
+        auto& r = p.raw("number");
+        bool cx = r.is_array() && r.size() >= 2;
+        double re = cx ? r[0].template get<double>() : p.f("number"), im = cx ? r[1].template get<double>() : 0;
+        if (set_decimal_value(t, re, im, cx)) return;
+        if (t.type_name == "ValueTracker" || t.type_name == "ComplexValueTracker") {
+            // ComplexValueTracker.set_value: complex(z) in points[0]; ValueTracker.set_value: [[value, 0, 0]]
+            if (cx && t.type_name == "ValueTracker") throw std::runtime_error("set_value() of a ValueTracker takes a real number (use ComplexValueTracker)");
+            t.points = {{re, im, 0}};
+            return;
+        }
+        throw std::runtime_error("set_value() needs a DecimalNumber, Integer or ValueTracker");
+    }, "decimal.set_value(number)"));
+    {
+        auto values = P("values", PK::FloatList, json::array({1, 2, 3}));
+        values.positional = values.required = true;
+        v.push_back(Mth("change_bar_values", {values, P("update_colors", PK::Bool, true)}, [](VMobject& t, auto& p, auto&) {
+            bar_chart_change_values(t, p.floats("values"), p.b("update_colors", true));
+        }, "chart.change_bar_values([...]): the bars take new heights (also as chart.animate.change_bar_values([...]))."));
+    }
+    // ValueTracker.increment_value(d_value) / DecimalNumber.increment_value(delta_t): set_value(get_value() + d)
+    v.push_back(Mth("increment_value", {pos(Pf("d_value", 1.0)), P("delta_t", PK::Float, nullptr)}, [](VMobject& t, auto& p, auto&) {
+        double d = p.is_set("delta_t") ? p.f("delta_t") : p.f("d_value", 1.0);
+        if (t.type_name == "ValueTracker" || t.type_name == "ComplexValueTracker") {
+            if (t.points.empty()) t.points = {{0, 0, 0}};
+            t.points[0].x += d;
+            return;
+        }
+        if (set_decimal_value(t, (t.type_name == "Integer" ? std::nearbyint(decimal_value(t)) : decimal_value(t)) + d)) return;  // Integer.get_value() rounds
+        throw std::runtime_error("increment_value() needs a DecimalNumber, Integer or ValueTracker");
+    }, "tracker.increment_value(d): the value plus d (also as tracker.animate.increment_value(d))."));
+    // Graph / DiGraph: add_vertices, add_edges, remove_vertices, remove_edges, change_layout (graph.py:875-1275)
+    {
+        auto items = [](const std::string& name, const char* help) {
+            auto d = P(name, PK::Python, json::array(), help);
+            d.positional = d.variadic = d.raw = true;
+            return d;
+        };
+        auto graph_of = [](VMobject& t, const char* what) {
+            if (!t.graph_info || t.graph_info->part != 0) throw std::runtime_error(std::string(what) + " needs a Graph or DiGraph");
+        };
+        auto vertex_args = [] {
+            return std::vector<ParamDef>{P("positions", PK::Python, nullptr, "{vertex: [x, y, 0]}: where the new vertices go (default: the centre of the graph)"),
+                                         P("labels", PK::Python, nullptr, "True, or {vertex: MathTex(\"a\")}"), P("label_fill_color", PK::Color, "#000000"),
+                                         P("vertex_type", PK::Python, nullptr), P("vertex_config", PK::Python, nullptr), P("vertex_mobjects", PK::Python, nullptr)};
+        };
+        auto warn_ignored = [](const ParamReader& p, BuildCtx& c, const char* what) {
+            for (const char* name : {"vertex_type", "edge_type", "vertex_mobjects"})
+                if (p.is_set(name) && c.warnings) c.warnings->push_back(std::string(what) + ": " + name + " is not available in the C++ engine and was ignored (Dot and Line are used)");
+        };
+        {
+            auto ps = std::vector<ParamDef>{items("vertices", "the identifiers of the new vertices")};
+            for (auto& d : vertex_args()) ps.push_back(d);
+            v.push_back(Mth("add_vertices", ps, [=](VMobject& t, auto& p, BuildCtx& c) {
+                graph_of(t, "add_vertices");
+                warn_ignored(p, c, "add_vertices");
+                graph_add_vertices(t, graph_call_config(p, c, t.type_name == "DiGraph", "vertices", ""));
+            }, "graph.add_vertices(5, 6, positions={5: [1, 1, 0]}): new vertices, by default at the centre of the graph."));
+        }
+        {
+            auto ps = std::vector<ParamDef>{items("edges", "the new edges, as (u, v) pairs"), P("edge_type", PK::Python, nullptr), P("edge_config", PK::Python, nullptr)};
+            for (auto& d : vertex_args()) ps.push_back(d);
+            v.push_back(Mth("add_edges", ps, [=](VMobject& t, auto& p, BuildCtx& c) {
+                graph_of(t, "add_edges");
+                warn_ignored(p, c, "add_edges");
+                graph_add_edges(t, graph_call_config(p, c, t.type_name == "DiGraph", "", "edges"));
+            }, "graph.add_edges((1, 3), (2, 4)): new edges (a vertex that is not there is made)."));
+        }
+        v.push_back(Mth("remove_vertices", {items("vertices", "the vertices to remove, with their edges")}, [=](VMobject& t, auto& p, BuildCtx& c) {
+            graph_of(t, "remove_vertices");
+            auto cfg = graph_call_config(p, c, t.type_name == "DiGraph", "vertices", "");
+            graph_remove_vertices(t, cfg.vertices);
+        }, "graph.remove_vertices(2, 3): the vertices and the edges that end at them."));
+        v.push_back(Mth("remove_edges", {items("edges", "the edges to remove, as (u, v) pairs")}, [=](VMobject& t, auto& p, BuildCtx& c) {
+            graph_of(t, "remove_edges");
+            auto cfg = graph_call_config(p, c, t.type_name == "DiGraph", "", "edges");
+            graph_remove_edges(t, cfg.edges);
+        }, "graph.remove_edges((1, 2)): the edges (the vertices stay)."));
+        v.push_back(Mth("change_layout", {pos(P("layout", PK::Python, "\"spring\"", "\"circular\", \"spring\", ... or {vertex: [x, y, 0], ...}")),
+                                          Pf("layout_scale", 2.0, 0.2, 6), P("layout_config", PK::Python, nullptr), P("partitions", PK::Python, nullptr),
+                                          P("root_vertex", PK::Python, nullptr)},
+                        [=](VMobject& t, auto& p, BuildCtx& c) {
+            graph_of(t, "change_layout");
+            auto cfg = graph_call_config(p, c, t.type_name == "DiGraph", "", "");
+            graph_change_layout(t, cfg);
+        }, "graph.change_layout(\"circular\"): the vertices move to the new layout (also as graph.animate.change_layout(...))."));
+    }
+    // ValueTracker in-place operators (value_tracker.py:93-193): tracker *= 2 is tracker.__imul__(2), set_value(get_value() * other)
+    for (const char* op : {"__imul__", "__itruediv__", "__ifloordiv__", "__imod__", "__ipow__"}) {
+        std::string name = op;
+        v.push_back(Mth(name, {pos(Pf("other", 1.0))}, [name](VMobject& t, auto& p, auto&) {
+            if (t.type_name != "ValueTracker") throw std::runtime_error(name + "() needs a ValueTracker");
+            if (t.points.empty()) t.points = {{0, 0, 0}};
+            double a = t.points[0].x, b = p.f("other", 1.0), r = 0;
+            if (name == "__imul__") r = a * b;
+            else if (name == "__itruediv__") r = a / b;
+            else if (name == "__ifloordiv__") r = std::floor(a / b);
+            else if (name == "__imod__") { r = std::fmod(a, b); if (r != 0 && ((r < 0) != (b < 0))) r += b; }  // Python's sign
+            else r = std::pow(a, b);
+            t.points[0].x = r;
+        }, "tracker " + std::string(name == "__imul__" ? "*=" : name == "__itruediv__" ? "/=" : name == "__ifloordiv__" ? "//=" : name == "__imod__" ? "%=" : "**=") + " other"));
+    }
+    // camera.auto_zoom(mobjects, margin, only_mobjects_in_frame, animate=False): the frame changes at once (a Call step); animate=True is the animation
+    {
+        auto ms = P("mobjects", PK::MobjectList, json::array());
+        ms.positional = ms.required = true;
+        v.push_back(Mth("auto_zoom", {ms, pos(Pf("margin", 0.0, 0, 5)), pos(P("only_mobjects_in_frame", PK::Bool, false)), pos(P("animate", PK::Bool, true))},
+                        [](VMobject& t, auto& p, BuildCtx& c) {
+            if (p.b("animate", true)) return;  // returns an animation builder that nobody plays
+            AutoZoom z = auto_zoom_target(t, auto_zoom_list(p, c), p.b("only_mobjects_in_frame", false), p.f("margin"));
+            auto_zoom_apply(t, z);
+        }, "camera.auto_zoom(mobjects, margin=0, only_mobjects_in_frame=False, animate=False): the camera frame zooms on the mobjects at once."));
+    }
+    // VectorField.nudge / nudge_submobjects / fit_to_coordinate_system / start_submobject_movement / stop_submobject_movement (vector_field.py:192-389)
+    v.push_back(Mth("nudge", {pos(Pm("mob")), pos(Pf("dt", 1.0)), pos(Pi("substeps", 1, 1, 100)), pos(P("pointwise", PK::Bool, false))},
+                    [other](VMobject& t, auto& p, BuildCtx& c) {
+        auto mob = other(c, p, "mob");
+        if (!mob) throw std::runtime_error("nudge: there is no object named '" + p.s("mob") + "'");
+        field_nudge(t, *mob, p.f("dt", 1.0), p.i("substeps", 1), p.b("pointwise", false));
+    }, "field.nudge(mob, dt=1, substeps=1, pointwise=False): moves the object along the vector field (Runge-Kutta)."));
+    v.push_back(Mth("nudge_submobjects", {pos(Pf("dt", 1.0)), pos(Pi("substeps", 1, 1, 100)), pos(P("pointwise", PK::Bool, false))},
+                    [](VMobject& t, auto& p, auto&) {
+        for (auto& m : t.submobjects) field_nudge(t, *m, p.f("dt", 1.0), p.i("substeps", 1), p.b("pointwise", false));
+    }, "field.nudge_submobjects(dt=1, substeps=1, pointwise=False): nudges every submobject."));
+    v.push_back(Mth("fit_to_coordinate_system", {pos(Pm("coordinate_system"))}, [other](VMobject& t, auto& p, BuildCtx& c) {
+        auto cs = other(c, p, "coordinate_system");
+        if (!cs) throw std::runtime_error("fit_to_coordinate_system: there is no coordinate system named '" + p.s("coordinate_system") + "'");
+        VMobject& axes = *cs;
+        t.apply_function([&axes](const Vec3& q) { return coords_to_point(axes, q.x, q.y, q.z); });
+    }, "field.fit_to_coordinate_system(axes): the vector field is mapped into the coordinate system (once)."));
+    v.push_back(Mth("start_submobject_movement", {pos(Pf("speed", 1.0)), pos(P("pointwise", PK::Bool, false))}, [](VMobject& t, auto& p, auto&) {
+        t.updater_sources.resize(t.updaters.size());
+        for (size_t i = t.updaters.size(); i-- > 0;)  // stop_submobject_movement() first
+            if (t.updater_sources[i] == "__submobject_movement__") { t.updaters.erase(t.updaters.begin() + (long long)i); t.updater_sources.erase(t.updater_sources.begin() + (long long)i); }
+        double speed = p.f("speed", 1.0);
+        bool pointwise = p.b("pointwise", false);
+        t.updaters.push_back(std::make_shared<const std::function<void(VMobject&, double)>>(
+            [speed, pointwise](VMobject& g, double dt) { for (auto& m : g.submobjects) field_nudge(g, *m, dt * speed, 1, pointwise); }));
+        t.updater_sources.push_back("__submobject_movement__");
+    }, "field.start_submobject_movement(speed=1, pointwise=False): every submobject keeps moving along the field."));
+    v.push_back(Mth("stop_submobject_movement", {}, [](VMobject& t, auto&, auto&) {
+        t.updater_sources.resize(t.updaters.size());
+        for (size_t i = t.updaters.size(); i-- > 0;)
+            if (t.updater_sources[i] == "__submobject_movement__") { t.updaters.erase(t.updaters.begin() + (long long)i); t.updater_sources.erase(t.updater_sources.begin() + (long long)i); }
+    }, "field.stop_submobject_movement(): ends start_submobject_movement()."));
+    // StreamLines.start_animation(warm_up, flow_speed, time_width, rate_func, line_animation_class): the lines flow (an updater)
+    v.push_back(Mth("start_animation", {P("warm_up", PK::Bool, true), Pf("flow_speed", 1.0, 0.01, 10), Pf("time_width", 0.3, 0.01, 2),
+                                        P("rate_func", PK::RateFunc, "linear"), P("line_animation_class", PK::Python, "ShowPassingFlash")},
+                    [](VMobject& t, auto& p, auto&) {
+        if (t.type_name != "StreamLines") throw std::runtime_error("start_animation is a method of StreamLines");
+        if (p.s("line_animation_class", "ShowPassingFlash") != "ShowPassingFlash")
+            throw std::runtime_error("StreamLines.start_animation: only line_animation_class=ShowPassingFlash is available in the C++ engine");
+        double flow_speed = p.f("flow_speed", 1.0), time_width = p.f("time_width", 0.3);
+        double virtual_time = t.attrs.count("virtual_time") ? t.attrs["virtual_time"] : 3.0;
+        std::string rate_name = p.s("rate_func", "linear");
+        RateFunc rate = rate_func_by_name(rate_name);
+        // random.random() in Manim (unseeded): any numbers do; these are the same at every evaluation
+        std::mt19937_64 rng(20240607);
+        for (auto& line : stream_line_list(t)) {
+            line->hidden_parts["stream_full"] = line->copy();
+            line->attrs["run_time"] = (line->attrs.count("duration") ? line->attrs["duration"] : virtual_time) / flow_speed;
+            double time = (double)(rng() >> 11) / 9007199254740992.0 * virtual_time;
+            line->attrs["time"] = p.b("warm_up", true) ? -time : time;
+            stream_flash(*line, 0, time_width, rate);  // anim.begin()
+        }
+        t.attrs["flow_speed"] = flow_speed;
+        t.attrs["time_width"] = time_width;
+        t.attrs["flowing"] = 1;
+        t.attr_text = rate_name;
+        auto f = std::make_shared<const std::function<void(VMobject&, double)>>([](VMobject& g, double dt) {
+            double fs = g.attrs["flow_speed"], tw = g.attrs["time_width"], vt = g.attrs.count("virtual_time") ? g.attrs["virtual_time"] : 3.0;
+            RateFunc rt = rate_func_by_name(g.attr_text.empty() ? "linear" : g.attr_text);
+            for (auto& line : stream_line_list(g)) {
+                if (!line->attrs.count("time")) continue;
+                double& time = line->attrs["time"];
+                time += dt * fs;
+                if (time >= vt) time -= vt;
+                double run = line->attrs["run_time"];
+                stream_flash(*line, run > 0 ? std::clamp(time / run, 0.0, 1.0) : 1.0, tw, rt);
+            }
+        });
+        t.updater_sources.resize(t.updaters.size());
+        t.updaters.push_back(f);
+        t.updater_sources.push_back("__stream_flow__");
+    }, "stream_lines.start_animation(warm_up, flow_speed, time_width): the stream lines flow continuously (an updater)."));
+    {
+        auto fn = P("update_function", PK::Python, "lambda m: m.next_to(other, UP)", "a lambda calling methods on its argument; a second argument is dt");
+        fn.positional = fn.required = true;
+        v.push_back(Mth("add_updater", {fn, P("index", PK::Int, nullptr), P("call_updater", PK::Bool, false),
+                                        P("speed_aware", PK::Bool, false, "ChangeSpeed.add_updater(mobject, f): dt follows the speed of a playing ChangeSpeed")},
+                        [](VMobject& t, auto& p, auto& c) {
+            auto g = updater_from_lambda(p.s("update_function"), c);
+            if (p.b("speed_aware", false))  // speedmodifier.py:235-277
+                g = [g](VMobject& m, double dt) { auto& s = speed_state(); g(m, s.changing ? s.dt : dt); };
+            auto f = std::make_shared<const std::function<void(VMobject&, double)>>(std::move(g));
+            t.updater_sources.resize(t.updaters.size());
+            long long size = (long long)t.updaters.size(), at = size;
+            if (p.is_set("index")) {  // list.insert: a negative index counts from the end, then clamps
+                at = p.i("index");
+                if (at < 0) at += size;
+                at = std::clamp<long long>(at, 0, size);
+            }
+            t.updaters.insert(t.updaters.begin() + at, f);
+            t.updater_sources.insert(t.updater_sources.begin() + at, p.s("update_function"));
+            if (p.b("call_updater", false)) (*f)(t, 0);
+        }, "mobject.add_updater(lambda m: ...): called at every frame while the object is in the scene."));
+    }
+    {
+        auto fn = P("update_function", PK::Python, "lambda m: m");
+        fn.positional = true;
+        v.push_back(Mth("remove_updater", {fn}, [](VMobject& t, auto& p, auto&) {
+            auto flat = [](std::string s) { s.erase(std::remove(s.begin(), s.end(), ' '), s.end()); return s; };
+            std::string want = flat(p.s("update_function"));
+            t.updater_sources.resize(t.updaters.size());
+            for (size_t i = t.updaters.size(); i-- > 0;)  // every copy of it, as Manim does
+                if (flat(t.updater_sources[i]) == want) {
+                    t.updaters.erase(t.updaters.begin() + (long long)i);
+                    t.updater_sources.erase(t.updater_sources.begin() + (long long)i);
+                }
+        }, "mobject.remove_updater(f): removes the updater that was added with the same function."));
+    }
+    {
+        auto scale = P("colorscale", PK::Python, "[BLUE, RED]");
+        scale.positional = true;
+        v.push_back(Mth("set_fill_by_value", {pos(Pm("axes")), scale, Pi("axis", 2, 0, 2), P("colors", PK::Python, nullptr, "the old name of colorscale")},
+                        [other](VMobject& t, auto& p, BuildCtx& c) {
+            auto axes = other(c, p, "axes");
+            if (!axes) throw std::runtime_error("set_fill_by_value needs the axes the surface is drawn in");
+            std::string text = p.is_set("colorscale") ? p.s("colorscale") : p.is_set("colors") ? p.s("colors") : std::string("[BLUE, RED]");
+            fill_by_value(t, *axes, p.i("axis", 2), text);
+        }, "surface.set_fill_by_value(axes, colorscale=[(RED, -0.5), (GREEN, 0.5)], axis=2): colours each face by its height."));
+    }
+    v.push_back(Mth("clear_updaters", {}, [](VMobject& t, auto&, auto&) { for (auto* f : t.family()) f->updaters.clear(); },
+                    "mobject.clear_updaters(): removes every updater."));
+    v.push_back(Mth("suspend_updating", {pos(P("recursive", PK::Bool, true))}, [](VMobject& t, auto& p, auto&) {
+        for (auto* f : p.b("recursive", true) ? t.family() : std::vector<VMobject*>{&t}) f->updating_suspended = true;
+    }));
+    v.push_back(Mth("resume_updating", {pos(P("recursive", PK::Bool, true))}, [](VMobject& t, auto& p, auto&) {
+        // mobject.py:1339: clear the flag (recursively), then self.update(dt=0, recursive=recursive)
+        bool recursive = p.b("recursive", true);
+        for (auto* f : recursive ? t.family() : std::vector<VMobject*>{&t}) f->updating_suspended = false;
+        std::function<void(VMobject&)> run = [&](VMobject& m) {
+            if (m.updating_suspended) return;
+            auto fs = m.updaters;
+            for (auto& f : fs) (*f)(m, 0);
+            if (!recursive) return;
+            auto subs = m.submobjects;
+            for (auto& s : subs) run(*s);
+        };
+        run(t);
+    }, "mobject.resume_updating(recursive=True): updating is on again, and the updaters run once with dt = 0."));
+    {
+        // add_coordinates(*axes_numbers, **kwargs): per axis a list of numbers, a dict {x: label} or None
+        auto nums = P("axes_numbers", PK::StringList, json::array(), "per axis: [1, 2, 3], {1: \"Mon\"} or None");
+        nums.positional = nums.variadic = nums.raw = true;
+        v.push_back(Mth("add_coordinates", {nums, Pf("font_size", nullptr, 4, 100), Pi("num_decimal_places", nullptr, 0, 8),
+                                            Pf("buff", nullptr, 0, 2), Pv("direction", nullptr),
+                                            P("r_values", PK::FloatList, nullptr, "PolarPlane: the radii to label"),
+                                            P("a_values", PK::FloatList, nullptr, "PolarPlane: the angles to label (fractions of a turn)")},
+                        [](VMobject& t, auto& p, BuildCtx& c) {
+            auto items = p.strings("axes_numbers");
+            Vec3 dir_kw = p.vec("direction");
+            bool kwargs = p.is_set("font_size") || p.is_set("num_decimal_places") || p.is_set("buff") || p.is_set("direction");
+            if (t.type_name == "PolarPlane") {  // add_coordinates(r_values, a_values), also positionally
+                std::vector<double> rv = p.floats("r_values"), av = p.floats("a_values");
+                bool has_r = p.is_set("r_values"), has_a = p.is_set("a_values");
+                for (size_t i = 0; i < items.size() && i < 2; ++i) {
+                    std::string text = trimmed(items[i]);
+                    if (text == "None" || text.empty()) continue;
+                    (i == 0 ? rv : av) = numbers_or_range(text);
+                    (i == 0 ? has_r : has_a) = true;
+                }
+                if (polar_add_coordinates(t, has_r ? &rv : nullptr, has_a ? &av : nullptr)) return;
+            }
+            if (t.type_name == "ComplexPlane" && !items.empty()) {  // add_coordinates(*numbers): floats on the x axis, complex numbers on the y axis
+                auto labels = VGroup();
+                for (auto& item : items) {
+                    ExprValue z;
+                    try { z = Lambda("lambda t: " + trimmed(item)).call({ExprValue()}); } catch (std::exception&) { throw std::runtime_error("add_coordinates: cannot read the number " + item); }
+                    double re = z.v.x, im = z.is_complex ? z.v.y : 0;
+                    bool imaginary = std::abs(im) > std::abs(re);
+                    auto* axis = const_cast<VMobject*>(axis_of(t, imaginary ? 1 : 0));
+                    std::vector<double> value = {imaginary ? im : re}, none;
+                    auto g = number_line_add_numbers(*axis, &value, &none, p.f("font_size", -1), p.is_set("num_decimal_places") ? p.i("num_decimal_places") : -1,
+                                                     imaginary ? "i" : "");
+                    axis->submobjects.pop_back();  // the number belongs to the plane's label group, not to the axis
+                    for (auto& m : g->submobjects) labels->add(m);
+                }
+                t.add(labels);
+                return;
+            }
+            if (items.empty() && !kwargs) {
+                if (!axes_add_coordinates(t)) throw std::runtime_error("add_coordinates needs Axes, NumberPlane or PolarPlane");
+                return;
+            }
+            const std::string& ty = t.type_name;
+            if (ty != "Axes" && ty != "ThreeDAxes" && ty != "NumberPlane" && ty != "ComplexPlane") throw std::runtime_error("add_coordinates needs Axes, NumberPlane or PolarPlane");
+            if (items.empty()) for (int dim = 0; dim < 3; ++dim) if (axis_of(t, dim)) items.push_back("None");
+            for (size_t i = 0; i < items.size() && i < 3; ++i) {
+                auto* axis = const_cast<VMobject*>(axis_of(t, (int)i));
+                if (!axis) break;
+                std::string text = trimmed(items[i]);
+                if (text.rfind("{", 0) == 0 || text.rfind("dict(", 0) == 0) {
+                    number_line_add_labels(*axis, text, c, p.is_set("direction") ? &dir_kw : nullptr, p.f("buff", -1), p.f("font_size", -1));
+                    continue;
+                }
+                std::vector<double> xs;
+                bool all = text == "None" || text.empty();
+                if (all && number_line_add_custom_labels(*axis)) continue;
+                if (!all) xs = numbers_or_range(text);
+                number_line_add_numbers(*axis, all ? nullptr : &xs, nullptr, p.f("font_size", -1),
+                                        p.is_set("num_decimal_places") ? p.i("num_decimal_places") : -1, ty == "ComplexPlane" && i == 1 ? "i" : "");
+            }
+        }, "axes.add_coordinates(): numbers along the axes (PolarPlane: radius and angle labels). Lists of numbers or {x: label} per axis."));
+    }
+    {
+        auto line_only = [](VMobject& t, const char* what) {
+            if (!t.attrs.count("x_min")) throw std::runtime_error(std::string(what) + " needs a NumberLine (or an axis of Axes)");
+        };
+        v.push_back(Mth("add_numbers", {pos(P("x_values", PK::FloatList, nullptr)), pos(P("excluding", PK::FloatList, nullptr)),
+                                        Pf("font_size", nullptr, 4, 100), Pi("num_decimal_places", nullptr, 0, 8)},
+                        [line_only](VMobject& t, auto& p, auto&) {
+                            line_only(t, "add_numbers");
+                            auto xs = p.floats("x_values"), ex = p.floats("excluding");
+                            number_line_add_numbers(t, p.is_set("x_values") ? &xs : nullptr, p.is_set("excluding") ? &ex : nullptr, p.f("font_size", -1),
+                                                    p.is_set("num_decimal_places") ? p.i("num_decimal_places") : -1);
+                        }, "number_line.add_numbers(x_values, excluding, font_size): the numbers at the ticks (or at x_values)."));
+        v.push_back(Mth("add_labels", {pos(P("dict_values", PK::Python, "{1: \"one\", 2: \"two\"}", "{position: label}")), Pv("direction", nullptr),
+                                       Pf("buff", nullptr, 0, 2), Pf("font_size", nullptr, 4, 100)},
+                        [line_only](VMobject& t, auto& p, BuildCtx& c) {
+                            line_only(t, "add_labels");
+                            Vec3 d = p.vec("direction");
+                            number_line_add_labels(t, p.s("dict_values"), c, p.is_set("direction") ? &d : nullptr, p.f("buff", -1), p.f("font_size", -1));
+                        }, "number_line.add_labels({1: \"one\"}): labels at given positions."));
+        v.push_back(Mth("add_ticks", {}, [line_only](VMobject& t, auto&, auto&) {
+            line_only(t, "add_ticks");
+            number_line_add_ticks(t, number_line_options(t));
+        }, "number_line.add_ticks()"));
+        v.push_back(Mth("rotate_about_zero", {pos(Pa("angle", PI / 2)), Pv("axis", V(OUT))}, [line_only](VMobject& t, auto& p, auto&) {
+            line_only(t, "rotate_about_zero");
+            t.rotate(p.f("angle"), p.vec("axis", OUT), number_to_point(t, 0));
+        }, "number_line.rotate_about_zero(angle)"));
+        v.push_back(Mth("rotate_about_number", {pos(Pf("number", 0.0)), pos(Pa("angle", PI / 2)), Pv("axis", V(OUT))}, [line_only](VMobject& t, auto& p, auto&) {
+            line_only(t, "rotate_about_number");
+            t.rotate(p.f("angle"), p.vec("axis", OUT), number_to_point(t, p.f("number")));
+        }, "number_line.rotate_about_number(number, angle)"));
+    }
+    {
+        auto mobs = P("mobjects", PK::MobjectList, json::array());
+        mobs.positional = mobs.variadic = true;
+        // The items: object names; for a VDict also {"key": obj} (add) and "key" (remove)
+        struct Item { MobPtr m; std::string key; bool has_key = false; };
+        auto items_of = [](const ParamReader& p, BuildCtx& c) {
+            std::vector<Item> out;
+            for (auto& id : p.strings("mobjects")) {
+                size_t a = id.find_first_not_of(" \t\n");
+                if (a != std::string::npos && id[a] == '{') {
+                    std::vector<std::string> order;
+                    auto d = dict_of(id, &order);
+                    for (auto& k : order) {
+                        auto m = c.lookup(d[k]);
+                        if (!m) throw std::runtime_error("there is no object named '" + d[k] + "'");
+                        out.push_back({m, k, true});
+                    }
+                } else if (a != std::string::npos && (id[a] == '"' || id[a] == '\'')) {
+                    size_t e = id.find_last_not_of(" \t\n\"'");
+                    out.push_back({nullptr, id.substr(a + 1, e - a), true});
+                } else {
+                    auto m = c.lookup(id);
+                    if (!m) throw std::runtime_error("there is no object named '" + id + "'");
+                    out.push_back({m, "", false});
+                }
+            }
+            return out;
+        };
+        auto drop = [](VMobject& t, const MobPtr& m) {
+            for (size_t k = t.submobjects.size(); k-- > 0;)
+                if (t.submobjects[k] == m) {
+                    t.submobjects.erase(t.submobjects.begin() + (long)k);
+                    if (k < t.dict_keys.size()) t.dict_keys.erase(t.dict_keys.begin() + (long)k);
+                }
+        };
+        auto add_one = [drop](VMobject& t, const MobPtr& m, const std::string& key, bool has_key) {
+            drop(t, m);
+            t.dict_keys.resize(t.submobjects.size());
+            if (has_key && t.type_name == "VDict") {  // VDict.add_key_value_pair: the key now names this member
+                for (auto& k : t.dict_keys) if (k == key) k.clear();
+                t.add(m);
+                t.dict_keys.push_back(key);
+            } else {
+                t.add(m);
+                if (t.type_name == "VDict") t.dict_keys.push_back("");
+                else t.dict_keys.clear();
+            }
+        };
+        v.push_back(Mth("add", {mobs}, [items_of, add_one](VMobject& t, auto& p, BuildCtx& c) {
+            for (auto& it : items_of(p, c)) {
+                if (!it.m) throw std::runtime_error("add: a key needs a value (VDict.add({\"key\": mobject}))");
+                add_one(t, it.m, it.key, it.has_key);
+            }
+        }, "group.add(a, b): makes the objects members of this one (VDict: add({\"key\": a}))."));
+        v.push_back(Mth("add_to_back", {mobs}, [items_of, drop](VMobject& t, auto& p, BuildCtx& c) {
+            size_t at = 0;
+            for (auto& it : items_of(p, c)) {
+                drop(t, it.m);
+                t.submobjects.insert(t.submobjects.begin() + (long)std::min(at, t.submobjects.size()), it.m);
+                if (t.type_name == "VDict") { t.dict_keys.resize(t.submobjects.size() - 1); t.dict_keys.insert(t.dict_keys.begin() + (long)std::min(at, t.dict_keys.size()), ""); }
+                ++at;
+            }
+        }, "group.add_to_back(a, b): members that are drawn first."));
+        v.push_back(Mth("insert", {pos(Pi("index", 0, -1000000, 1000000)), pos(Pm("mobject"))}, [drop](VMobject& t, auto& p, BuildCtx& c) {
+            // Mobject._insert_submobjects (mobject.py:491): list.insert semantics; a member that is already there is moved
+            auto m = c.lookup(p.s("mobject"));
+            if (!m) throw std::runtime_error("insert: there is no object named '" + p.s("mobject") + "'");
+            if (m.get() == &t) throw std::runtime_error("Cannot add Mobject as a submobject of itself.");
+            long long n = (long long)t.submobjects.size(), index = p.i("index");
+            long long norm = std::clamp<long long>(index >= 0 ? index : n + index, 0, n);
+            if (n == 0) { t.add(m); return; }
+            for (long long j : {norm - 1, norm}) if (j >= 0 && j < n && t.submobjects[(size_t)j] == m) return;
+            long long old = -1;
+            for (long long k = 0; k < n; ++k) if (t.submobjects[(size_t)k] == m) old = k;
+            long long at = old < 0 ? norm : (norm < old ? norm : norm - 1);
+            if (old >= 0) drop(t, m);
+            t.dict_keys.clear();
+            t.submobjects.insert(t.submobjects.begin() + (long)std::min<long long>(at, (long long)t.submobjects.size()), m);
+        }, "group.insert(index, mobject): inserts a member at a place (list.insert); a member already there is moved."));
+        v.push_back(Mth("remove", {mobs}, [items_of, drop](VMobject& t, auto& p, BuildCtx& c) {
+            for (auto& it : items_of(p, c)) {
+                if (it.m) { drop(t, it.m); continue; }
+                MobPtr found;  // VDict.remove(key)
+                for (size_t k = 0; k < t.submobjects.size() && k < t.dict_keys.size(); ++k) if (t.dict_keys[k] == it.key) found = t.submobjects[k];
+                if (!found) throw std::runtime_error("remove: the VDict has no key '" + it.key + "'");
+                drop(t, found);
+            }
+        }, "group.remove(a, b): the objects are no longer members (VDict: remove(\"key\"))."));
+    }
+    v.push_back(Mth("become", {pos(Pm("mobject")), P("match_height", PK::Bool, false), P("match_width", PK::Bool, false),
+                               P("match_depth", PK::Bool, false), P("match_center", PK::Bool, false), P("stretch", PK::Bool, false)},
+                    [other](VMobject& t, auto& p, BuildCtx& c) {
+        auto o = other(c, p, "mobject");
+        if (!o) throw std::runtime_error("become: there is no object named '" + p.s("mobject") + "'");
+        if (p.b("stretch") || p.b("match_height") || p.b("match_width") || p.b("match_center")) {
+            o = o->copy();  // the copy of the other object is scaled and moved, not the other object
+            if (p.b("stretch")) { rescale_to_fit(*o, t.height(), 1, true); rescale_to_fit(*o, t.width(), 0, true); }
+            else {
+                if (p.b("match_height")) rescale_to_fit(*o, t.height(), 1, false);
+                if (p.b("match_width")) rescale_to_fit(*o, t.width(), 0, false);
+            }
+            if (p.b("match_center")) o->move_to(t.get_center());
+        }
+        t.become(*o);
+    }, "mobject.become(other): takes the shape and style of the other object."));
+    {
+        auto colors = P("colors", PK::StringList, json::array({"BLUE", "GREEN"}), "colour names");
+        colors.positional = colors.variadic = colors.raw = true;
+        auto by_gradient = [](VMobject& t, auto& p, auto&) {
+            std::vector<Color> ref;
+            for (auto& s : p.strings("colors")) for (auto& c : colors_in(s)) ref.push_back(c);
+            if (ref.empty()) throw std::runtime_error("Need at least one color");
+            if (t.point_cloud) {  // PMobject.set_color_by_gradient: rgbas = color_gradient(colors, len(self.points))
+                t.point_colors = color_gradient(ref, t.points.size());
+                return;
+            }
+            if (ref.size() == 1) { t.set_color(ref[0]); return; }
+            auto mobs = t.family_with_points();
+            auto cols = color_gradient(ref, mobs.size());
+            for (size_t i = 0; i < mobs.size(); ++i) mobs[i]->fill_color = mobs[i]->stroke_color = cols[i];
+        };
+        v.push_back(Mth("set_color_by_gradient", {colors}, by_gradient, "mobject.set_color_by_gradient(BLUE, GREEN): the parts get colours between these."));
+        v.push_back(Mth("set_submobject_colors_by_gradient", {colors}, by_gradient,
+                        "mobject.set_submobject_colors_by_gradient(BLUE, GREEN): the parts get colours between these."));
+    }
+    {
+        // set_colors_by_radial_gradient / set_submobject_colors_by_radial_gradient (mobject.py:2196-2242): by the distance of each part's centre
+        auto center = Pv("center", nullptr);
+        center.positional = true;
+        std::vector<ParamDef> ps = {center, pos(Pf("radius", 1.0, 0.01, 20)), pos(P("inner_color", PK::Color, "#FFFFFF")), pos(P("outer_color", PK::Color, "#000000"))};
+        auto radial = [](VMobject& t, auto& p, auto&) {
+            Vec3 c = p.is_set("center") ? p.vec("center") : t.get_center();
+            double radius = p.f("radius", 1);
+            Color inner = p.color("inner_color", parse_color("WHITE")), outer = p.color("outer_color", parse_color("BLACK"));
+            if (t.point_cloud) {  // PMobject.set_colors_by_radial_gradient: every point of every member, by its distance to the centre of self
+                if (!(radius != 0)) throw std::runtime_error("float division by zero");
+                for (auto* m : t.family_with_points()) {
+                    if (!m->point_cloud) continue;
+                    m->point_colors.clear();
+                    for (auto& q : t.points) {  // distances = np.abs(self.points - center): the norm of the absolute differences
+                        Vec3 d{std::abs(q.x - c.x), std::abs(q.y - c.y), std::abs(q.z - c.z)};
+                        m->point_colors.push_back(Color::interp(inner, outer, d.norm() / radius));
+                    }
+                }
+                return;
+            }
+            for (auto* m : t.family_with_points()) {
+                double d = (m->get_center() - c).norm() / radius;
+                if (!(radius != 0)) throw std::runtime_error("float division by zero");
+                Color col = Color::interp(inner, outer, std::min(d, 1.0));
+                m->fill_color = m->stroke_color = col;
+                m->fill_gradient.clear(); m->stroke_gradient.clear();
+            }
+        };
+        v.push_back(Mth("set_colors_by_radial_gradient", ps, radial, "mobject.set_colors_by_radial_gradient(center, radius, inner_color, outer_color)."));
+        v.push_back(Mth("set_submobject_colors_by_radial_gradient", ps, radial,
+                        "mobject.set_submobject_colors_by_radial_gradient(center, radius, inner_color, outer_color)."));
+    }
+    v.push_back(Mth("set_color_by_tex", {pos(P("tex", PK::String, "x")), pos(P("color", PK::Color, "#FFFF00"))}, [](VMobject& t, auto& p, auto&) {
+        for (auto* g : tex_parts_by_tex(t, p.s("tex"))) g->set_color(p.color("color"));
+    }, "mathtex.set_color_by_tex(tex, color): colours the strings (and isolated substrings) that are exactly this TeX."));
+    v.push_back(Mth("set_opacity_by_tex", {pos(P("tex", PK::String, "x")), pos(Pf("opacity", 0.5, 0, 1)), Pf("remaining_opacity", nullptr, 0, 1)},
+                    [](VMobject& t, auto& p, auto&) {
+        if (p.is_set("remaining_opacity")) t.set_opacity(p.f("remaining_opacity"));
+        for (auto* g : tex_parts_by_tex(t, p.s("tex"))) g->set_opacity(p.f("opacity", 0.5));
+    }, "mathtex.set_opacity_by_tex(tex, opacity, remaining_opacity)."));
+    v.push_back(Mth("set_color_by_tex_to_color_map", {pos(P("texs_to_color_map", PK::Python, "{}"))}, [](VMobject& t, auto& p, auto&) {
+        for (auto& [tex, color] : color_map_of(p.s("texs_to_color_map"))) for (auto* g : tex_parts_by_tex(t, tex)) g->set_color(color);
+    }, "mathtex.set_color_by_tex_to_color_map({\"x\": RED})."));
+    // BulletedList.fade_all_but(index_or_string, opacity=0.5): the chosen part keeps opacity 1, the others get `opacity`
+    v.push_back(Mth("fade_all_but", {pos(P("index_or_string", PK::Python, "0")), pos(Pf("opacity", 0.5, 0, 1))}, [](VMobject& t, auto& p, auto&) {
+        std::string text = p.s("index_or_string"), str;
+        MobPtr part;
+        if (py_string(text, str)) {
+            part = tex_part_by_tex(t, str);
+            if (!part) throw std::runtime_error("Could not locate part by provided tex string '" + str + "'.");
+        } else {
+            double n = 0;
+            if (!number_value(text, n) || n != std::floor(n)) throw std::runtime_error("Expected int or string, got " + text);
+            long long k = (long long)n, count = (long long)t.submobjects.size();
+            if (k < 0) k += count;
+            if (k < 0 || k >= count) throw std::runtime_error("fade_all_but: the index is out of range");
+            part = t.submobjects[(size_t)k];
+        }
+        for (auto& other : t.submobjects) other->set_fill_opacity(other == part ? 1 : p.f("opacity", 0.5));
+    }, "bulleted_list.fade_all_but(index_or_string, opacity=0.5): fades every item but one."));
+    // MathTex.sort_alphabetically: the parts sorted by their TeX
+    v.push_back(Mth("sort_alphabetically", {}, [](VMobject& t, auto&, auto&) {
+        std::stable_sort(t.submobjects.begin(), t.submobjects.end(), [](const MobPtr& a, const MobPtr& b) { return a->tex_string < b->tex_string; });
+    }, "mathtex.sort_alphabetically(): sorts the parts by their TeX."));
+    v.push_back(Mth("shift_onto_screen", {Pf("buff", 0.5, 0, 2)}, [](VMobject& t, auto& p, auto&) { shift_onto_screen(t, p.f("buff", 0.5)); },
+                    "mobject.shift_onto_screen(): moves it back inside the frame."));
+    {   // BraceLabel.shift_brace / change_label / change_brace_label (brace.py:258-282)
+        auto brace_of = [](VMobject& t) -> MobPtr {
+            if ((t.type_name != "BraceLabel" && t.type_name != "BraceText") || t.submobjects.size() < 2) throw std::runtime_error("this is a method of BraceLabel and BraceText");
+            auto h = t.hidden_parts.find("brace");
+            return h != t.hidden_parts.end() ? h->second : t.submobjects[0];
+        };
+        auto shift_brace = [brace_of](VMobject& t, MobPtr obj, double buff, double sharpness) {
+            brace_of(t);
+            Vec3 dir{t.attrs.count("brace_dir_x") ? t.attrs["brace_dir_x"] : 0, t.attrs.count("brace_dir_y") ? t.attrs["brace_dir_y"] : -1,
+                     t.attrs.count("brace_dir_z") ? t.attrs["brace_dir_z"] : 0};
+            auto nb = Brace(*obj, dir, buff, sharpness);
+            brace_put_at_tip(*nb, *t.submobjects[1], true, 0.25);
+            t.hidden_parts["brace"] = nb;  // self.brace = Brace(...): the new brace is not added to the family, the old one stays drawn
+        };
+        auto change_label = [brace_of](VMobject& t, const std::vector<std::string>& text, double font_size) {
+            auto brace = brace_of(t);
+            int ctor = t.attrs.count("label_ctor") ? (int)t.attrs["label_ctor"] : 0;
+            if (text.empty()) throw std::runtime_error("change_label: no text");
+            MobPtr label = ctor == 2 ? Text(text[0], font_size) : ctor == 1 ? Tex(text, font_size) : MathTex(text, font_size);
+            t.submobjects.erase(t.submobjects.begin() + 1);  // remove(self.label), then add(new label)
+            brace_put_at_tip(*brace, *label, true, 0.25);
+            t.submobjects.push_back(label);
+            t.hidden_parts.erase("label");
+        };
+        v.push_back(Mth("shift_brace", {pos(Pm("obj")), Pf("buff", 0.2, 0, 2), Pf("sharpness", 2.0, 0, 10)}, [other, shift_brace](VMobject& t, auto& p, BuildCtx& c) {
+            auto o = other(c, p, "obj");
+            if (!o) throw std::runtime_error("shift_brace: there is no object named '" + p.s("obj") + "'");
+            shift_brace(t, o, p.f("buff", 0.2), p.f("sharpness", 2));
+        }, "brace_label.shift_brace(obj): a new brace around obj; the label moves to its tip."));
+        auto text = P("text", PK::StringList, json::array({"text"}), "the strings of the new label");
+        text.positional = text.variadic = true;
+        v.push_back(Mth("change_label", {text, Pf("font_size", 48.0, 4, 200)}, [change_label](VMobject& t, auto& p, auto&) {
+            change_label(t, p.strings("text"), p.f("font_size", 48));
+        }, "brace_label.change_label(\"new\"): a new label at the tip of the brace."));
+        v.push_back(Mth("change_brace_label", {pos(Pm("obj")), text, Pf("font_size", 48.0, 4, 200)}, [other, shift_brace, change_label](VMobject& t, auto& p, BuildCtx& c) {
+            auto o = other(c, p, "obj");
+            if (!o) throw std::runtime_error("change_brace_label: there is no object named '" + p.s("obj") + "'");
+            shift_brace(t, o, 0.2, 2);
+            change_label(t, p.strings("text"), p.f("font_size", 48));
+        }, "brace_label.change_brace_label(obj, \"new\"): shift_brace(obj), then change_label."));
+    }
+    v.push_back(Mth("put_at_tip", {pos(Pm("mob")), P("use_next_to", PK::Bool, true), Pf("buff", 0.25, 0, 2)}, [other](VMobject& t, auto& p, BuildCtx& c) {
+        auto o = other(c, p, "mob");
+        if (!o) throw std::runtime_error("put_at_tip: there is no object named '" + p.s("mob") + "'");
+        brace_put_at_tip(t, *o, p.b("use_next_to", true), p.f("buff", 0.25));
+    }, "brace.put_at_tip(mob): puts the object next to the tip of the brace."));
+    // ---- Matrix and Table: colouring and backgrounds
+    {
+        auto colors = P("colors", PK::StringList, json::array({"RED", "GREEN"}), "one colour (or a list of colours) per column or row");
+        colors.positional = colors.variadic = colors.raw = true;
+        for (const char* which : {"column", "row"}) {
+            std::string by = which, name = "set_" + by + "_colors";
+            v.push_back(Mth(name, {colors}, [by, name](VMobject& t, auto& p, auto&) {
+                MobPtr self;
+                try { self = t.shared_from_this(); } catch (std::exception&) {}
+                auto parts = self ? matrix_table_part(self, by == "column" ? "get_columns" : "get_rows") : nullptr;
+                if (!parts) throw std::runtime_error(name + " is a method of Matrix and Table");
+                size_t k = 0;
+                for (auto& s : p.strings("colors")) {  // zip(colors, columns): one colour, or a list of colours, for each
+                    if (k >= parts->submobjects.size()) break;
+                    auto cols = colors_in(s);
+                    auto& part = parts->submobjects[k++];
+                    if (cols.size() == 1) part->set_color(cols[0]);
+                    else if (cols.size() > 1)
+                        for (auto* m : part->family()) { m->fill_color = m->stroke_color = cols[0]; m->fill_gradient = m->stroke_gradient = cols; }
+                }
+            }, "matrix." + name + "(RED, GREEN): the entries of each " + by + " get a colour."));
+        }
+        v.push_back(Mth("add_background_to_entries", {P("color", PK::Color, nullptr)}, [](VMobject& t, auto& p, auto&) {
+            MobPtr self;
+            try { self = t.shared_from_this(); } catch (std::exception&) {}
+            auto entries = self ? matrix_table_part(self, "get_entries") : nullptr;
+            if (!entries) throw std::runtime_error("add_background_to_entries is a method of Matrix and Table");
+            for (auto& e : entries->submobjects) {
+                auto r = BackgroundRectangle(*e, 0, 0.75);
+                if (p.is_set("color")) r->fill_color = r->stroke_color = p.color("color");
+                e->submobjects.insert(e->submobjects.begin(), r);
+                e->hidden_parts["background_rectangle"] = r;
+            }
+        }, "matrix.add_background_to_entries(): a black rectangle behind each entry."));
+        auto at = P("pos", PK::Python, "(1, 1)", "(row, column), counted from 1");
+        at.positional = true;
+        v.push_back(Mth("add_highlighted_cell", {at, P("color", PK::Color, "#FFFF00"), Pf("fill_opacity", 0.75, 0, 1), Pf("buff", 0.0, 0, 2)},
+                        [](VMobject& t, auto& p, auto&) {
+            MobPtr self;
+            try { self = t.shared_from_this(); } catch (std::exception&) {}
+            if (!self || !self->attrs.count("t_rows")) throw std::runtime_error("add_highlighted_cell is a method of Table");
+            std::vector<int> at;
+            for (double x : numbers_in(p.is_set("pos") ? p.s("pos") : "(1, 1)")) at.push_back((int)x);
+            auto cell = table_cell(self, at);
+            auto bg = BackgroundRectangle(*cell, p.f("buff", 0.0), p.f("fill_opacity", 0.75));
+            bg->fill_color = bg->stroke_color = p.color("color", parse_color("#FFFF00"));
+            t.submobjects.insert(t.submobjects.begin(), bg);  // add_to_back
+            matrix_table_part(self, "get_entries", at)->hidden_parts["background_rectangle"] = bg;
+        }, "table.add_highlighted_cell((2, 2), color=GREEN): a coloured rectangle behind one cell."));
+    }
+    {
+        auto add_bg = [](VMobject& t, const ParamReader& p) {
+            auto r = BackgroundRectangle(t, 0, p.f("opacity", 0.75));
+            if (p.is_set("color")) r->set_color(p.color("color"));
+            t.submobjects.insert(t.submobjects.begin(), r);
+        };
+        std::vector<ParamDef> bg_params = {P("color", PK::Color, nullptr), Pf("opacity", 0.75, 0, 1)};
+        v.push_back(Mth("add_background_rectangle", bg_params, [add_bg](VMobject& t, auto& p, auto&) { add_bg(t, p); },
+                        "mobject.add_background_rectangle(): a dark rectangle behind it."));
+        // mobject.py:2151-2165: the same for every submobject / every family member with points
+        v.push_back(Mth("add_background_rectangle_to_submobjects", bg_params, [add_bg](VMobject& t, auto& p, auto&) {
+            auto subs = t.submobjects;
+            for (auto& m : subs) add_bg(*m, p);
+        }, "mobject.add_background_rectangle_to_submobjects(): a background rectangle behind each submobject."));
+        v.push_back(Mth("add_background_rectangle_to_family_members_with_points", bg_params, [add_bg](VMobject& t, auto& p, auto&) {
+            for (auto* m : t.family_with_points()) add_bg(*m, p);
+        }, "mobject.add_background_rectangle_to_family_members_with_points()."));
+    }
+    v.push_back(Mth("put_start_and_end_on", {pos(Pv("start", V(LEFT))), pos(Pv("end", V(RIGHT)))}, [](VMobject& t, auto& p, BuildCtx& c) {
+        Vec3 cs, ce;
+        line_ends(t, cs, ce);
+        if ((ce - cs).norm() < 1e-8) {
+            if (t.type_name == "Line" && t.attrs.count("ln_arc")) {  // Line: rebuilt between the new ends first (a collapsed line has lost them)
+                line_set_points_by_ends(t, p.vec("start"), p.vec("end"), t.attrs.at("ln_buff"), t.attrs.at("ln_arc"));
+            } else if (c.warnings) {  // a closed loop or a zero-length mobject is only shifted to the start point
+                c.warnings->push_back("put_start_and_end_on has been called on a closed loop or zero-length mobject. " + t.type_name +
+                                      " will be shifted to start point instead.");
+            }
+        }
+        put_start_and_end_on(t, p.vec("start"), p.vec("end"));  // an Arrow keeps its tip size (Arrow.scale)
+    }, "line.put_start_and_end_on(start, end)"));
+    // ---- Line: set_angle, set_path_arc, set_points_by_ends (line.py:118, 201, 266); Arc.move_arc_center_to (arc.py:430)
+    v.push_back(Mth("set_angle", {pos(Pa("angle", PI / 4)), Pv("about_point", nullptr)}, [](VMobject& t, auto& p, auto&) {
+        Vec3 s0, e0;
+        line_ends(t, s0, e0);
+        Vec3 d = e0 - s0;
+        t.rotate(p.f("angle") - std::atan2(d.y, d.x), OUT, p.is_set("about_point") ? p.vec("about_point") : s0);
+    }, "line.set_angle(angle): rotate about the start so that the line has this angle."));
+    v.push_back(Mth("set_path_arc", {pos(Pa("new_value", 0.0))}, [](VMobject& t, auto& p, BuildCtx& c) {
+        if (t.type_name != "Line" || !t.attrs.count("ln_arc")) {
+            if (c.warnings) c.warnings->push_back("set_path_arc is only available for Line; " + t.type_name + " was left as it is");
+            return;
+        }
+        t.attrs["ln_arc"] = p.f("new_value");  // init_points(): generate_points() from the stored start / end
+        line_set_points_by_ends(t, Vec3(t.attrs.at("ln_sx"), t.attrs.at("ln_sy"), t.attrs.at("ln_sz")),
+                                Vec3(t.attrs.at("ln_ex"), t.attrs.at("ln_ey"), t.attrs.at("ln_ez")), t.attrs.at("ln_buff"), t.attrs.at("ln_arc"));
+    }, "line.set_path_arc(angle): make the line an arc of this angle (0: straight)."));
+    {
+        auto Pend2 = [](const char* n, const Vec3& def) { auto q = Pmp(n); q.required = false; q.def = V(def); return q; };
+        v.push_back(Mth("set_points_by_ends", {pos(Pend2("start", LEFT)), pos(Pend2("end", RIGHT)), pos(Pf("buff", 0.0, 0, 2)), pos(Pa("path_arc", 0.0))},
+                        [](VMobject& t, auto& p, BuildCtx& c) {
+            if (t.type_name != "Line" || !t.attrs.count("ln_arc")) {
+                if (c.warnings) c.warnings->push_back("set_points_by_ends is only available for Line; " + t.type_name + " was left as it is");
+                return;
+            }
+            Vec3 s0, e0;
+            line_endpoints(p, c, s0, e0);  // a mobject end is its boundary point towards the other end
+            // like Manim: path_arc decides whether it is an arc, the angle is the line's own path_arc
+            double arc = p.f("path_arc") != 0 ? (t.attrs.at("ln_arc") != 0 ? t.attrs.at("ln_arc") : p.f("path_arc")) : 0;
+            line_set_points_by_ends(t, s0, e0, p.f("buff"), arc);
+        }, "line.set_points_by_ends(start, end, buff=0, path_arc=0): new points between start and end (points or objects)."));
+    }
+    v.push_back(Mth("set_direction", {pos(Pv("direction", V(OUT)))}, [](VMobject& t, auto& p, auto&) {
+        if (t.type_name != "Cone" && t.type_name != "Cylinder" && t.type_name != "Line3D" && t.type_name != "Arrow3D")
+            throw std::runtime_error("set_direction is a method of Cone and Cylinder");
+        set_direction(t, p.vec("direction"));
+    }, "cone.set_direction(direction) / cylinder.set_direction(direction): turn the solid to point that way."));
+    v.push_back(Mth("pop_tips", {}, [](VMobject& t, auto&, auto&) {  // TipableVMobject.pop_tips(): the tips come off, the ends stay
+        Vec3 s0, e0;
+        line_ends(t, s0, e0);
+        size_t before = t.submobjects.size();
+        t.submobjects.erase(std::remove_if(t.submobjects.begin(), t.submobjects.end(), [](const MobPtr& c) { return is_arrow_tip(*c); }), t.submobjects.end());
+        if (t.submobjects.size() != before) put_start_and_end_on(t, s0, e0);
+    }, "arrow.pop_tips(): takes the tips off."));
+    v.push_back(Mth("move_arc_center_to", {pos(Pv("point", V(ORIGIN)))}, [](VMobject& t, auto& p, auto&) {
+        Vec3 c0;
+        arc_center_of(t, c0);
+        t.shift(p.vec("point") - c0);
+    }, "arc.move_arc_center_to(point): shift so that the centre of the arc is there."));
+    {
+        auto colors = P("colors", PK::StringList, json::array({"BLUE_D", "BLUE_E"}), "the colours of the checkerboard");
+        colors.positional = colors.variadic = colors.raw = true;
+        v.push_back(Mth("set_fill_by_checkerboard", {colors, Pf("opacity", nullptr, 0, 1)}, [](VMobject& t, auto& p, auto&) {
+            std::vector<Color> cols;
+            for (auto& s : p.strings("colors")) { auto c = colors_in(s); if (!c.empty()) cols.push_back(c[0]); }
+            if (cols.empty()) throw std::runtime_error("set_fill_by_checkerboard needs at least one colour");
+            for (auto& face : t.submobjects) {  // face (u_index + v_index) % n_colors
+                auto u = face->attrs.find("u_index"), w = face->attrs.find("v_index");
+                if (u == face->attrs.end() || w == face->attrs.end()) continue;
+                face->set_fill(cols[(size_t)((long long)(u->second + w->second) % (long long)cols.size())], p.is_set("opacity") ? p.f("opacity") : -1);
+            }
+        }, "surface.set_fill_by_checkerboard(RED, BLUE, opacity=0.5): the faces take these colours in turn."));
+    }
+    v.push_back(Mth("add_tip", {P("tip_shape", PK::Python, nullptr, "a tip class, e.g. ArrowCircleFilledTip or StealthTip"),
+                                Pf("tip_length", nullptr, 0.01, 2), Pf("tip_width", nullptr, 0.01, 2), P("at_start", PK::Bool, false)},
+                    [](VMobject& t, auto& p, auto&) {
+                        add_tip(t, p.s("tip_shape"), p.is_set("tip_length") ? p.f("tip_length") : -1, p.is_set("tip_width") ? p.f("tip_width") : -1,
+                                p.b("at_start"));
+                    }, "line.add_tip(tip_shape, tip_length, tip_width, at_start): an arrow tip on a line or an arc."));
+    v.push_back(Mth("set_length", {pos(Pf("length", 2.0, 0.1, 14))}, [](VMobject& t, auto& p, auto&) {
+        Vec3 s, e;
+        line_ends(t, s, e);
+        double len = (e - s).norm();
+        if (len <= 1e-12) return;
+        if (t.attrs.count("arrow")) arrow_scale(t, p.f("length") / len);
+        else t.scale(p.f("length") / len);
+    }, "line.set_length(length)"));
+    v.push_back(Mth("set_points_as_corners", {pos(P("points", PK::PointList, json::array({V(LEFT), V(UP), V(RIGHT)})))},
+                    [](VMobject& t, auto& p, auto&) { t.set_points_as_corners(p.points("points")); },
+                    "vmobject.set_points_as_corners(points): straight lines through the points."));
+    v.push_back(Mth("set_points_smoothly", {pos(P("points", PK::PointList, json::array({V(LEFT), V(UP), V(RIGHT)})))},
+                    [](VMobject& t, auto& p, auto&) { t.set_points_as_corners(p.points("points")); t.make_smooth(); },
+                    "vmobject.set_points_smoothly(points): a smooth curve through the points."));
+    // ---- path building (vectorized_mobject.py:796-1112)
+    {
+        auto pts = [](const char* n) { return pos(P(n, PK::PointList, json::array())); };
+        v.push_back(Mth("set_points", {pts("points")}, [](VMobject& t, auto& p, auto&) { t.points = p.points("points"); },
+                        "vmobject.set_points(points): the raw Bezier points (anchor, handle, handle, anchor, ...)."));
+        v.push_back(Mth("append_points", {pts("new_points")}, [](VMobject& t, auto& p, auto&) {
+            auto n = p.points("new_points");
+            t.points.insert(t.points.end(), n.begin(), n.end());
+        }, "vmobject.append_points(new_points)"));
+        v.push_back(Mth("clear_points", {}, [](VMobject& t, auto&, auto&) { t.clear_points(); }, "vmobject.clear_points()"));
+        v.push_back(Mth("start_new_path", {pos(Pv("point", V(ORIGIN)))}, [](VMobject& t, auto& p, auto&) { t.start_new_path(p.vec("point")); },
+                        "vmobject.start_new_path(point): begin a new subpath at this point."));
+        v.push_back(Mth("add_line_to", {pos(Pv("point", V(ORIGIN)))}, [](VMobject& t, auto& p, auto&) { t.add_line_to_checked(p.vec("point")); },
+                        "vmobject.add_line_to(point): a straight line from the end of the path."));
+        v.push_back(Mth("add_cubic_bezier_curve_to", {pos(Pv("handle1", V(ORIGIN))), pos(Pv("handle2", V(ORIGIN))), pos(Pv("anchor", V(ORIGIN)))},
+                        [](VMobject& t, auto& p, auto&) { t.add_cubic_bezier_curve_to(p.vec("handle1"), p.vec("handle2"), p.vec("anchor")); },
+                        "vmobject.add_cubic_bezier_curve_to(handle1, handle2, anchor)"));
+        v.push_back(Mth("add_cubic_bezier_curve", {pos(Pv("anchor1", V(ORIGIN))), pos(Pv("handle1", V(ORIGIN))), pos(Pv("handle2", V(ORIGIN))),
+                                                   pos(Pv("anchor2", V(ORIGIN)))},
+                        [](VMobject& t, auto& p, auto&) {
+                            t.points.insert(t.points.end(), {p.vec("anchor1"), p.vec("handle1"), p.vec("handle2"), p.vec("anchor2")});
+                        }, "vmobject.add_cubic_bezier_curve(anchor1, handle1, handle2, anchor2)"));
+        v.push_back(Mth("add_quadratic_bezier_curve_to", {pos(Pv("handle", V(ORIGIN))), pos(Pv("anchor", V(ORIGIN)))},
+                        [](VMobject& t, auto& p, auto&) { t.add_quadratic_bezier_curve_to(p.vec("handle"), p.vec("anchor")); },
+                        "vmobject.add_quadratic_bezier_curve_to(handle, anchor)"));
+        auto smooth = P("points", PK::PointList, json::array());
+        smooth.positional = smooth.variadic = true;
+        v.push_back(Mth("add_smooth_curve_to", {smooth}, [](VMobject& t, auto& p, auto&) { t.add_smooth_curve_to(p.points("points")); },
+                        "vmobject.add_smooth_curve_to(anchor) or (handle, anchor): continue smoothly."));
+        v.push_back(Mth("add_points_as_corners", {pts("points")}, [](VMobject& t, auto& p, auto&) { t.add_points_as_corners(p.points("points")); },
+                        "vmobject.add_points_as_corners(points): straight lines through the points, from the end of the path."));
+        v.push_back(Mth("close_path", {}, [](VMobject& t, auto&, auto&) { t.close_path(); }, "vmobject.close_path()"));
+        v.push_back(Mth("add_subpath", {pts("points")}, [](VMobject& t, auto& p, auto&) {
+            auto n = p.points("points");
+            if (n.size() % 4) throw std::runtime_error("add_subpath: the number of points must be a multiple of 4");
+            t.points.insert(t.points.end(), n.begin(), n.end());
+        }, "vmobject.add_subpath(points)"));
+    }
+    v.push_back(Mth("reverse_direction", {}, [](VMobject& t, auto&, auto&) { t.reverse_points(); }, "vmobject.reverse_direction()"));
+    v.push_back(Mth("apply_matrix", {pos(P("matrix", PK::Python, "[[1, 1], [0, 1]]", "2 x 2 or 3 x 3")), Pv("about_point", nullptr), Pv("about_edge", nullptr)},
+                    [](VMobject& t, auto& p, auto&) {
+        Vec3 about_q = ORIGIN;  // apply_matrix works about the origin unless about_point / about_edge is given
+        if (p.is_set("about_point") || p.is_set("about_edge")) about_q = about(t, p);
+        auto n = numbers_in(p.s("matrix"));
+        if (n.size() != 4 && n.size() != 9) throw std::runtime_error("apply_matrix: expected a 2 x 2 or 3 x 3 matrix of numbers");
+        double m[3][3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
+        int dim = n.size() == 4 ? 2 : 3;
+        for (int r = 0; r < dim; ++r) for (int c = 0; c < dim; ++c) m[r][c] = n[(size_t)(r * dim + c)];
+        t.apply_points([&](const Vec3& q0) {
+            Vec3 q = q0 - about_q;
+            return Vec3(m[0][0] * q.x + m[0][1] * q.y + m[0][2] * q.z, m[1][0] * q.x + m[1][1] * q.y + m[1][2] * q.z,
+                        m[2][0] * q.x + m[2][1] * q.y + m[2][2] * q.z) + about_q;
+        });
+    }, "mobject.apply_matrix(matrix): a linear map about the origin."));
+    v.push_back(Mth("apply_function", {pos(P("function", PK::Python, "lambda p: p + 0.2 * np.sin(p[1]) * RIGHT", "a Python lambda point -> point"))},
+                    [](VMobject& t, auto& p, auto&) { Lambda f(p.s("function")); t.apply_function([&](const Vec3& q) { return f.map(q); }); },
+                    "mobject.apply_function(lambda p: ...): moves every point."));
+    v.push_back(Mth("apply_complex_function", {pos(P("function", PK::Python, "lambda z: z**2", "a Python lambda complex -> complex")), Pv("about_point", nullptr),
+                                               Pv("about_edge", nullptr)},
+                    [](VMobject& t, auto& p, auto&) {
+                        Lambda f(p.s("function"));
+                        Vec3 q = ORIGIN;  // apply_function: about the origin unless about_point / about_edge is given
+                        if (p.is_set("about_point") || p.is_set("about_edge")) q = about(t, p);
+                        t.apply_function([&](const Vec3& pt) {
+                            Vec3 r = pt - q, o = r;
+                            f.complex_map(r.x, r.y, 0, o.x, o.y);  // R3_func: the z coordinate stays
+                            return Vec3(o.x, o.y, r.z) + q;
+                        });
+                    }, "mobject.apply_complex_function(lambda z: z**2): x and y are the real and imaginary part."));
+    v.push_back(Mth("space_out_submobjects", {pos(Pf("factor", 1.5, 0.1, 5)), Pv("about_point", nullptr), Pv("about_edge", nullptr)},
+                    [](VMobject& t, auto& p, auto&) {
+                        double f = p.f("factor", 1.5);
+                        t.scale(f, about(t, p));
+                        auto subs = t.submobjects;
+                        for (auto& s : subs) s->scale(1.0 / f);  // (each about its own centre)
+                    }, "mobject.space_out_submobjects(factor=1.5): the parts move apart, they keep their size."));
+    v.push_back(Mth("stretch_about_point", {pos(Pf("factor", 2.0, 0, 5)), pos(Pi("dim", 0, 0, 2)), pos(Pv("point", V(ORIGIN)))},
+                    [](VMobject& t, auto& p, auto&) {
+                        int dim = p.i("dim");
+                        double f = p.f("factor");
+                        Vec3 q = p.vec("point", ORIGIN);
+                        t.apply_points([&](const Vec3& pt) {
+                            Vec3 r = pt;
+                            double& c = dim == 0 ? r.x : dim == 1 ? r.y : r.z;
+                            c = coord(q, dim) + f * (c - coord(q, dim));
+                            return r;
+                        });
+                    }, "mobject.stretch_about_point(factor, dim, point)"));
+    v.push_back(Mth("pose_at_angle", {Pv("about_point", nullptr), Pv("about_edge", nullptr)},
+                    [](VMobject& t, auto& p, auto&) { t.rotate(TAU / 14, RIGHT + UP, about(t, p)); },
+                    "mobject.pose_at_angle(): rotated by TAU / 14 about RIGHT + UP (a 3D look)."));
+    v.push_back(Mth("align_on_border", {pos(Pv("direction", V(LEFT))), pos(Pf("buff", 0.5, 0, 2))},
+                    [](VMobject& t, auto& p, auto&) { t.to_edge(p.vec("direction"), p.f("buff")); },
+                    "mobject.align_on_border(direction, buff): what to_edge does."));
+    v.push_back(Mth("apply_function_to_position", {pos(P("function", PK::Python, "lambda p: p + RIGHT", "a Python lambda point -> point"))},
+                    [](VMobject& t, auto& p, auto&) { Lambda f(p.s("function")); t.move_to(f.map(t.get_center())); },
+                    "mobject.apply_function_to_position(f): moves the centre to f(centre)."));
+    v.push_back(Mth("apply_function_to_submobject_positions", {pos(P("function", PK::Python, "lambda p: p + RIGHT", "a Python lambda point -> point"))},
+                    [](VMobject& t, auto& p, auto&) {
+                        Lambda f(p.s("function"));
+                        auto subs = t.submobjects;
+                        for (auto& s : subs) s->move_to(f.map(s->get_center()));
+                    }, "mobject.apply_function_to_submobject_positions(f): each submobject's centre goes to f(centre)."));
+    v.push_back(Mth("reverse_points", {}, [](VMobject& t, auto&, auto&) { for (auto* m : t.family_with_points()) m->reverse_points(); },
+                    "mobject.reverse_points(): the point arrays of every part are reversed."));
+    v.push_back(Mth("repeat", {pos(Pi("count", 2, 1, 20))}, [](VMobject& t, auto& p, auto&) {
+        int count = p.i("count", 2);
+        if (count < 1) throw std::runtime_error("reduce() of empty iterable with no initial value");
+        for (auto* m : t.family_with_points()) {
+            auto base = m->points;
+            for (int k = 1; k < count; ++k) m->points.insert(m->points.end(), base.begin(), base.end());
+        }
+    }, "mobject.repeat(count): the points are repeated (makes transitions nicer)."));
+    v.push_back(Mth("match_updaters", {pos(Pm("mobject"))}, [other](VMobject& t, auto& p, BuildCtx& c) {
+        auto o = other(c, p, "mobject");
+        if (!o) return;
+        for (auto* f : t.family()) { f->updaters.clear(); f->updater_sources.clear(); }  // clear_updaters(), then the updaters of the other (not its parts)
+        auto copy = o->updaters;
+        auto sources = o->updater_sources;
+        sources.resize(copy.size());
+        t.updaters.insert(t.updaters.end(), copy.begin(), copy.end());
+        t.updater_sources.insert(t.updater_sources.end(), sources.begin(), sources.end());
+    }, "mobject.match_updaters(other): the updaters of the other object replace this one's."));
+    v.push_back(Mth("set_z", {pos(Pf("z", 0.0, -8, 8)), Pv("direction", V(ORIGIN))},
+                    [](VMobject& t, auto& p, auto&) { set_coord(t, p.f("z"), 2, p.vec("direction", ORIGIN)); }, "mobject.set_z(value)"));
+    for (int dim : {1, 0})
+        v.push_back(Mth(dim ? "divide_horizontally" : "divide_vertically",
+                        {pos(P("p_list", PK::FloatList, json::array({0.5}))), P("colors", PK::Python, nullptr, "a list of colours"),
+                         Pv("vect", V(dim ? DOWN : RIGHT))},
+                        [dim](VMobject& t, auto& p, auto&) {
+                            auto colors = p.is_set("colors") ? colors_in(p.s("colors"))
+                                        : dim ? std::vector<Color>{parse_color("GREEN_E"), parse_color("BLUE_E")}
+                                              : std::vector<Color>{parse_color("MAROON_B"), parse_color("YELLOW")};
+                            sample_space_divide(t, p.floats("p_list"), dim, colors, p.vec("vect", dim ? DOWN : RIGHT));
+                        }, "SampleSpace: split the rectangle into parts with these proportions."));
+    v.push_back(Mth("add_title", {pos(P("title", PK::String, "Sample space")), Pf("buff", 0.25, 0, 2)}, [](VMobject& t, auto& p, auto&) {
+        if (t.type_name != "SampleSpace") throw std::runtime_error("add_title() needs a SampleSpace");
+        sample_space_add_title(t, p.s("title", "Sample space"), p.f("buff", 0.25));
+    }, "space.add_title(\"title\"): a Tex above the SampleSpace."));
+    v.push_back(Mth("add_braces_and_labels", {}, [](VMobject& t, auto&, auto&) {
+        if (t.type_name != "SampleSpace") throw std::runtime_error("add_braces_and_labels() needs a SampleSpace");
+        sample_space_add_braces_and_labels(t);
+    }, "space.add_braces_and_labels(): the braces and labels made by get_*_braces_and_labels are added."));
+    v.push_back(Mth("add_label", {pos(P("label", PK::String, ""))}, [](VMobject&, auto&, auto&) {},
+                    "space.add_label(label): Manim only remembers the text (self.label)."));
+    // VMobject.set_color / set_fill / set_stroke / set_background_stroke / set_style (vectorized_mobject.py:282-432): a colour list is a
+    // gradient, family=False leaves the submobjects alone, background=True is the stroke behind the fill
+    auto nodes_of = [](VMobject& t, const ParamReader& p) { return p.b("family", true) ? t.family() : std::vector<VMobject*>{&t}; };
+    v.push_back(Mth("set_color", {pos(P("color", PK::Color, "#FFFF00")), P("family", PK::Bool, true)},
+                    [nodes_of](VMobject& t, auto& p, auto&) {
+                        auto cols = p.colors("color");
+                        for (auto* m : nodes_of(t, p)) { set_fill_node(*m, cols, false, 0); set_stroke_node(*m, cols, false, 0, false, 0, false); if (m->image && !cols.empty()) m->tint_image(cols[0]); }
+                    }, "mobject.set_color(RED) or set_color([RED, BLUE]): fill and stroke (a list is a gradient)."));
+    // Mobject.fade_to (mobject.py:2248): every part with points goes a part of the way to the colour (opacities stay)
+    v.push_back(Mth("fade_to", {pos(P("color", PK::Color, "#000000")), pos(Pf("alpha", 0.5, 0, 1)), P("family", PK::Bool, true)},
+                    [](VMobject& t, auto& p, auto&) {
+                        Color target = p.color("color", parse_color("BLACK"));
+                        double alpha = p.f("alpha", 0.5);
+                        std::function<void(VMobject&, bool)> fade = [&](VMobject& m, bool family) {
+                            if (!m.points.empty()) {
+                                Color c = Color::interp(m.get_color(), target, alpha);
+                                set_fill_node(m, {c}, false, 0);
+                                set_stroke_node(m, {c}, false, 0, false, 0, false);
+                            }
+                            if (family) for (auto& s : m.submobjects) fade(*s, true);  // (the recursion always uses family=True)
+                        };
+                        fade(t, p.b("family", true));
+                    }, "mobject.fade_to(BLACK, 0.5): the colour goes half-way to the other colour."));
+    // Mobject.to_original_color: set_color(self.color), the colour the mobject was made with
+    v.push_back(Mth("to_original_color", {}, [](VMobject& t, auto&, auto&) {
+        Color c = parse_color("WHITE");
+        if (t.attrs.count("orig_color_r")) c = Color{t.attrs["orig_color_r"], t.attrs["orig_color_g"], t.attrs["orig_color_b"], 1};
+        t.set_color(c);
+    }, "mobject.to_original_color(): back to the colour it was made with."));
+    // Manim's defaults are None: what is not given stays as it is
+    v.push_back(Mth("set_fill", {pos(P("color", PK::Color, nullptr)), pos(Pf("opacity", nullptr, 0, 1)), P("family", PK::Bool, true)},
+                    [nodes_of](VMobject& t, auto& p, auto&) {
+                        auto cols = p.colors("color");
+                        for (auto* m : nodes_of(t, p)) {
+                            if (cols.size() == 1) m->fill_gradient.clear();
+                            set_fill_node(*m, cols, p.is_set("opacity"), p.f("opacity"));
+                        }
+                    }, "mobject.set_fill(color, opacity, family=True)"));
+    v.push_back(Mth("set_stroke", {pos(P("color", PK::Color, nullptr)), pos(Pf("width", nullptr, 0, 20)), Pf("opacity", nullptr, 0, 1),
+                                   P("background", PK::Bool, false), P("family", PK::Bool, true)},
+                    [nodes_of](VMobject& t, auto& p, auto&) {
+                        auto cols = p.colors("color");
+                        for (auto* m : nodes_of(t, p)) {
+                            if (cols.size() == 1) m->stroke_gradient.clear();
+                            set_stroke_node(*m, cols, p.is_set("width"), p.f("width"), p.is_set("opacity"), p.f("opacity"), p.b("background"));
+                        }
+                    }, "mobject.set_stroke(color, width, opacity, background=False, family=True)"));
+    v.push_back(Mth("set_background_stroke", {pos(P("color", PK::Color, nullptr)), pos(Pf("width", nullptr, 0, 20)), Pf("opacity", nullptr, 0, 1),
+                                              P("family", PK::Bool, true)},
+                    [nodes_of](VMobject& t, auto& p, auto&) {
+                        auto cols = p.colors("color");
+                        for (auto* m : nodes_of(t, p)) set_stroke_node(*m, cols, p.is_set("width"), p.f("width"), p.is_set("opacity"), p.f("opacity"), true);
+                    }, "mobject.set_background_stroke(color=BLACK, width=8): a stroke behind the fill (set_stroke(background=True))."));
+    v.push_back(Mth("set_style", {P("fill_color", PK::Color, nullptr), Pf("fill_opacity", nullptr, 0, 1), P("stroke_color", PK::Color, nullptr),
+                                  Pf("stroke_width", nullptr, 0, 20), Pf("stroke_opacity", nullptr, 0, 1),
+                                  P("background_stroke_color", PK::Color, nullptr), Pf("background_stroke_width", nullptr, 0, 20),
+                                  Pf("background_stroke_opacity", nullptr, 0, 1), Pf("sheen_factor", nullptr, -1, 1), Pv("sheen_direction", nullptr),
+                                  P("family", PK::Bool, true)},
+                    [nodes_of](VMobject& t, auto& p, auto&) {
+                        auto fc = p.colors("fill_color"), sc = p.colors("stroke_color"), bc = p.colors("background_stroke_color");
+                        for (auto* m : nodes_of(t, p)) {
+                            if (fc.size() == 1) m->fill_gradient.clear();
+                            set_fill_node(*m, fc, p.is_set("fill_opacity"), p.f("fill_opacity"));
+                            if (sc.size() == 1) m->stroke_gradient.clear();
+                            set_stroke_node(*m, sc, p.is_set("stroke_width"), p.f("stroke_width"), p.is_set("stroke_opacity"), p.f("stroke_opacity"), false);
+                            set_stroke_node(*m, bc, p.is_set("background_stroke_width"), p.f("background_stroke_width"),
+                                            p.is_set("background_stroke_opacity"), p.f("background_stroke_opacity"), true);
+                            if (p.is_set("sheen_factor") && p.f("sheen_factor") != 0) {  // set_sheen: the colour is set again, which ends a gradient
+                                m->sheen_factor = p.f("sheen_factor");
+                                if (p.is_set("sheen_direction")) m->sheen_direction = p.vec("sheen_direction");
+                                m->fill_gradient.clear(); m->stroke_gradient.clear();
+                            } else if (p.is_set("sheen_direction") && p.is_set("sheen_factor")) m->sheen_direction = p.vec("sheen_direction");
+                        }
+                    }, "mobject.set_style(fill_opacity=1, stroke_width=2, ...): what is given changes, the rest stays."));
+    v.push_back(Mth("set_shade_in_3d", {pos(P("value", PK::Bool, true)), P("z_index_as_group", PK::Bool, false)},
+                    [](VMobject& t, auto& p, auto&) { for (auto* m : t.family()) m->shade_in_3d = p.b("value", true); },
+                    "mobject.set_shade_in_3d(): the shape is shaded by the light and depth-sorted in a 3D scene."));
+    v.push_back(Mth("set_sheen", {pos(Pf("factor", 0.0, -1, 1)), pos(P("direction", PK::Vec3, nullptr)), P("family", PK::Bool, true)},
+                    [](VMobject& t, auto& p, auto&) {
+                        std::vector<VMobject*> fam = p.b("family", true) ? t.family() : std::vector<VMobject*>{&t};
+                        for (auto* m : fam) {
+                            m->sheen_factor = p.f("factor");
+                            if (p.is_set("direction")) m->sheen_direction = p.vec("direction");
+                            if (p.f("factor") != 0) { m->fill_gradient.clear(); m->stroke_gradient.clear(); }  // "Reset color to put sheen_factor into effect"
+                        }
+                    },
+                    "mobject.set_sheen(0.3, UL): a second colour, brighter (or darker if negative) by this much, towards a direction."));
+    v.push_back(Mth("set_sheen_direction", {pos(Pv("direction", V(Vec3{-1, 1, 0}))), P("family", PK::Bool, true)},
+                    [nodes_of](VMobject& t, auto& p, auto&) { for (auto* m : nodes_of(t, p)) m->sheen_direction = p.vec("direction"); },
+                    "mobject.set_sheen_direction(UP)"));
+    v.push_back(Mth("rotate_sheen_direction", {pos(Pa("angle", PI / 2)), Pv("axis", V(OUT)), P("family", PK::Bool, true)},
+                    [nodes_of](VMobject& t, auto& p, auto&) {
+                        for (auto* m : nodes_of(t, p)) m->sheen_direction = rotate_vec(m->sheen_direction, p.f("angle"), p.vec("axis", OUT));
+                    }, "mobject.rotate_sheen_direction(angle)"));
+    v.push_back(Mth("set_cap_style", {pos(P("cap_style", PK::Python, "CapStyleType.AUTO", "CapStyleType.AUTO, ROUND, BUTT or SQUARE"))},
+                    [](VMobject& t, auto& p, auto&) { t.cap_style = cap_style_of(p.s("cap_style", "AUTO")); },  // (this mobject only, as Manim)
+                    "mobject.set_cap_style(CapStyleType.ROUND): the ends of the strokes."));
+    v.push_back(Mth("set_opacity", {pos(Pf("opacity", 0.5, 0, 1))}, [](VMobject& t, auto& p, auto&) { t.set_opacity(p.f("opacity")); }));
+    v.push_back(Mth("fade", {pos(Pf("darkness", 0.5, 0, 1))}, [](VMobject& t, auto& p, auto&) { t.fade(p.f("darkness")); },
+                    "mobject.fade(darkness) - make it more transparent."));
+    v.push_back(Mth("set_z_index", {pos(Pf("z_index_value", 1.0, -10, 10)), P("family", PK::Bool, true)},
+                    [](VMobject& t, auto& p, auto&) {
+                        if (p.b("family", true)) { for (auto* x : t.family()) x->z_index = p.f("z_index_value"); }
+                        else t.z_index = p.f("z_index_value");
+                    }));
+
+    // ---- groups
+    v.push_back(Mth("arrange", {pos(Pv("direction", V(RIGHT))), Pf("buff", 0.25, 0, 2), P("center", PK::Bool, true),
+                                Pv("aligned_edge", V(ORIGIN)), Pv("coor_mask", V(Vec3{1, 1, 1})),
+                                Pi("index_of_submobject_to_align", nullptr, -100, 100)},
+                    [](VMobject& t, auto& p, auto&) {
+                        // m2.next_to(m1, direction, buff, **kwargs) for every neighbouring pair (mobject.py:2737-2765)
+                        Vec3 dir = p.vec("direction"), edge = p.vec("aligned_edge", ORIGIN), mask = p.vec("coor_mask", Vec3{1, 1, 1});
+                        bool by_index = p.is_set("index_of_submobject_to_align");
+                        long idx = by_index ? p.i("index_of_submobject_to_align") : 0;
+                        auto pick = [&](VMobject& m) -> VMobject* {
+                            if (!by_index) return &m;
+                            long n = (long)m.submobjects.size();
+                            if (idx < -n || idx >= n) throw std::runtime_error("arrange: index_of_submobject_to_align out of range");
+                            return m.submobjects[(size_t)(idx < 0 ? idx + n : idx)].get();
+                        };
+                        for (size_t i = 1; i < t.submobjects.size(); ++i) {
+                            VMobject& m2 = *t.submobjects[i];
+                            Vec3 target = pick(*t.submobjects[i - 1])->get_critical_point(edge + dir);
+                            Vec3 aligner = pick(m2)->get_critical_point(edge - dir);
+                            Vec3 d = target - aligner + dir * p.f("buff");
+                            m2.shift({d.x * mask.x, d.y * mask.y, d.z * mask.z});
+                        }
+                        if (p.b("center", true)) t.move_to(ORIGIN);
+                    },
+                    "group.arrange(direction, buff, center, aligned_edge) - put the members next to each other."));
+    v.push_back(Mth("arrange_in_grid", {Pi("rows", nullptr, 0, 20), Pi("cols", nullptr, 0, 20),
+                                        P("buff", PK::Python, nullptr, "a number, or (horizontal, vertical)"),
+                                        Pv("cell_alignment", V(ORIGIN)), P("row_alignments", PK::String, nullptr, "one of u c d per row, e.g. \"ucd\""),
+                                        P("col_alignments", PK::String, nullptr, "one of l c r per column, e.g. \"lcr\""),
+                                        P("row_heights", PK::Python, nullptr, "[1, None, 2]: a height per row (None: measured)"),
+                                        P("col_widths", PK::Python, nullptr, "[1, None, 2]: a width per column (None: measured)"),
+                                        P("flow_order", PK::String, "rd", "rd, dr, ...: where the next member goes")},
+                    [](VMobject& t, auto& p, auto&) {
+                        // Mobject.arrange_in_grid (mobject.py:2767-3020)
+                        std::vector<MobPtr> mobs = t.submobjects;
+                        Vec3 start_pos = t.get_center();
+                        // [1, None, 2] / (1, 2): the items of a list written as text; None is nullopt
+                        auto items = [](const json& r, const char* what) {
+                            std::vector<std::optional<double>> out;
+                            if (r.is_array()) { for (auto& x : r) out.push_back(x.is_number() ? std::optional<double>(x.get<double>()) : std::nullopt); return out; }
+                            std::string text = r.is_string() ? r.get<std::string>() : "";
+                            size_t a = text.find_first_not_of(" ");
+                            if (a == std::string::npos || (text[a] != '[' && text[a] != '(')) throw std::runtime_error(std::string("arrange_in_grid: cannot read ") + what + " " + text);
+                            text = text.substr(a + 1, text.rfind(text[a] == '[' ? ']' : ')') - a - 1);
+                            std::vector<std::string> parts;
+                            int depth = 0;
+                            std::string cur;
+                            for (char ch : text) {
+                                if (ch == '[' || ch == '(') ++depth;
+                                if (ch == ']' || ch == ')') --depth;
+                                if (ch == ',' && depth == 0) { parts.push_back(cur); cur.clear(); } else cur += ch;
+                            }
+                            parts.push_back(cur);
+                            for (auto part : parts) {
+                                size_t x = part.find_first_not_of(" "), y = part.find_last_not_of(" ");
+                                if (x == std::string::npos) continue;
+                                part = part.substr(x, y - x + 1);
+                                if (part == "None") { out.push_back(std::nullopt); continue; }
+                                if (part[0] == '*') {  // *[None]*4
+                                    size_t mul = part.rfind('*');
+                                    size_t open = part.find('['), close = part.find(']');
+                                    if (mul > 0 && open != std::string::npos && close != std::string::npos && close < mul) {
+                                        std::string one = part.substr(open + 1, close - open - 1);
+                                        int n = std::atoi(part.c_str() + mul + 1);
+                                        for (int k = 0; k < n; ++k) {
+                                            if (one.find("None") != std::string::npos) out.push_back(std::nullopt);
+                                            else out.push_back(Lambda("lambda t: " + one).number(0));
+                                        }
+                                        continue;
+                                    }
+                                    throw std::runtime_error(std::string("arrange_in_grid: cannot read ") + what + " " + part);
+                                }
+                                out.push_back(Lambda("lambda t: " + part).number(0));
+                            }
+                            return out;
+                        };
+                        std::vector<std::optional<double>> row_h, col_w;
+                        if (p.is_set("row_heights")) row_h = items(p.raw("row_heights"), "row_heights");
+                        if (p.is_set("col_widths")) col_w = items(p.raw("col_widths"), "col_widths");
+                        std::string row_al = p.s("row_alignments"), col_al = p.s("col_alignments");
+                        long rows = p.is_set("rows") ? p.i("rows") : 0, cols = p.is_set("cols") ? p.i("cols") : 0;
+                        // rows / cols given implicitly by the alignments or sizes
+                        if (cols <= 0) cols = p.is_set("col_alignments") ? (long)col_al.size() : p.is_set("col_widths") ? (long)col_w.size() : 0;
+                        if (rows <= 0) rows = p.is_set("row_alignments") ? (long)row_al.size() : p.is_set("row_heights") ? (long)row_h.size() : 0;
+                        long count = (long)mobs.size();
+                        if (rows <= 0 && cols <= 0) cols = (long)std::ceil(std::sqrt((double)count));
+                        if (rows <= 0) rows = (long)std::ceil(count / (double)cols);
+                        if (cols <= 0) cols = (long)std::ceil(count / (double)rows);
+                        if (rows * cols < count) throw std::runtime_error("arrange_in_grid: Too few rows and columns to fit all submobjetcs.");
+                        double buff_x = 0.25, buff_y = 0.25;
+                        if (p.is_set("buff")) {
+                            const json& r = p.raw("buff");
+                            if (r.is_number()) buff_x = buff_y = r.get<double>();
+                            else {
+                                auto b = items(r, "buff");
+                                if (b.size() == 2 && b[0] && b[1]) { buff_x = *b[0]; buff_y = *b[1]; }
+                                else if (b.size() == 1 && b[0]) buff_x = buff_y = *b[0];
+                                else throw std::runtime_error("arrange_in_grid: buff must be a number or (horizontal, vertical)");
+                            }
+                        }
+                        Vec3 cell = p.vec("cell_alignment", ORIGIN);
+                        auto init_alignments = [&](const std::string& al, bool given, long num, bool is_row, const char* name) {
+                            std::vector<Vec3> out;
+                            if (!given) { for (long k = 0; k < num; ++k) out.push_back(is_row ? Vec3{cell.x, 0, 0} : Vec3{0, cell.y, 0}); return out; }
+                            if ((long)al.size() != num) throw std::runtime_error(std::string("arrange_in_grid: ") + name + "_alignments has a mismatching size.");
+                            for (char ch : al) {
+                                if (is_row) out.push_back(ch == 'u' ? UP : ch == 'c' ? ORIGIN : ch == 'd' ? DOWN : throw std::runtime_error("arrange_in_grid: bad row_alignments"));
+                                else out.push_back(ch == 'l' ? LEFT : ch == 'c' ? ORIGIN : ch == 'r' ? RIGHT : throw std::runtime_error("arrange_in_grid: bad col_alignments"));
+                            }
+                            return out;
+                        };
+                        auto row_dirs = init_alignments(row_al, p.is_set("row_alignments"), rows, true, "row");
+                        auto col_dirs = init_alignments(col_al, p.is_set("col_alignments"), cols, false, "col");
+                        std::string flow = p.s("flow_order", "rd");
+                        std::function<long(long, long)> index;
+                        if (flow == "dr") index = [=](long r, long c) { return (rows - r - 1) + c * rows; };
+                        else if (flow == "dl") index = [=](long r, long c) { return (rows - r - 1) + (cols - c - 1) * rows; };
+                        else if (flow == "ur") index = [=](long r, long c) { return r + c * rows; };
+                        else if (flow == "ul") index = [=](long r, long c) { return r + (cols - c - 1) * rows; };
+                        else if (flow == "rd") index = [=](long r, long c) { return (rows - r - 1) * cols + c; };
+                        else if (flow == "ld") index = [=](long r, long c) { return (rows - r - 1) * cols + (cols - c - 1); };
+                        else if (flow == "ru") index = [=](long r, long c) { return r * cols + c; };
+                        else if (flow == "lu") index = [=](long r, long c) { return r * cols + (cols - c - 1); };
+                        else throw std::runtime_error("arrange_in_grid: flow_order must be one of the following values: \"dr\", \"rd\", \"ld\" \"dl\", \"ru\", \"ur\", \"lu\", \"ul\".");
+                        // the grid is filled from the bottom up
+                        std::reverse(row_dirs.begin(), row_dirs.end());
+                        std::reverse(row_h.begin(), row_h.end());
+                        std::vector<VMobject*> grid((size_t)(rows * cols), nullptr);  // nullptr: the placeholder (size 0)
+                        for (long r = 0; r < rows; ++r)
+                            for (long c = 0; c < cols; ++c) {
+                                long k = index(r, c);
+                                grid[(size_t)(r * cols + c)] = k < count ? mobs[(size_t)k].get() : nullptr;
+                            }
+                        std::vector<double> measured_h((size_t)rows, 0.0), measured_w((size_t)cols, 0.0);
+                        for (long r = 0; r < rows; ++r)
+                            for (long c = 0; c < cols; ++c)
+                                if (auto* m = grid[(size_t)(r * cols + c)]) {
+                                    measured_h[(size_t)r] = std::max(measured_h[(size_t)r], m->height());
+                                    measured_w[(size_t)c] = std::max(measured_w[(size_t)c], m->width());
+                                }
+                        auto init_sizes = [](const std::vector<std::optional<double>>& sizes, long num, const std::vector<double>& measures, const char* name) {
+                            if (!sizes.empty() && (long)sizes.size() != num) throw std::runtime_error(std::string("arrange_in_grid: ") + name + " has a mismatching size.");
+                            std::vector<double> out;
+                            for (long k = 0; k < num; ++k) out.push_back(!sizes.empty() && sizes[(size_t)k] ? *sizes[(size_t)k] : measures[(size_t)k]);
+                            return out;
+                        };
+                        auto heights = init_sizes(row_h, rows, measured_h, "row_heights");
+                        auto widths = init_sizes(col_w, cols, measured_w, "col_widths");
+                        double y = 0;
+                        for (long r = 0; r < rows; ++r) {
+                            double x = 0;
+                            for (long c = 0; c < cols; ++c) {
+                                if (auto* m = grid[(size_t)(r * cols + c)]) {
+                                    Vec3 al = row_dirs[(size_t)r] + col_dirs[(size_t)c];
+                                    Vec3 lo{x, y, 0}, hi{x + widths[(size_t)c], y + heights[(size_t)r], 0};  // the Line the member is moved to
+                                    auto pick = [](double d, double a, double b) { return d < 0 ? a : d > 0 ? b : (a + b) / 2; };
+                                    Vec3 target{pick(al.x, lo.x, hi.x), pick(al.y, lo.y, hi.y), 0};
+                                    m->shift(target - m->get_critical_point(al));
+                                }
+                                x += widths[(size_t)c] + buff_x;
+                            }
+                            y += heights[(size_t)r] + buff_y;
+                        }
+                        t.move_to(start_pos);
+                    },
+                    "group.arrange_in_grid(rows, cols, buff, cell_alignment, row_alignments, col_alignments, row_heights, col_widths, flow_order) - lay the members out in rows and columns."));
+    // ---- the order of the submobjects, and the shape of the curves
+    v.push_back(Mth("invert", {pos(P("recursive", PK::Bool, false))}, [](VMobject& t, auto& p, auto&) {
+        std::function<void(VMobject&, bool)> inv = [&](VMobject& m, bool recursive) {
+            if (recursive) for (auto& s : m.submobjects) inv(*s, true);
+            std::reverse(m.submobjects.begin(), m.submobjects.end());
+        };
+        inv(t, p.b("recursive"));
+    }, "group.invert(): the order of the submobjects is reversed (recursive=True: in the whole family)."));
+    v.push_back(Mth("shuffle", {pos(P("recursive", PK::Bool, false))}, [](VMobject& t, auto& p, auto&) {
+        std::mt19937 rng(12345);  // Manim uses an unseeded random.shuffle: any order is right; this one is repeatable
+        std::function<void(VMobject&, bool)> sh = [&](VMobject& m, bool recursive) {
+            if (recursive) for (auto& s : m.submobjects) sh(*s, true);
+            std::shuffle(m.submobjects.begin(), m.submobjects.end(), rng);
+        };
+        sh(t, p.b("recursive"));
+    }, "group.shuffle(): the submobjects in a random order."));
+    v.push_back(Mth("sort", {pos(P("point_to_num_func", PK::Python, "lambda p: p[0]", "a Python lambda point -> number (default: the x coordinate)")),
+                             P("submob_func", PK::Python, nullptr, "not available in the C++ engine")},
+                    [](VMobject& t, auto& p, auto&) {
+                        if (p.is_set("submob_func")) throw std::runtime_error("sort(submob_func=...) is not available in the C++ engine; use point_to_num_func");
+                        Lambda f(p.s("point_to_num_func", "lambda p: p[0]"));
+                        std::vector<std::pair<double, MobPtr>> keyed;
+                        for (auto& m : t.submobjects) keyed.push_back({f.call({ExprValue{m->get_center(), true}}).num(), m});
+                        std::stable_sort(keyed.begin(), keyed.end(), [](auto& a, auto& b) { return a.first < b.first; });
+                        for (size_t i = 0; i < keyed.size(); ++i) t.submobjects[i] = keyed[i].second;
+                    }, "group.sort(): the submobjects ordered by the x coordinate of their centre (or by point_to_num_func)."));
+    v.push_back(Mth("sort_submobjects", {pos(P("point_to_num_func", PK::Python, "lambda p: p[0]")), P("submob_func", PK::Python, nullptr)},
+                    [](VMobject& t, auto& p, auto& c) {
+                        if (p.is_set("submob_func")) throw std::runtime_error("sort_submobjects(submob_func=...) is not available in the C++ engine");
+                        Lambda f(p.s("point_to_num_func", "lambda p: p[0]"));
+                        std::vector<std::pair<double, MobPtr>> keyed;
+                        for (auto& m : t.submobjects) keyed.push_back({f.call({ExprValue{m->get_center(), true}}).num(), m});
+                        std::stable_sort(keyed.begin(), keyed.end(), [](auto& a, auto& b) { return a.first < b.first; });
+                        for (size_t i = 0; i < keyed.size(); ++i) t.submobjects[i] = keyed[i].second;
+                        (void)c;
+                    }, "group.sort_submobjects(): another name for sort()."));
+    v.push_back(Mth("shuffle_submobjects", {pos(P("recursive", PK::Bool, false))}, [](VMobject& t, auto& p, auto&) {
+        std::mt19937 rng(12345);
+        std::function<void(VMobject&, bool)> sh = [&](VMobject& m, bool recursive) {
+            if (recursive) for (auto& s : m.submobjects) sh(*s, true);
+            std::shuffle(m.submobjects.begin(), m.submobjects.end(), rng);
+        };
+        sh(t, p.b("recursive"));
+    }, "group.shuffle_submobjects(): another name for shuffle()."));
+    v.push_back(Mth("set_z_index_by_z_Point3D", {}, [](VMobject& t, auto&, auto&) {
+        double z = t.get_center().z;
+        for (auto* x : t.family()) x->z_index = z;
+    }, "mobject.set_z_index_by_z_Point3D(): z_index becomes the z coordinate of the centre."));
+    {
+        auto radius = Pf("radius", 0.5, -2, 2);
+        radius.or_list = true;
+        v.push_back(Mth("round_corners", {pos(radius), pos(P("evenly_distribute_anchors", PK::Bool, false)), pos(Pi("components_per_rounded_corner", 2, 2, 20))},
+                        [](VMobject& t, auto& p, auto&) {
+                            auto& r = p.raw("radius");
+                            std::vector<double> radii;
+                            bool list = r.is_array();
+                            if (list) for (auto& x : r) radii.push_back(x.is_number() ? x.template get<double>() : 0);
+                            else radii.push_back(p.f("radius", 0.5));
+                            round_corners(t, radii, list, p.b("evenly_distribute_anchors"), p.i("components_per_rounded_corner", 2));
+                        }, "polygram.round_corners(radius=0.5, evenly_distribute_anchors=False, components_per_rounded_corner=2): rounds off the corners of a polygon."));
+    }
+    v.push_back(Mth("make_smooth", {}, [](VMobject& t, auto&, auto&) { t.make_smooth(); },
+                    "vmobject.make_smooth(): smooth handles through the anchors of every subpath."));
+    v.push_back(Mth("make_jagged", {}, [](VMobject& t, auto&, auto&) { t.make_jagged(); },
+                    "vmobject.make_jagged(): every curve a straight segment between its anchors."));
+    v.push_back(Mth("change_anchor_mode", {pos(P("mode", PK::String, "smooth", "smooth or jagged"))}, [](VMobject& t, auto& p, auto&) {
+        std::string mode = p.s("mode", "smooth");
+        if (mode != "smooth" && mode != "jagged") throw std::runtime_error("mode must be either \"jagged\" or \"smooth\"");
+        t.change_anchor_mode(mode == "smooth");
+    }, "vmobject.change_anchor_mode(\"smooth\" or \"jagged\")"));
+    v.push_back(Mth("prepare_for_nonlinear_transform", {pos(Pi("num_inserted_curves", 50, 0, 200))}, [](VMobject& t, auto& p, auto&) {
+                        int want = p.i("num_inserted_curves", 50);  // NumberPlane / PolarPlane: more curves, so that apply_function bends the lines
+                        for (auto* m : t.family_with_points()) {
+                            int have = (int)m->num_curves();
+                            if (want > have) m->insert_n_curves(want - have);
+                        }
+                    }, "plane.prepare_for_nonlinear_transform(): inserts curves up to 50 in every part, for a smooth apply_function."));
+    v.push_back(Mth("insert_n_curves", {pos(Pi("n", 1, 0, 100))}, [](VMobject& t, auto& p, auto&) { t.insert_n_curves(p.i("n")); },
+                    "vmobject.insert_n_curves(n): n more curves, the shape stays."));
+    v.push_back(Mth("pointwise_become_partial", {pos(Pm("vmobject")), pos(Pf("a", 0.0, 0, 1)), pos(Pf("b", 1.0, 0, 1))},
+                    [other](VMobject& t, auto& p, BuildCtx& c) {
+                        auto o = other(c, p, "vmobject");
+                        if (o) t.pointwise_become_partial(*o, p.f("a"), p.f("b"), true);
+                    }, "vmobject.pointwise_become_partial(other, a, b): the points are the part of other between the proportions a and b."));
+    return v;
+}
+
+// `.animate.<method>` for a method: the target is a copy of the mobject with the method applied.
+static AnimationDef Animate(const MethodDef& m) {
+    std::vector<ParamDef> ps = {Pm("mobject")};
+    for (auto& p : m.params) ps.push_back(p);
+    auto apply = m.apply;
+    auto d = A("animate." + m.name, "Animate (.animate)", with_path(ps), [apply](const ParamReader& p, BuildCtx& ctx) -> AnimPtr {
+        auto mob = ctx.lookup(p.s("mobject"));
+        if (!mob) return nullptr;
+        // Keep copies: the target is computed later, in Animation::begin().
+        auto defs = std::make_shared<std::vector<ParamDef>>(p.defs());
+        auto vals = std::make_shared<json>(p.values());
+        BuildCtx c2 = ctx;
+        return mc::Animate(mob, [apply, defs, vals, c2](VMobject& t) mutable {
+            ParamReader r(*defs, *vals);
+            apply(t, r, c2);
+        }, 0, true);
+    });
+    d.animate_method = m.name;
+    d.doc = "mobject.animate." + m.name + "(...) - smoothly interpolates to the result of the method.";
+    return d;
+}
+
+// graph.animate.add_vertices / add_edges / remove_vertices / remove_edges (graph.py override_animate): the new mobjects are created
+// (Create), the removed ones are uncreated (Uncreate). The graph is edited when the animation begins, as Manim does it when
+// the animation is made; add_vertices adds its vertices to the graph when the animation is over (_on_finish).
+namespace {
+class GraphEditAnimation : public AnimationGroup {
+public:
+    using Edit = std::function<std::vector<MobPtr>(VMobject&, std::vector<GraphNewVertex>&)>;
+    GraphEditAnimation(MobPtr g, Edit edit, bool removes) : AnimationGroup({}), graph_(std::move(g)), edit_(std::move(edit)), removes_(removes) {}
+    void setup_scene(Scene& s) override { scene_ = &s; }
+    void begin() override {
+        std::vector<MobPtr> mobs = edit_(*graph_, pending_);
+        anims.clear();
+        for (auto& m : mobs) {
+            if (scene_ && !scene_->in_family(m.get())) scene_->add(m);  // Scene.add_mobjects_from_animations / the introducer
+            if (removes_) anims.push_back(Uncreate(m));
+            else anims.push_back(std::make_shared<Create>(m));
+        }
+        starts.assign(anims.size(), 0.0);
+        max_end = 1.0;
+        for (auto& a : anims) a->begin();
+    }
+    void clean_up_from_scene(Scene& s) override {
+        AnimationGroup::clean_up_from_scene(s);
+        for (auto& v : pending_) { s.remove(v.mobject); graph_attach_vertex(*graph_, v); }
+        pending_.clear();
+    }
+private:
+    MobPtr graph_;
+    Edit edit_;
+    bool removes_;
+    Scene* scene_ = nullptr;
+    std::vector<GraphNewVertex> pending_;
+};
+}  // namespace
+
+static AnimationDef GraphEdit(const MethodDef& m) {
+    std::vector<ParamDef> ps = {Pm("mobject")};
+    for (auto& p : m.params) ps.push_back(p);
+    std::string name = m.name;
+    auto d = A("animate." + name, "Animate (.animate)", ps, [name](const ParamReader& p, BuildCtx& ctx) -> AnimPtr {
+        auto g = ctx.lookup(p.s("mobject"));
+        if (!g) return nullptr;
+        if (!g->graph_info || g->graph_info->part != 0) throw std::runtime_error(name + " needs a Graph or DiGraph");
+        bool directed = g->type_name == "DiGraph";
+        GraphConfig cfg = graph_call_config(p, ctx, directed, name.find("vertices") != std::string::npos && name != "add_edges" ? "vertices" : "",
+                                            name.find("edges") != std::string::npos ? "edges" : "");
+        GraphEditAnimation::Edit edit;
+        if (name == "add_vertices") edit = [cfg](VMobject& t, std::vector<GraphNewVertex>& pending) {
+            pending = graph_create_vertices(t, cfg);
+            std::vector<MobPtr> out;
+            for (auto& v : pending) out.push_back(v.mobject);
+            return out;
+        };
+        else if (name == "add_edges") edit = [cfg](VMobject& t, std::vector<GraphNewVertex>&) { return graph_add_edges(t, cfg); };
+        else if (name == "remove_vertices") edit = [cfg](VMobject& t, std::vector<GraphNewVertex>&) { return graph_remove_vertices(t, cfg.vertices); };
+        else edit = [cfg](VMobject& t, std::vector<GraphNewVertex>&) { return graph_remove_edges(t, cfg.edges); };
+        return std::make_shared<GraphEditAnimation>(g, edit, name.rfind("remove", 0) == 0);
+    });
+    d.animate_method = name;
+    d.doc = "graph.animate." + name + "(...) - the new parts are created, the removed ones uncreated.";
+    return d;
+}
+
+static std::vector<AnimationDef> native_animations() {
+    std::vector<AnimationDef> v;
+    auto mob = [](BuildCtx& c, const ParamReader& p, const char* n = "mobject") { return c.lookup(p.s(n)); };
+
+    // ---- method calls as animations: obj.animate.a(...).b(...), ApplyMethod, ApplyFunction, the updater animations
+    {
+        // "scale(2).shift(UP)" -> a function applying those methods
+        auto chain_function = [](const std::string& chain, BuildCtx& ctx, const std::string& self = "") {
+            std::vector<MethodCall> calls;
+            std::string why;
+            BuildCtx c2 = ctx;
+            if (!chain.empty() && chain[0] == '=')
+                return std::function<void(VMobject&)>([chain, c2, self](VMobject& t) mutable {
+                    try { apply_statements(t, chain.substr(1), c2, self); } catch (std::exception& e) {  // at a frame: a warning, once
+                        std::string note = std::string("update function: ") + e.what();
+                        if (c2.warnings && std::find(c2.warnings->begin(), c2.warnings->end(), note) == c2.warnings->end()) c2.warnings->push_back(note);
+                    }
+                });
+            if (!method_chain_from_python(chain, calls, &why)) {
+                // m.move_to(axes.c2p(axes.p2c(line.get_center())[0], 1)): values read from the scene whenever it is applied
+                VMobject probe;
+                try { apply_method_chain(probe, chain, c2, self); } catch (std::exception&) {
+                    if (live_values(chain, c2, &probe, self) == chain) throw std::runtime_error(chain + ": " + why);
+                }
+                return std::function<void(VMobject&)>([chain, c2, self](VMobject& t) mutable { apply_method_chain(t, chain, c2, self); });
+            }
+            return std::function<void(VMobject&)>([calls, c2](VMobject& t) mutable {
+                for (auto& call : calls) {
+                    auto* md = Registry::get().method(call.name);
+                    if (!md) continue;
+                    ParamReader r(md->params, call.params);
+                    md->apply(t, r, c2);
+                }
+            });
+        };
+        // "lambda m, a: m.scale(2).shift(a * UP)" -> argument names and the calls after "m."
+        auto split_lambda = [](const std::string& text, std::vector<std::string>& names, std::string& chain) {
+            auto trim = [](std::string t) {
+                size_t a = t.find_first_not_of(" \t\n"), b = t.find_last_not_of(" \t\n");
+                return a == std::string::npos ? std::string() : t.substr(a, b - a + 1);
+            };
+            std::string s = trim(text);
+            size_t colon = s.find(':');
+            if (s.rfind("lambda", 0) != 0 || colon == std::string::npos) throw std::runtime_error("expected a lambda, e.g. lambda m: m.shift(UP)");
+            std::string name;
+            for (char ch : s.substr(6, colon - 6) + ",") {
+                if (ch == ',') { if (!trim(name).empty()) names.push_back(trim(name)); name.clear(); } else name += ch;
+            }
+            std::string body = trim(s.substr(colon + 1));
+            if (!names.empty() && !body.empty() && body[0] == '(') { chain = "=" + body; return; }  // several statements: apply_statements
+            if (names.empty() || body.rfind(names[0] + ".", 0) != 0)
+                throw std::runtime_error("the C++ engine understands lambdas that call methods on their argument: lambda m: m.scale(2).shift(UP)");
+            chain = body.substr(names[0].size() + 1);
+        };
+        v.push_back(A("animate", "Animate", with_path({Pm("mobject"), P("methods", PK::Python, "scale(2).shift(UP)", "method calls, applied in this order")}),
+                      [chain_function](auto& p, auto& c) -> AnimPtr {
+                          auto m = c.lookup(p.s("mobject"));
+                          if (!m) return nullptr;
+                          std::string chain = p.s("methods");
+                          if (!chain.empty() && chain[0] == '.') chain.erase(0, 1);
+                          return mc::Animate(m, chain_function(chain, c), 0, true);
+                      }, "mobject.animate.a(...).b(...) - several methods in one animation."));
+        {
+            auto method = P("method", PK::Python, "sq.shift", "a bound method: object.method"); method.positional = method.required = true;
+            auto args = P("args", PK::StringList, json::array(), "the arguments of the method"); args.positional = args.variadic = args.raw = true;
+            v.push_back(A("ApplyMethod", "Transform", with_path({method, args}), [chain_function](auto& p, auto& c) -> AnimPtr {
+                std::string text = p.s("method"), list;
+                size_t dot = text.rfind('.');
+                if (dot == std::string::npos) throw std::runtime_error("ApplyMethod: method must be object.method");
+                auto m = c.lookup(text.substr(0, dot));
+                if (!m) return nullptr;
+                auto args_in = p.strings("args");
+                // create_target: a last positional dict is popped and passed as **method_kwargs
+                std::string kw;
+                if (!args_in.empty()) {
+                    std::string d = args_in.back();
+                    size_t b = d.find_first_not_of(" \t\n"), e = d.find_last_not_of(" \t\n");
+                    if (b != std::string::npos && d[b] == '{' && d[e] == '}') {
+                        args_in.pop_back();
+                        std::string body = d.substr(b + 1, e - b - 1), item;
+                        std::vector<std::string> items;
+                        int depth = 0;
+                        char quote = 0;
+                        for (char ch : body) {
+                            if (quote) { item += ch; if (ch == quote) quote = 0; continue; }
+                            if (ch == '"' || ch == '\'') quote = ch;
+                            if (ch == '(' || ch == '[' || ch == '{') ++depth;
+                            if (ch == ')' || ch == ']' || ch == '}') --depth;
+                            if (ch == ',' && depth == 0) { items.push_back(item); item.clear(); } else item += ch;
+                        }
+                        items.push_back(item);
+                        auto trim = [](std::string t) {
+                            size_t a = t.find_first_not_of(" \t\n"), z = t.find_last_not_of(" \t\n");
+                            return a == std::string::npos ? std::string() : t.substr(a, z - a + 1);
+                        };
+                        for (auto& it : items) {
+                            if (trim(it).empty()) continue;
+                            int dep = 0;
+                            size_t colon = std::string::npos;
+                            char q = 0;
+                            for (size_t i = 0; i < it.size() && colon == std::string::npos; ++i) {
+                                char ch = it[i];
+                                if (q) { if (ch == q) q = 0; continue; }
+                                if (ch == '"' || ch == '\'') q = ch;
+                                else if (ch == '(' || ch == '[' || ch == '{') ++dep;
+                                else if (ch == ')' || ch == ']' || ch == '}') --dep;
+                                else if (ch == ':' && dep == 0) colon = i;
+                            }
+                            if (colon == std::string::npos) throw std::runtime_error("ApplyMethod: cannot read the keyword dict " + d);
+                            std::string key = trim(it.substr(0, colon)), val = trim(it.substr(colon + 1));
+                            if (key.size() >= 2 && (key[0] == '"' || key[0] == '\'')) key = key.substr(1, key.size() - 2);
+                            kw += (kw.empty() ? "" : ", ") + key + "=" + val;
+                        }
+                    }
+                }
+                for (auto& a : args_in) list += (list.empty() ? "" : ", ") + a;
+                if (!kw.empty()) list += (list.empty() ? "" : ", ") + kw;
+                return mc::Animate(m, chain_function(text.substr(dot + 1) + "(" + list + ")", c));
+            }, "Animates a method call: ApplyMethod(sq.shift, UP)."));
+        }
+        auto fn = [](const char* n, const char* def) { auto f = P(n, PK::Python, def, "a Python lambda"); f.positional = f.required = true; return f; };
+        v.push_back(A("ApplyFunction", "Transform", with_path({fn("function", "lambda m: m.scale(2).shift(UP)"), Pm("mobject")}),
+                      [chain_function, split_lambda](auto& p, auto& c) -> AnimPtr {
+                          auto m = c.lookup(p.s("mobject"));
+                          if (!m) return nullptr;
+                          std::vector<std::string> names;
+                          std::string chain;
+                          split_lambda(p.s("function"), names, chain);
+                          return mc::Animate(m, chain_function(chain, c));
+                      }, "Transforms the object into what the function makes of it."));
+        // The function is applied to the object at every frame. Stateless evaluation replays the frames up to now,
+        // from the state the object had when the animation began.
+        class UpdateAnimation : public Animation {
+        public:
+            std::function<void(VMobject&, double)> update;
+            double fps = 30;
+            UpdateAnimation(MobPtr m, std::function<void(VMobject&, double)> f, double fps_) : Animation(std::move(m)), update(std::move(f)), fps(fps_) {}
+            void interpolate(double alpha) override {
+                if (!starting) return;
+                // frame by frame on the live mobject (what other animations of the play did to it stays), one call per frame
+                if (stepped) { update(*mobject, rate_func(alpha)); return; }
+                mobject->become(*starting);
+                update(*mobject, rate_func(0));  // begin()
+                update(*mobject, rate_func(0));  // the first frame
+                long steps = std::lround(alpha * run_time * fps);
+                for (long k = 1; k <= steps; ++k) update(*mobject, rate_func(alpha * k / steps));
+            }
+        };
+        for (bool with_alpha : {false, true})
+            v.push_back(A(with_alpha ? "UpdateFromAlphaFunc" : "UpdateFromFunc", "Updaters",
+                          {Pm("mobject"), fn("update_function", with_alpha ? "lambda m, a: m.set_opacity(a)" : "lambda m: m.next_to(other, UP)")},
+                          [chain_function, split_lambda, with_alpha](auto& p, auto& c) -> AnimPtr {
+                              auto m = c.lookup(p.s("mobject"));
+                              if (!m) return nullptr;
+                              std::vector<std::string> names;
+                              std::string chain;
+                              split_lambda(p.s("update_function"), names, chain);
+                              std::function<void(VMobject&, double)> update;
+                              if (!with_alpha || names.size() < 2) {
+                                  auto f = chain_function(chain, c, names.empty() ? std::string() : names[0]);
+                                  update = [f](VMobject& t, double) { f(t); };
+                              } else {
+                                  // the second argument is the progress: put its value into the text of the calls
+                                  std::string name = names[1];
+                                  BuildCtx c2 = c;
+                                  auto with_value = [chain, name](double a) {
+                                      char buf[40];
+                                      std::snprintf(buf, sizeof buf, "(%.17g)", a);
+                                      auto ident = [](char ch) { return std::isalnum((unsigned char)ch) || ch == '_'; };
+                                      std::string out;
+                                      for (size_t i = 0; i < chain.size();) {
+                                          char quote = chain[i];
+                                          if (quote == '"' || quote == '\'') {  // strings stay as they are
+                                              size_t end = chain.find(quote, i + 1);
+                                              end = end == std::string::npos ? chain.size() : end + 1;
+                                              out += chain.substr(i, end - i);
+                                              i = end;
+                                              continue;
+                                          }
+                                          bool here = chain.compare(i, name.size(), name) == 0 && (i == 0 || (!ident(chain[i - 1]) && chain[i - 1] != '.')) &&
+                                                      (i + name.size() >= chain.size() || !ident(chain[i + name.size()]));
+                                          if (here) {
+                                              size_t after = chain.find_first_not_of(' ', i + name.size());  // not a keyword: a=...
+                                              if (after != std::string::npos && chain[after] == '=' && (after + 1 >= chain.size() || chain[after + 1] != '=')) here = false;
+                                          }
+                                          if (here) { out += buf; i += name.size(); } else out += chain[i++];
+                                      }
+                                      return out;
+                                  };
+                                  std::string self = names[0];
+                                  if (chain[0] != '=') chain_function(with_value(0.5), c, self);  // report what cannot be read now, not at the first frame
+                                  update = [with_value, chain_function, c2, self](VMobject& t, double a) mutable { chain_function(with_value(a), c2, self)(t); };
+                              }
+                              return std::make_shared<UpdateAnimation>(m, update, c.fps);
+                          }, with_alpha ? "Calls the function with the object and the progress (0 to 1) at every frame."
+                                        : "Calls the function with the object at every frame."));
+    }
+    // ---- animations of animations. The children are Python expressions: "Create(sq)", "c.animate.shift(UP)".
+    {
+        auto child = [](const AnimEntry& e, BuildCtx& c, const std::string& what) -> AnimPtr {
+            auto* def = Registry::get().animation(e.type);
+            if (!def || !def->native) throw std::runtime_error(what + ": " + e.type + " is not available in the C++ engine");
+            ParamReader r(def->params, e.params);
+            auto a = def->build(r, c);
+            if (!a) throw std::runtime_error(what + ": the object is missing or Python-only");
+            return a;
+        };
+        auto children = [child](const ParamReader& p, BuildCtx& c) {
+            std::vector<AnimPtr> out;
+            for (auto& expr : p.strings("animations")) {
+                AnimEntry e;
+                std::string why;
+                // (the values the expression reads from the scene first: d.animate.move_to(ax.c2p(1, 2)))
+                if (!animation_from_python(live_values(expr, c, nullptr, ""), e, &why)) throw std::runtime_error(expr + ": " + why);
+                out.push_back(child(e, c, expr));
+            }
+            return out;
+        };
+        auto anims = P("animations", PK::StringList, json::array(), "one animation per entry, written as Python: Create(sq)");
+        anims.positional = anims.variadic = anims.raw = true; anims.required = true;
+        // the group's own rate function is linear unless given; run_time stretches the whole group
+        v.push_back(A("AnimationGroup", "Composition", {anims, Pf("lag_ratio", 0.0, 0, 1)}, [children](auto& p, auto& c) -> AnimPtr {
+            auto g = std::make_shared<AnimationGroup>(children(p, c), p.f("lag_ratio", 0));
+            g->add_group = true;
+            return g;
+        }, "Several animations at once (lag_ratio staggers them)."));
+        v.push_back(A("LaggedStart", "Composition", {anims, Pf("lag_ratio", 0.05, 0, 1)}, [children](auto& p, auto& c) -> AnimPtr {
+            auto g = std::make_shared<AnimationGroup>(children(p, c), p.f("lag_ratio", 0.05));
+            g->add_group = true;
+            return g;
+        }, "Animations starting one shortly after the other."));
+        v.push_back(A("Succession", "Composition", {anims}, [children](auto& p, auto& c) -> AnimPtr {
+            return std::make_shared<Succession>(children(p, c));
+        }, "Animations one after the other."));
+        v.push_back(A("ChangeSpeed", "Speedmodifier",
+                      {pos(P("anim", PK::Python, "sq.animate.shift(RIGHT * 3)", "the animation, written as Python")),
+                       P("speedinfo", PK::Python, "{0.3: 1, 0.4: 0.1, 0.6: 0.1, 1: 1}", "progress of the animation -> speed from there on"),
+                       P("affects_speed_updaters", PK::Bool, true)},
+                      [child](auto& p, auto& c) -> AnimPtr {
+                          AnimEntry e;
+                          std::string why, expr = p.s("anim");
+                          if (!animation_from_python(expr, e, &why)) throw std::runtime_error(expr + ": " + why);
+                          auto a = child(e, c, expr);
+                          std::map<double, double> info;
+                          for (auto& [k, val] : dict_of(p.s("speedinfo"))) info[std::atof(k.c_str())] = std::atof(val.c_str());
+                          if (!info.count(0)) info[0] = 1;
+                          if (!info.count(1)) info[1] = info.rbegin()->second;
+                          struct Segment { double lower, upper, start_time, init, fin, dur, prev; };
+                          std::vector<Segment> segments;
+                          double total = 0, prev = 0, init = info[0];
+                          for (auto it = std::next(info.begin()); it != info.end(); ++it) {
+                              double dur = it->first - prev, fin = it->second;
+                              if (init + fin <= 0) throw std::runtime_error("ChangeSpeed: speeds must be positive");
+                              double length = 2 / (init + fin) * dur;
+                              segments.push_back({total, total + length, total, init, fin, dur, prev});
+                              total += length;
+                              prev = it->first;
+                              init = fin;
+                          }
+                          RateFunc base = p.is_set("rate_func") ? rate_func_by_name(p.s("rate_func")) : a->rate_func;
+                          // ChangeSpeed.dt = (new_t - self.t) * anim.run_time, for the updaters of ChangeSpeed.add_updater; once per alpha
+                          struct Track { bool seen = false; double last_in = 0, last_out = 0, prev = 0; };
+                          auto track = std::make_shared<Track>();
+                          bool affects = p.b("affects_speed_updaters", true);
+                          double anim_run_time = a->run_time;
+                          a->rate_func = [segments, total, base, track, affects, anim_run_time](double t) {
+                              if (track->seen && t == track->last_in) return track->last_out;
+                              double x = base(t), out = 0;  // np.piecewise: the last interval that contains x counts
+                              for (auto& s : segments)
+                                  if (s.lower / total <= x && x <= s.upper / total) {
+                                      double u = (total * x - s.start_time) / s.dur;
+                                      out = ((s.fin * s.fin - s.init * s.init) * u * u / 4 + s.init * u) * s.dur + s.prev;
+                                  }
+                              if (affects) {
+                                  auto& st = speed_state();
+                                  st.changing = t != 1;
+                                  st.dt = (out - track->prev) * anim_run_time;
+                                  track->prev = out;
+                              }
+                              track->seen = true; track->last_in = t; track->last_out = out;
+                              return out;
+                          };
+                          a->run_time *= total;
+                          a->own_timing = true;
+                          return a;
+                      }, "Plays an animation with changing speed."));
+        v.push_back(A("LaggedStartMap", "Composition",
+                      {pos(P("animation_class", PK::Python, "FadeIn", "an animation class, applied to every submobject")), Pm("mobject"),
+                       Pf("lag_ratio", 0.05, 0, 1), Pf("run_time", 2.0, 0.05, 10)},
+                      [child](auto& p, auto& c) -> AnimPtr {
+                          auto m = c.lookup(p.s("mobject"));
+                          auto* def = Registry::get().animation(p.s("animation_class"));
+                          if (!m) return nullptr;
+                          if (!def || !def->native) throw std::runtime_error("LaggedStartMap: " + p.s("animation_class") + " is not available");
+                          std::string target;  // the first parameter that takes an object (FadeIn takes a list)
+                          bool list = false;
+                          for (auto& d : def->params)
+                              if ((d.kind == PK::Mobject || d.kind == PK::MobjectList) && target.empty()) { target = d.name; list = d.kind == PK::MobjectList; }
+                          if (target.empty()) throw std::runtime_error("LaggedStartMap: " + def->name + " takes no object");
+                          BuildCtx sub = c;
+                          sub.lookup = [m, outer = c.lookup](const std::string& id) -> MobPtr {
+                              if (id.rfind("\x01sub", 0) == 0) return m->submobjects[(size_t)std::stoul(id.substr(4))];
+                              return outer(id);
+                          };
+                          std::vector<AnimPtr> out;
+                          for (size_t i = 0; i < m->submobjects.size(); ++i) {
+                              AnimEntry e;
+                              e.type = def->name;
+                              e.params = Registry::get().default_params(def->params);
+                              std::string id = "\x01sub" + std::to_string(i);
+                              if (list) e.params[target] = json::array({id}); else e.params[target] = id;
+                              out.push_back(child(e, sub, def->name));
+                          }
+                          auto g = std::make_shared<AnimationGroup>(out, p.f("lag_ratio", 0.05));
+                          g->run_time = p.f("run_time", 2.0);
+                          return g;
+                      }, "One animation per submobject, staggered."));
+        v.push_back(A("Wait", "Composition", {Pf("run_time", 1.0, 0, 10)}, [](auto& p, auto&) -> AnimPtr {
+            auto a = std::make_shared<AnimationGroup>(std::vector<AnimPtr>{});
+            a->run_time = p.f("run_time", 1.0);
+            return a;
+        }, "Nothing happens for run_time seconds."));
+        auto mobs = P("mobjects", PK::MobjectList, json::array());
+        mobs.positional = mobs.variadic = true; mobs.required = true;
+        v.push_back(A("Add", "Composition", {mobs}, [](auto& p, auto& c) -> AnimPtr {
+            std::vector<MobPtr> ms;
+            for (auto& id : p.strings("mobjects")) if (auto m = c.lookup(id)) ms.push_back(m);
+            auto a = std::make_shared<AddMobjects>(ms);
+            a->own_timing = true;
+            return a;
+        }, "Adds objects to the scene instantly, inside play()."));
+    }
+
+    for (bool tex : {false, true})
+        v.push_back(A(tex ? "TransformMatchingTex" : "TransformMatchingShapes", "Transform",
+                      with_path({Pm("mobject"), Pm("target_mobject"), P("transform_mismatches", PK::Bool, false),
+                       P("fade_transform_mismatches", PK::Bool, false), Pa("path_arc", 0.0),
+                       P("key_map", PK::Python, "", "{\"a\": \"c\"}: parts paired by hand (their TeX strings)")}),
+                      [tex](auto& p, auto& c) -> AnimPtr {
+                          auto m = c.lookup(p.s("mobject")), t = c.lookup(p.s("target_mobject"));
+                          if (!m || !t) return nullptr;
+                          // key_map = {"a": "c", r"\pi": "x"}: string keys and values (TransformMatchingTex)
+                          std::vector<std::pair<std::string, std::string>> key_map;
+                          std::string text = p.s("key_map");
+                          if (!text.empty()) {
+                              auto string_at = [&](size_t& i, std::string& out) {
+                                  i = text.find_first_of("\"'", i);
+                                  if (i == std::string::npos) return false;
+                                  char q = text[i];
+                                  bool raw = i > 0 && (text[i - 1] == 'r' || text[i - 1] == 'R');
+                                  out.clear();
+                                  for (++i; i < text.size() && text[i] != q; ++i) {
+                                      if (text[i] == '\\' && i + 1 < text.size() && !raw) { ++i; out += text[i] == 'n' ? '\n' : text[i] == 't' ? '\t' : text[i]; }
+                                      else out += text[i];
+                                  }
+                                  ++i;
+                                  return true;
+                              };
+                              size_t i = 0;
+                              std::string k1, k2;
+                              while (string_at(i, k1)) {
+                                  size_t colon = text.find(':', i);
+                                  if (colon == std::string::npos) break;
+                                  i = colon + 1;
+                                  if (!string_at(i, k2)) break;
+                                  key_map.push_back({k1, k2});
+                              }
+                              if (key_map.empty() && c.warnings) c.warnings->push_back("key_map " + text + " is not a dict of strings; it is ignored");
+                              if (!tex && !key_map.empty() && c.warnings)
+                                  c.warnings->push_back("key_map of TransformMatchingShapes: its keys are the shape hashes of Manim, which cannot be written; it is ignored");
+                              if (!tex) key_map.clear();
+                          }
+                          auto g = TransformMatching::make(m, t, tex, p.b("transform_mismatches"), p.b("fade_transform_mismatches"), p.f("path_arc"), key_map);
+                          // **kwargs go to every child animation; the group itself takes none (it stays linear, as long as its children)
+                          for (auto& ch : g->anims) {
+                              if (p.is_set("run_time")) ch->run_time = p.f("run_time");
+                              if (p.is_set("rate_func")) ch->rate_func = rate_func_by_name(p.s("rate_func"));
+                              if (p.is_set("lag_ratio")) ch->lag_ratio = p.f("lag_ratio");
+                              if (p.is_set("suspend_mobject_updating")) ch->suspend_mobject_updating = p.b("suspend_mobject_updating");
+                              apply_path_params(*ch, p, &c);
+                          }
+                          g->retime();
+                          g->own_timing = true;
+                          return g;
+                      }, tex ? "Transforms the parts of a formula with the same TeX into each other; the rest fades."
+                             : "Transforms parts with the same shape into each other; the rest fades."));
+
+    // ---- animations driven by a Python lambda
+    {
+        auto fn = [](const char* n, const char* def) { auto f = P(n, PK::Python, def, "a Python lambda"); f.positional = f.required = true; return f; };
+        v.push_back(A("ApplyPointwiseFunction", "Transform", with_path({fn("function", "lambda p: p + 0.3 * np.sin(p[1]) * RIGHT"), Pm("mobject"), Pf("run_time", 3.0, 0.05, 10)}),
+                      [mob](auto& p, auto& c) -> AnimPtr {
+                          auto m = mob(c, p);
+                          if (!m) return nullptr;
+                          auto f = std::make_shared<Lambda>(p.s("function"));
+                          auto t = std::make_shared<Transform>(m, nullptr);
+                          t->make_target = [f](const VMobject& src) {
+                              auto copy = src.copy();
+                              copy->apply_function([f](const Vec3& q) { return f->map(q); });
+                              return copy;
+                          };
+                          t->run_time = 3;
+                          return t;
+                      }, "Moves every point of the object through a function."));
+        v.push_back(A("ApplyPointwiseFunctionToCenter", "Transform", {fn("function", "lambda p: p + UP"), Pm("mobject")},
+                      [](auto&, auto&) -> AnimPtr {
+                          // super().__init__(mobject.move_to, **kwargs) leaves ApplyPointwiseFunction's `mobject` out
+                          throw std::runtime_error("ApplyPointwiseFunctionToCenter does not work in Manim either (it raises TypeError: "
+                                                   "ApplyPointwiseFunction.__init__() missing 1 required positional argument: 'mobject')");
+                      }, "Broken in Manim (raises a TypeError when created)."));
+        v.push_back(A("Homotopy", "Movement", {fn("homotopy", "lambda x, y, z, t: (x, y + t * np.sin(x), z)"), Pm("mobject"), Pf("run_time", 3.0, 0.05, 10)},
+                      [mob](auto& p, auto& c) -> AnimPtr {
+                          auto m = mob(c, p);
+                          if (!m) return nullptr;
+                          auto f = std::make_shared<Lambda>(p.s("homotopy"));
+                          if (f->arity() != 4) throw std::runtime_error("Homotopy: the function takes (x, y, z, t)");
+                          auto h = std::make_shared<Homotopy>(m, [f](const Vec3& q, double t) {
+                              ExprValue x, y, z, tt;
+                              x.v.x = q.x; y.v.x = q.y; z.v.x = q.z; tt.v.x = t;
+                              return f->call({x, y, z, tt}).v;
+                          });
+                          h->run_time = 3;
+                          return h;
+                      }, "A function (x, y, z, t) -> point applied over time."));
+    }
+
+    v.push_back(A("Create", "Creation", {Pm("mobject"), Pf("lag_ratio", 1.0, 0, 1)}, [mob](auto& p, auto& c) -> AnimPtr {
+        auto m = mob(c, p);
+        if (m && m->type_name == "ManimBanner" && m->submobjects.size() >= 2) {  // Manim's @override_animation(Create)
+            auto g = BannerCreate(m, p.f("run_time", 2.0));
+            if (p.is_set("rate_func")) g->rate_func = rate_func_by_name(p.s("rate_func"));
+            return g;
+        }
+        return m ? std::make_shared<Create>(m) : nullptr; }));
+    {
+        auto d = A("create", "Creation", {Pm("mobject")},
+                   [mob](auto& p, auto& c) -> AnimPtr {
+                       auto m = mob(c, p);
+                       if (!m) return nullptr;
+                       if (m->type_name == "StreamLines") {  // vector_field.py:965-1011: every line is created, in random order
+                           double rt = p.is_set("run_time") ? p.f("run_time") : (m->attrs.count("virtual_time") ? m->attrs["virtual_time"] : 3.0);
+                           auto lines = stream_line_list(*m);
+                           double lag = p.is_set("lag_ratio") ? p.f("lag_ratio") : rt / 2 / std::max<size_t>(1, m->submobjects.size());
+                           std::mt19937 rng(7);
+                           std::shuffle(lines.begin(), lines.end(), rng);  // random.shuffle in Manim (unseeded)
+                           std::vector<AnimPtr> anims;
+                           for (auto& line : lines) {
+                               auto a = std::make_shared<Create>(line);
+                               a->run_time = rt;
+                               if (p.is_set("rate_func")) a->rate_func = rate_func_by_name(p.s("rate_func"));
+                               a->own_timing = true;
+                               anims.push_back(a);
+                           }
+                           auto g = std::make_shared<AnimationGroup>(anims, lag);
+                           g->own_timing = true;
+                           return g;
+                       }
+                       if (m->attrs.count("t_rows")) return table_create(m, p);
+                       if (m->type_name != "ManimBanner") return std::make_shared<Create>(m);
+                       auto g = BannerCreate(m, p.f("run_time", 2.0));
+                       if (p.is_set("rate_func")) g->rate_func = rate_func_by_name(p.s("rate_func"));
+                       return g;
+                   }, "banner.create(): the shapes spiral in and the M fades in; table.create(): the lines, the entries and the labels appear one after the other.");
+        d.mobject_method = "create";
+        v.push_back(d);
+    }
+    {   // BraceLabel.creation_anim(label_anim=FadeIn, brace_anim=GrowFromCenter): AnimationGroup(brace_anim(brace), label_anim(label))
+        auto d = A("creation_anim", "Creation", {Pm("mobject"), P("label_anim", PK::Python, "FadeIn", "FadeIn, Write, Create or GrowFromCenter"),
+                                                  P("brace_anim", PK::Python, "GrowFromCenter", "FadeIn, Write, Create or GrowFromCenter")},
+                   [mob](auto& p, auto& c) -> AnimPtr {
+                       auto m = mob(c, p);
+                       if (!m) return nullptr;
+                       if ((m->type_name != "BraceLabel" && m->type_name != "BraceText") || m->submobjects.size() < 2)
+                           throw std::runtime_error("creation_anim is a method of BraceLabel and BraceText");
+                       auto make = [](std::string kind, const MobPtr& target) -> AnimPtr {
+                           size_t a = kind.find_first_not_of(" \t\"'"), b = kind.find_last_not_of(" \t\"'");
+                           kind = a == std::string::npos ? "" : kind.substr(a, b - a + 1);
+                           if (kind.rfind("manim.", 0) == 0) kind = kind.substr(6);
+                           if (kind == "FadeIn") return FadeIn(target);
+                           if (kind == "GrowFromCenter") return GrowFromCenter(target);
+                           if (kind == "Write") return std::make_shared<Write>(target);
+                           if (kind == "Create") return std::make_shared<Create>(target);
+                           throw std::runtime_error("creation_anim: " + kind + " is not supported (FadeIn, GrowFromCenter, Write, Create)");
+                       };
+                       auto h = m->hidden_parts.find("brace");
+                       MobPtr brace = h != m->hidden_parts.end() ? h->second : m->submobjects[0];
+                       return std::make_shared<AnimationGroup>(std::vector<AnimPtr>{make(p.s("brace_anim", "GrowFromCenter"), brace),
+                                                                                    make(p.s("label_anim", "FadeIn"), m->submobjects[1])});
+                   }, "brace_label.creation_anim(): the brace grows from its centre while the label fades in.");
+        d.mobject_method = "creation_anim";
+        v.push_back(d);
+    }
+    {
+        auto d = A("expand", "Creation", {Pm("mobject"), Pe("direction", "center", {"left", "center", "right"})},
+                   [mob](auto& p, auto& c) -> AnimPtr {
+                       auto m = mob(c, p);
+                       if (!m) return nullptr;
+                       auto a = BannerExpand(m, p.s("direction", "center"));
+                       if (p.is_set("run_time")) a->run_time = p.f("run_time");
+                       a->own_timing = true;
+                       return a;
+                   }, "banner.expand(): a ManimBanner's logo slides apart and shows the whole name.");
+        d.mobject_method = "expand";
+        v.push_back(d);
+    }
+    {   // StreamLines.end_animation(): the flowing lines end smoothly, fully displayed (vector_field.py:1024-1143)
+        auto d = A("end_animation", "Vector fields", {Pm("mobject")}, [mob](auto& p, auto& c) -> AnimPtr {
+            auto g = mob(c, p);
+            if (!g) return nullptr;
+            if (g->type_name != "StreamLines") throw std::runtime_error("end_animation is a method of StreamLines");
+            bool real = c.scene != nullptr;  // false: only the duration is needed, the mobject must not change
+            if (real && !(g->attrs.count("flowing") && g->attrs["flowing"] != 0))
+                throw std::runtime_error("You have to start the animation before fading it out.");
+            double fs = g->attrs.count("flow_speed") ? g->attrs["flow_speed"] : 1.0, tw = g->attrs.count("time_width") ? g->attrs["time_width"] : 0.3;
+            double vt = g->attrs.count("virtual_time") ? g->attrs["virtual_time"] : 3.0;
+            double max_run_time = vt / fs;
+            RateFunc ease_out_sine = rate_func_by_name("ease_out_sine");
+            double creation_starting_speed = ease_out_sine(0.001) * 1000;
+            double creation_run_time = max_run_time / (1 + tw) * creation_starting_speed;  // starts as fast as the regular flash, then eases out
+            double dt = 1.0 / c.fps;
+            RateFunc flash_rate = rate_func_by_name(g->attr_text.empty() ? "linear" : g->attr_text);
+            if (real) {  // self.remove_updater(self.flow_animation)
+                g->attrs["flowing"] = 0;
+                for (size_t i = g->updaters.size(); i-- > 0;)
+                    if (i < g->updater_sources.size() && g->updater_sources[i] == "__stream_flow__") {
+                        g->updaters.erase(g->updaters.begin() + (long long)i);
+                        g->updater_sources.erase(g->updater_sources.begin() + (long long)i);
+                    }
+            }
+            auto remove_line = [g](const MobPtr& line) {
+                g->submobjects.erase(std::remove(g->submobjects.begin(), g->submobjects.end(), line), g->submobjects.end());
+            };
+            std::vector<AnimPtr> out;
+            for (auto& line : stream_line_list(*g)) {
+                auto create = std::make_shared<Create>(line);
+                create->run_time = creation_run_time;
+                create->rate_func = ease_out_sine;
+                create->own_timing = true;
+                double time = line->attrs.count("time") ? line->attrs["time"] : 0.0;
+                double line_run = line->attrs.count("run_time") ? line->attrs["run_time"] : max_run_time;
+                AnimPtr first;
+                if (time <= 0) {
+                    first = std::make_shared<StreamAlphaAnimation>(line, -time / fs, [](VMobject& m, double, double raw) {  // hide_and_wait
+                        if (raw <= 0) m.stroke_opacity = 0;
+                        else if (raw >= 1) m.stroke_opacity = 1;
+                    });
+                    if (real) { remove_line(line); stream_flash(*line, 1, tw, flash_rate); }  // line.anim.finish()
+                } else {
+                    double remaining = max_run_time - time / fs;
+                    first = std::make_shared<StreamAlphaAnimation>(line, remaining, [=](VMobject& m, double, double raw) {  // finish_updater_cycle
+                        // line.time += dt * flow_speed at every frame of `remaining` seconds, counted from the first frame
+                        double now = time + std::round(raw * remaining / dt) * dt * fs;
+                        m.attrs["time"] = now;
+                        stream_flash(m, std::min(now / line_run, 1.0), tw, flash_rate);
+                        if (raw >= 1) { remove_line(line); stream_flash(m, 1, tw, flash_rate); }
+                    });
+                }
+                first->own_timing = true;
+                out.push_back(std::make_shared<Succession>(std::vector<AnimPtr>{first, create}));
+            }
+            auto group = std::make_shared<AnimationGroup>(out);
+            group->own_timing = true;
+            return group;
+        }, "stream_lines.end_animation(): the flowing stream lines end smoothly, fully displayed.");
+        d.mobject_method = "end_animation";
+        v.push_back(d);
+    }
+    {
+        auto ms = P("mobjects", PK::MobjectList, json::array());
+        ms.positional = true; ms.required = true;
+        auto d = A("auto_zoom", "Camera", {Pm("mobject"), ms, Pf("margin", 0.0, 0, 5), P("only_mobjects_in_frame", PK::Bool, false)},
+                   [mob](auto& p, auto& c) -> AnimPtr {
+                       auto frame = mob(c, p);
+                       if (!frame) return nullptr;
+                       AutoZoom z = auto_zoom_target(*frame, auto_zoom_list(p, c), p.b("only_mobjects_in_frame", false), p.f("margin"));
+                       return mc::Animate(frame, [z](VMobject& t) { auto_zoom_apply(t, z); });
+                   }, "self.camera.auto_zoom(mobjects, margin): moves and scales the camera frame so that it shows these mobjects.");
+        d.mobject_method = "auto_zoom";
+        v.push_back(d);
+    }
+    {   // ZoomedScene.get_zoom_in_animation(): the zoomed camera's frame comes in from the whole screen
+        auto d = A("get_zoom_in_animation", "Camera", {Pm("mobject")}, [mob](auto& p, auto& c) -> AnimPtr {
+            auto frame = mob(c, p);
+            if (!frame) return nullptr;
+            auto t = std::make_shared<Transform>(frame, nullptr);
+            t->make_target = [](const VMobject& m) { return m.copy(); };
+            t->make_start = [](const VMobject& m) {
+                auto s = m.copy();
+                rescale_to_fit(*s, frame_config().width, 0, true);
+                rescale_to_fit(*s, frame_config().height, 1, true);
+                s->shift(-s->get_center());
+                for (auto* x : s->family()) x->stroke_width = 0;
+                return s;
+            };
+            t->run_time = p.f("run_time", 2.0);
+            if (p.is_set("rate_func")) t->rate_func = rate_func_by_name(p.s("rate_func"));
+            t->own_timing = true;
+            return t;
+        }, "self.get_zoom_in_animation() (ZoomedScene): the zoomed camera's frame shrinks from the whole screen to its place.");
+        d.mobject_method = "get_zoom_in_animation";
+        v.push_back(d);
+        // ZoomedScene.get_zoomed_display_pop_out_animation(): the display comes out of the frame
+        auto e = A("get_zoomed_display_pop_out_animation", "Camera", {Pm("mobject"), Pm("frame", false)}, [mob](auto& p, auto& c) -> AnimPtr {
+            auto display = mob(c, p);
+            if (!display) return nullptr;
+            MobPtr frame = p.is_set("frame") ? mob(c, p, "frame") : display->view_of;
+            if (!frame) throw std::runtime_error("get_zoomed_display_pop_out_animation: the zoomed camera's frame is missing");
+            auto t = std::make_shared<Transform>(display, nullptr);
+            t->make_target = [](const VMobject& m) { return m.copy(); };
+            t->make_start = [frame](const VMobject& m) {  // display.replace(frame, stretch=True)
+                auto s = m.copy();
+                rescale_to_fit(*s, frame->width(), 0, true);
+                rescale_to_fit(*s, frame->height(), 1, true);
+                s->shift(frame->get_center() - s->get_center());
+                return s;
+            };
+            return t;
+        }, "self.get_zoomed_display_pop_out_animation() (ZoomedScene): the display grows out of the zoomed camera's frame.");
+        e.mobject_method = "get_zoomed_display_pop_out_animation";
+        v.push_back(e);
+    }
+    v.push_back(A("Uncreate", "Creation", {Pm("mobject")}, [mob](auto& p, auto& c) -> AnimPtr {
+        auto m = mob(c, p); return m ? Uncreate(m) : nullptr; }));
+    // Write(reverse=True) only inverts the order of the submobjects (remover defaults to reverse, introducer is not reverse);
+    // Unwrite is Write(reverse=True, reverse_rate_function=True). stroke_width / stroke_color go to DrawBorderThenFill.
+    auto write_stroke = [](Write& w, const ParamReader& p) {
+        if (p.is_set("stroke_width")) w.stroke_width = p.f("stroke_width");
+        if (p.is_set("stroke_color")) { w.has_stroke_color = true; w.stroke_color = p.color("stroke_color"); }
+    };
+    v.push_back(A("Write", "Creation", {Pm("vmobject"), P("reverse", PK::Bool, false), Pf("stroke_width", 2.0, 0, 10), P("stroke_color", PK::Color, nullptr)},
+                  [mob, write_stroke](auto& p, auto& c) -> AnimPtr {
+        auto m = mob(c, p, "vmobject");
+        if (!m) return nullptr;
+        auto w = std::make_shared<Write>(m, p.b("reverse"));
+        write_stroke(*w, p);
+        return w; }));
+    v.push_back(A("Unwrite", "Creation", {Pm("vmobject"), P("reverse", PK::Bool, true), Pf("stroke_width", 2.0, 0, 10), P("stroke_color", PK::Color, nullptr)},
+                  [mob, write_stroke](auto& p, auto& c) -> AnimPtr {
+        auto m = mob(c, p, "vmobject");
+        if (!m) return nullptr;
+        auto w = std::make_shared<Write>(m, p.b("reverse", true), true);
+        write_stroke(*w, p);
+        return w; }));
+    v.push_back(A("DrawBorderThenFill", "Creation", {Pm("vmobject"), Pf("stroke_width", 2.0, 0, 10), P("stroke_color", PK::Color, nullptr)},
+                  [mob](auto& p, auto& c) -> AnimPtr {
+                      auto m = mob(c, p, "vmobject");
+                      if (!m) return nullptr;
+                      auto a = std::make_shared<DrawBorderThenFill>(m);
+                      a->stroke_width = p.f("stroke_width");
+                      if (p.is_set("stroke_color")) { a->has_stroke_color = true; a->stroke_color = p.color("stroke_color"); }
+                      return a;
+                  }));
+    auto fade = [mob](bool in) {
+        return [in](const ParamReader& p, BuildCtx& c) -> AnimPtr {
+            std::vector<AnimPtr> as;
+            std::vector<MobPtr> ms;
+            for (auto& id : p.strings("mobjects"))
+                if (auto m = c.lookup(id)) ms.push_back(m);
+            if (ms.empty()) return nullptr;
+            // _Fade.__init__: shift = target_position - centre of the (group of) mobject(s), and FadeIn then starts there
+            Vec3 shift = p.vec("shift");
+            bool point_target = false;
+            Vec3 target;
+            if (!p.is_set("shift") && point_of(p, c, "target_position", target)) {
+                shift = target - (ms.size() == 1 ? ms[0]->get_center() : VGroup(ms)->get_center());
+                point_target = true;
+            }
+            // several mobjects: one Transform of Group(*mobjects), so shift, scale, rate_func and lag_ratio act on the group
+            MobPtr whole = ms.size() == 1 ? ms[0] : VGroup(ms);
+            auto a = in ? FadeIn(whole, shift, p.f("scale", 1), point_target) : FadeOut(whole, shift, p.f("scale", 1));
+            if (ms.size() > 1) a->restore_by_family = true;
+            return a;
+        };
+    };
+    auto mobs = P("mobjects", PK::MobjectList, json::array());
+    mobs.positional = mobs.variadic = true; mobs.required = true;
+    auto tpos = Pmp("target_position");
+    tpos.positional = false; tpos.required = false;
+    v.push_back(A("FadeIn", "Fading", {mobs, Pv("shift", nullptr), tpos, Pf("scale", 1.0, 0, 5)}, fade(true)));
+    v.push_back(A("FadeOut", "Fading", {mobs, Pv("shift", nullptr), tpos, Pf("scale", 1.0, 0, 5)}, fade(false)));
+    auto pc = P("point_color", PK::Color, nullptr, "Colour while the object is still a point");
+    // optional colour parameter -> pointer (nullptr when it is not set)
+    auto point_color = [](const ParamReader& p, Color& store) -> const Color* {
+        if (!p.is_set("point_color")) return nullptr;
+        store = p.color("point_color");
+        return &store;
+    };
+    v.push_back(A("GrowFromCenter", "Growing", {Pm("mobject"), pc}, [mob, point_color](auto& p, auto& c) -> AnimPtr {
+        Color col; auto m = mob(c, p); return m ? GrowFromCenter(m, point_color(p, col)) : nullptr; }));
+    auto gpoint = Pmp("point");  // a point or a mobject (its centre), like Manim's move_to
+    gpoint.required = false; gpoint.def = V(ORIGIN);
+    v.push_back(A("GrowFromPoint", "Growing", {Pm("mobject"), gpoint, pc}, [mob, point_color](auto& p, auto& c) -> AnimPtr {
+        Color col; auto m = mob(c, p);
+        Vec3 at = ORIGIN;
+        if (!m || !point_of(p, c, "point", at)) return m ? GrowFromPoint(m, ORIGIN, point_color(p, col)) : nullptr;
+        return GrowFromPoint(m, at, point_color(p, col)); }));
+    v.push_back(A("GrowFromEdge", "Growing", {Pm("mobject"), Pv("edge", V(DOWN)), pc}, [mob, point_color](auto& p, auto& c) -> AnimPtr {
+        Color col; auto m = mob(c, p); return m ? GrowFromEdge(m, p.vec("edge"), point_color(p, col)) : nullptr; }));
+    v.push_back(A("SpinInFromNothing", "Growing", {Pm("mobject"), Pa("angle", PI / 2), pc}, [mob, point_color](auto& p, auto& c) -> AnimPtr {
+        Color col; auto m = mob(c, p); return m ? SpinInFromNothing(m, p.f("angle"), point_color(p, col)) : nullptr; }));
+    auto tf = [mob](int kind) {
+        return [kind](const ParamReader& p, BuildCtx& c) -> AnimPtr {
+            auto a = c.lookup(p.s("mobject")), b = c.lookup(p.s("target_mobject"));
+            if (!a || !b) return nullptr;
+            AnimPtr r = kind == 0 ? std::make_shared<Transform>(a, b) : kind == 1 ? ReplacementTransform(a, b)
+                                                                                  : TransformFromCopy(a, b, c.scene);
+            auto t = std::static_pointer_cast<Transform>(r);
+            t->path_arc = p.f("path_arc");
+            t->path_arc_axis = p.vec("path_arc_axis", OUT);
+            if (kind == 0 && p.b("replace_mobject_with_target_in_scene")) t->replace_in_scene = true;
+            return r;
+        };
+    };
+    auto tgt = Pm("target_mobject");
+    v.push_back(A("Transform", "Transform",
+                  with_path({Pm("mobject"), tgt, Pa("path_arc", 0.0), Pv("path_arc_axis", V(OUT)),
+                   P("replace_mobject_with_target_in_scene", PK::Bool, false)}), tf(0)));
+    v.push_back(A("ReplacementTransform", "Transform", with_path({Pm("mobject"), tgt, Pa("path_arc", 0.0), Pv("path_arc_axis", V(OUT))}), tf(1)));
+    v.push_back(A("TransformFromCopy", "Transform", with_path({Pm("mobject"), tgt, Pa("path_arc", 0.0), Pv("path_arc_axis", V(OUT))}), tf(2)));
+    v.push_back(A("FadeToColor", "Transform", with_path({Pm("mobject"), [] { auto c = P("color", PK::Color, "#FFFF00"); c.positional = true; return c; }()}),
+                  [mob](auto& p, auto& c) -> AnimPtr { auto m = mob(c, p); return m ? FadeToColor(m, p.color("color")) : nullptr; }));
+    v.push_back(A("ScaleInPlace", "Transform", with_path({Pm("mobject"), [] { auto s = Pf("scale_factor", 2.0, 0, 5); s.positional = true; return s; }()}),
+                  [mob](auto& p, auto& c) -> AnimPtr { auto m = mob(c, p); return m ? ScaleInPlace(m, p.f("scale_factor")) : nullptr; }));
+    v.push_back(A("ShrinkToCenter", "Transform", with_path({Pm("mobject")}), [mob](auto& p, auto& c) -> AnimPtr {
+        auto m = mob(c, p); return m ? ShrinkToCenter(m) : nullptr; }));
+    v.push_back(A("Indicate", "Indication", {Pm("mobject"), Pf("scale_factor", 1.2, 0, 3), P("color", PK::Color, "#FFFF00"), P("rate_func", PK::RateFunc, nullptr)},  // indication.py:152 order
+                  [mob](auto& p, auto& c) -> AnimPtr { auto m = mob(c, p); return m ? Indicate(m, p.f("scale_factor"), p.color("color")) : nullptr; }));
+    v.push_back(A("Wiggle", "Indication",
+                  {Pm("mobject"), Pf("scale_value", 1.1, 0.5, 2), Pa("rotation_angle", 0.01 * TAU), Pi("n_wiggles", 6, 1, 20),
+                   Pv("scale_about_point", nullptr), Pv("rotate_about_point", nullptr)},
+                  [mob](auto& p, auto& c) -> AnimPtr {
+                      auto m = mob(c, p);
+                      if (!m) return nullptr;
+                      auto w = std::make_shared<Wiggle>(m);
+                      w->scale_value = p.f("scale_value"); w->rotation_angle = p.f("rotation_angle"); w->n_wiggles = p.i("n_wiggles");
+                      if (p.is_set("scale_about_point")) { w->has_scale_about = true; w->scale_about_point = p.vec("scale_about_point"); }
+                      if (p.is_set("rotate_about_point")) { w->has_rotate_about = true; w->rotate_about_point = p.vec("rotate_about_point"); }
+                      return w;
+                  }));
+    v.push_back(A("GrowArrow", "Growing", {Pm("arrow"), pc}, [mob, point_color](auto& p, auto& c) -> AnimPtr {
+        Color col; auto m = mob(c, p, "arrow"); return m ? GrowArrow(m, point_color(p, col)) : nullptr; }));
+    v.push_back(A("ShowPassingFlash", "Indication", {Pm("mobject"), Pf("time_width", 0.1, 0.01, 1)},
+                  [mob](auto& p, auto& c) -> AnimPtr {
+                      auto m = mob(c, p);
+                      return m ? std::make_shared<ShowPassingFlash>(m, p.f("time_width")) : nullptr;
+                  }));
+    v.push_back(A("Circumscribe", "Indication",
+                  {Pm("mobject"), P("shape", PK::Python, "", "Rectangle (default) or Circle"), P("fade_in", PK::Bool, false),
+                   P("fade_out", PK::Bool, false), Pf("time_width", 0.3, 0.01, 1), Pf("buff", 0.1, 0, 2), P("color", PK::Color, "#FFFF00"),
+                   Pf("stroke_width", 4.0, 0, 20)},  // indication.py:613 order: ..., fade_out, time_width, buff, color, run_time, stroke_width
+                  [mob](auto& p, auto& c) -> AnimPtr {
+                      auto m = mob(c, p);
+                      return m ? Circumscribe(m, p.f("buff"), p.color("color"), p.f("time_width"), p.f("stroke_width"),
+                                              p.s("shape") == "Circle", p.b("fade_in"), p.b("fade_out"), p.f("run_time", 1.0)) : nullptr;
+                  }));
+    v.push_back(A("Rotate", "Movement",
+                  {Pm("mobject"), Pa("angle", PI), Pv("axis", V(OUT)), Pv("about_point", nullptr), Pv("about_edge", nullptr)},
+                  [mob](auto& p, auto& c) -> AnimPtr {
+                      auto m = mob(c, p);
+                      if (!m) return nullptr;
+                      auto r = std::make_shared<Rotate>(m, p.f("angle"), p.vec("axis", OUT));
+                      if (p.is_set("about_point")) { r->has_about_point = true; r->about_point = p.vec("about_point"); }
+                      if (p.is_set("about_edge")) r->about_edge = p.vec("about_edge");
+                      return r;
+                  }));
+    v.push_back(A("MoveAlongPath", "Movement", {Pm("mobject"), Pm("path")}, [](auto& p, auto& c) -> AnimPtr {
+        auto m = c.lookup(p.s("mobject")), path = c.lookup(p.s("path"));
+        return m && path ? std::make_shared<MoveAlongPath>(m, path) : nullptr; }));
+
+    // ---- transform variants
+    v.push_back(A("ClockwiseTransform", "Transform", with_path({Pm("mobject"), tgt, Pa("path_arc", -PI)}), tf(0)));
+    v.push_back(A("CounterclockwiseTransform", "Transform", with_path({Pm("mobject"), tgt, Pa("path_arc", PI)}), tf(0)));
+    auto cyclic = [](const ParamReader& p, BuildCtx& c) -> AnimPtr {
+        std::vector<MobPtr> ms;
+        for (auto& id : p.strings("mobjects"))
+            if (auto m = c.lookup(id)) ms.push_back(m);
+        return ms.empty() ? nullptr : CyclicReplace(ms, p.f("path_arc"));
+    };
+    v.push_back(A("CyclicReplace", "Transform", {mobs, Pa("path_arc", PI / 2)}, cyclic,
+                  "Each object moves to the place of the next one."));
+    v.push_back(A("Swap", "Transform", {mobs, Pa("path_arc", PI / 2)}, cyclic, "Two objects change places."));
+    auto fade_tf = [](bool pieces) {
+        return [pieces](const ParamReader& p, BuildCtx& c) -> AnimPtr {
+            auto a = c.lookup(p.s("mobject")), b = c.lookup(p.s("target_mobject"));
+            if (!a || !b) return nullptr;
+            auto t = std::make_shared<FadeTransform>(a, b);
+            t->stretch = p.b("stretch", true);
+            t->dim_to_match = p.i("dim_to_match", 1);
+            t->pieces = pieces;
+            return t;
+        };
+    };
+    v.push_back(A("FadeTransform", "Transform", with_path({Pm("mobject"), tgt, P("stretch", PK::Bool, true), Pi("dim_to_match", 1, 0, 1)}),
+                  fade_tf(false), "Fades one object into another."));
+    v.push_back(A("FadeTransformPieces", "Transform", with_path({Pm("mobject"), tgt, P("stretch", PK::Bool, true), Pi("dim_to_match", 1, 0, 1)}),
+                  fade_tf(true)));
+    {
+        auto mat = P("matrix", PK::Python, "[[1, 1], [0, 1]]", "2x2 or 3x3 matrix, e.g. [[1, 1], [0, 2/3]]");
+        mat.positional = mat.required = true;
+        v.push_back(A("ApplyMatrix", "Transform", {mat, Pm("mobject"), Pv("about_point", V(ORIGIN)), Pf("run_time", 3.0, 0.05, 10)},
+                      [mob](auto& p, auto& c) -> AnimPtr {
+                          auto m = mob(c, p);
+                          if (!m) return nullptr;
+                          // np.array(matrix): nested lists of numbers or expressions (2/3, PI, np.cos(x)...); (...) is [...]
+                          std::string text = trimmed(p.s("matrix"));
+                          for (const char* wrap : {"np.array(", "numpy.array(", "np.matrix(", "numpy.matrix(", "array("})
+                              if (text.rfind(wrap, 0) == 0 && text.back() == ')') { text = trimmed(text.substr(std::strlen(wrap), text.size() - std::strlen(wrap) - 1)); break; }
+                          auto inner = [](const std::string& t) -> std::string {
+                              std::string u = trimmed(t);
+                              if (u.size() < 2 || !((u.front() == '[' && u.back() == ']') || (u.front() == '(' && u.back() == ')')))
+                                  throw std::runtime_error("ApplyMatrix: the matrix must be a list of rows, e.g. [[1, 1], [0, 2/3]] (got " + t + ")");
+                              return u.substr(1, u.size() - 2);
+                          };
+                          std::vector<std::vector<double>> rows;
+                          for (auto& r : top_level_split(inner(text))) {
+                              std::vector<double> row;
+                              for (auto& e : top_level_split(inner(r))) {
+                                  std::string ex = trimmed(e);
+                                  try { row.push_back(Lambda("lambda t: " + ex).number(0)); }
+                                  catch (std::exception& err) { throw std::runtime_error("ApplyMatrix: cannot read the matrix entry " + ex + " (" + err.what() + ")"); }
+                              }
+                              rows.push_back(row);
+                          }
+                          size_t n = rows.size();
+                          if (n != 2 && n != 3) throw std::runtime_error("ApplyMatrix: Matrix has bad dimensions");
+                          std::vector<double> mat9 = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+                          for (size_t r = 0; r < n; ++r) {
+                              if (rows[r].size() != n) throw std::runtime_error("ApplyMatrix: Matrix has bad dimensions");
+                              for (size_t k = 0; k < n; ++k) mat9[r * 3 + k] = rows[r][k];
+                          }
+                          return ApplyMatrix(m, mat9, p.vec("about_point", ORIGIN));
+                      }));
+    }
+
+    // ---- creation
+    // Manim's AddTextWordByWord ("currently broken" there): a Succession of ShowIncreasingSubsets(letter) and Animation(letter)
+    // for every letter. A letter has no submobjects, so nothing is hidden: the text is simply there for the time it takes.
+    v.push_back(A("AddTextWordByWord", "Creation", {Pm("text_mobject"), Pf("time_per_char", 0.06, 0.01, 1)},
+                  [mob](auto& p, auto& c) -> AnimPtr {
+                      auto m = mob(c, p, "text_mobject");
+                      if (!m) return nullptr;
+                      std::vector<AnimPtr> anims;
+                      for (auto& word : m->submobjects) {
+                          double len = (double)(word->has_points() ? 1 : 0) + (double)word->submobjects.size();  // Mobject.__len__
+                          auto show = std::make_shared<ShowIncreasingSubsets>(word);
+                          show->rate_func = linear;
+                          show->run_time = p.f("time_per_char", 0.06) * len;
+                          auto hold = std::make_shared<Animation>(word);
+                          hold->run_time = 0.005 * std::pow(len, 1.5);
+                          anims.push_back(show);
+                          anims.push_back(hold);
+                      }
+                      if (anims.empty()) return nullptr;
+                      auto g = std::make_shared<Succession>(std::move(anims));
+                      if (p.is_set("rate_func")) g->rate_func = rate_func_by_name(p.s("rate_func"));
+                      g->own_timing = true;  // Manim does not pass run_time on: the time is the sum of the letters
+                      return g;
+                  }, "Manim's (broken) word-by-word animation: the text is shown for 0.065 s per letter."));
+    v.push_back(A("ShowPartial", "Creation", {Pm("mobject")}, [](auto&, auto&) -> AnimPtr {
+        throw std::runtime_error("ShowPartial is the base class of Create and ShowPassingFlash: Manim raises 'Please use Create or ShowPassingFlash'");
+    }, "Base class of Create / ShowPassingFlash; not an animation of its own (Manim raises an error)."));
+    v.push_back(A("TransformAnimations", "Transform", {pos(P("start_anim", PK::Python, "")), pos(P("end_anim", PK::Python, ""))},
+                  [](auto&, auto&) -> AnimPtr {
+                      throw std::runtime_error("TransformAnimations does not work in Manim either (it raises AttributeError: 'target_copy' when it is played)");
+                  }, "Broken in Manim (raises an error when played)."));
+    // int_func=np.floor / np.ceil / np.round: how the subset size is made an integer
+    auto int_func_param = [] { return P("int_func", PK::Python, "", "np.floor, np.ceil or np.round"); };
+    auto int_func_of = [](const ParamReader& p, ShowIncreasingSubsets::Int fallback) {
+        std::string t = p.s("int_func");
+        t.erase(std::remove_if(t.begin(), t.end(), [](char ch) { return ch == ' ' || ch == '\t'; }), t.end());
+        if (t.empty()) return fallback;
+        std::string name = t.substr(t.rfind('.') == std::string::npos ? 0 : t.rfind('.') + 1);
+        if (name == "ceil") return ShowIncreasingSubsets::Int::Ceil;
+        if (name == "floor" || name == "trunc" || name == "int" || name == "fix") return ShowIncreasingSubsets::Int::Floor;
+        if (name == "round" || name == "rint" || name == "around") return ShowIncreasingSubsets::Int::Round;
+        throw std::runtime_error("int_func=" + t + ": only np.floor, np.ceil and np.round are understood");
+    };
+    v.push_back(A("ShowIncreasingSubsets", "Creation", {Pm("group"), P("reverse_rate_function", PK::Bool, false), int_func_param()},
+                  [mob, int_func_of](auto& p, auto& c) -> AnimPtr {
+                      auto m = mob(c, p, "group");
+                      if (!m) return nullptr;
+                      auto a = std::make_shared<ShowIncreasingSubsets>(m);
+                      a->reverse_rate = p.b("reverse_rate_function");
+                      a->int_func = int_func_of(p, ShowIncreasingSubsets::Int::Floor);
+                      return a;
+                  }, "Shows the members of a group one after the other."));
+    auto one_by_one_group = P("group", PK::MobjectList, json::array());  // Group(*group): any iterable of mobjects
+    one_by_one_group.positional = true; one_by_one_group.required = true;
+    v.push_back(A("ShowSubmobjectsOneByOne", "Creation", {one_by_one_group, int_func_param()}, [int_func_of](auto& p, auto& c) -> AnimPtr {
+        std::vector<MobPtr> ms;
+        for (auto& id : p.strings("group"))
+            if (auto x = c.lookup(id)) ms.push_back(x);
+        if (ms.empty()) return nullptr;
+        MobPtr m = ms.size() == 1 ? ms[0] : VGroup(ms);
+        auto a = std::make_shared<ShowIncreasingSubsets>(m);
+        a->int_func = int_func_of(p, ShowIncreasingSubsets::Int::Ceil);
+        a->one_by_one = true;
+        return a;
+    }, "Shows one member of a group at a time."));
+    for (bool remove : {false, true})
+        v.push_back(A(remove ? "RemoveTextLetterByLetter" : "AddTextLetterByLetter", "Creation",
+                      {Pm("text"), Pf("time_per_char", 0.1, 0.01, 1), int_func_param()}, [remove, int_func_of](auto& p, auto& c) -> AnimPtr {
+                          auto m = c.lookup(p.s("text"));
+                          if (!m) return nullptr;
+                          auto a = AddTextLetterByLetter(m, p.f("time_per_char"), c.fps, remove);
+                          std::static_pointer_cast<ShowIncreasingSubsets>(a)->int_func = int_func_of(p, ShowIncreasingSubsets::Int::Ceil);
+                          return a;
+                      }));
+    for (bool untype : {false, true})
+        v.push_back(A(untype ? "UntypeWithCursor" : "TypeWithCursor", "Creation",
+                      {Pm("text"), Pm("cursor"), Pf("buff", 0.1, 0, 1), P("keep_cursor_y", PK::Bool, true), P("leave_cursor_on", PK::Bool, true),
+                       Pf("time_per_char", 0.1, 0.01, 1)},
+                      [untype](auto& p, auto& c) -> AnimPtr {
+                          auto m = c.lookup(p.s("text")), cur = c.lookup(p.s("cursor"));
+                          if (!m || !cur) return nullptr;
+                          auto a = std::make_shared<TypeWithCursor>(m, cur, p.f("time_per_char", 0.1), c.fps, untype);
+                          a->buff = p.f("buff", 0.1);
+                          a->keep_cursor_y = p.b("keep_cursor_y", true);
+                          a->leave_cursor_on = p.b("leave_cursor_on", true);
+                          return a;
+                      }, untype ? "Removes text letter by letter, with a cursor." : "Types text letter by letter, with a cursor."));
+    v.push_back(A("SpiralIn", "Creation", {Pm("shapes"), Pf("scale_factor", 8.0, 0, 20), Pf("fade_in_fraction", 0.3, 0.01, 1)},
+                  [mob](auto& p, auto& c) -> AnimPtr {
+                      auto m = mob(c, p, "shapes");
+                      if (!m) return nullptr;
+                      auto a = std::make_shared<SpiralIn>(m);
+                      a->scale_factor = p.f("scale_factor");
+                      a->fade_in_fraction = p.f("fade_in_fraction");
+                      return a;
+                  }, "The members of a group fly in on a spiral."));
+
+    v.push_back(A("Animation", "Composition", {Pm("mobject")}, [mob](auto& p, auto& c) -> AnimPtr {
+        auto m = mob(c, p);
+        return m ? std::make_shared<Animation>(m) : nullptr;
+    }, "The base animation: the object is shown, nothing changes."));
+    v.push_back(A("MaintainPositionRelativeTo", "Movement", {Pm("mobject"), Pm("tracked_mobject")}, [mob](auto& p, auto& c) -> AnimPtr {
+        auto m = mob(c, p), t = c.lookup(p.s("tracked_mobject"));
+        return m && t ? std::make_shared<MaintainPositionRelativeTo>(m, t) : nullptr;
+    }, "Keeps the object at the same offset from another one that moves in the same step (list it after that animation)."));
+    {
+        auto fn = [](const char* n, const char* def) { auto f = P(n, PK::Python, def, "a Python lambda"); f.positional = f.required = true; return f; };
+        v.push_back(A("SmoothedVectorizedHomotopy", "Movement",
+                      {fn("homotopy", "lambda x, y, z, t: (x, y + t * np.sin(x), z)"), Pm("mobject"), Pf("run_time", 3.0, 0.05, 10)},
+                      [mob](auto& p, auto& c) -> AnimPtr {
+                          auto m = mob(c, p);
+                          if (!m) return nullptr;
+                          auto f = std::make_shared<Lambda>(p.s("homotopy"));
+                          if (f->arity() != 4) throw std::runtime_error("SmoothedVectorizedHomotopy: the function takes (x, y, z, t)");
+                          struct Smoothed : Homotopy {
+                              using Homotopy::Homotopy;
+                              void interpolate_submobject(VMobject& sub, const VMobject& start, const std::vector<const VMobject*>& e, double a) override {
+                                  Homotopy::interpolate_submobject(sub, start, e, a);
+                                  auto kids = sub.submobjects;  // make_smooth works on the family: only this node here
+                                  sub.submobjects.clear();
+                                  sub.make_smooth();
+                                  sub.submobjects = kids;
+                              }
+                          };
+                          return std::make_shared<Smoothed>(m, [f](const Vec3& q, double t) {
+                              ExprValue x, y, z, tt;
+                              x.v.x = q.x; y.v.x = q.y; z.v.x = q.z; tt.v.x = t;
+                              return f->call({x, y, z, tt}).v;
+                          });
+                      }, "A homotopy whose result is smoothed."));
+        v.push_back(A("ApplyComplexFunction", "Transform", {fn("function", "lambda z: z**2"), Pm("mobject")},
+                      [mob](auto& p, auto& c) -> AnimPtr {
+                          auto m = mob(c, p);
+                          if (!m) return nullptr;
+                          auto f = std::make_shared<Lambda>(p.s("function"));
+                          auto t = std::make_shared<Transform>(m, nullptr);
+                          t->make_target = [f](const VMobject& src) {
+                              auto copy = src.copy();
+                              copy->apply_function([f](const Vec3& q) { Vec3 o = q; f->complex_map(q.x, q.y, 0, o.x, o.y); return o; });
+                              return copy;
+                          };
+                          // (Manim's _init_path_func, which would bend the path by arg f(1), is never called in 0.22)
+                          return t;
+                      }, "Applies a complex function z -> w to the object."));
+        v.push_back(A("ComplexHomotopy", "Movement", {fn("complex_homotopy", "lambda z, t: z**(1 + t)"), Pm("mobject"), Pf("run_time", 3.0, 0.05, 10)},
+                      [mob](auto& p, auto& c) -> AnimPtr {
+                          auto m = mob(c, p);
+                          if (!m) return nullptr;
+                          auto f = std::make_shared<Lambda>(p.s("complex_homotopy"));
+                          if (f->arity() != 2) throw std::runtime_error("ComplexHomotopy: the function takes (z, t)");
+                          return std::make_shared<Homotopy>(m, [f](const Vec3& q, double t) { Vec3 o = q; f->complex_map(q.x, q.y, t, o.x, o.y); return o; });
+                      }, "A complex function (z, t) -> w applied over time."));
+        v.push_back(A("PhaseFlow", "Movement", {fn("function", "lambda p: np.array([-p[1], p[0], 0])"), Pm("mobject"), Pf("virtual_time", 1.0, 0, 10)},
+                      [mob](auto& p, auto& c) -> AnimPtr {
+                          auto m = mob(c, p);
+                          if (!m) return nullptr;
+                          auto f = std::make_shared<Lambda>(p.s("function"));
+                          auto a = std::make_shared<PhaseFlow>(m, [f](const Vec3& q) { return f->map(q); });
+                          a->virtual_time = p.f("virtual_time", 1.0);
+                          a->fps = c.fps;
+                          return a;
+                      }, "Every point of the object flows along a vector field."));
+    }
+
+    // ---- saved state, numbers
+    v.push_back(A("Restore", "Transform", {Pm("mobject"), Pa("path_arc", 0.0)}, [mob](auto& p, auto& c) -> AnimPtr {
+        auto m = mob(c, p);
+        if (!m) return nullptr;
+        if (!m->saved_state) throw std::runtime_error("Restore: the object has no saved state (add the save_state method to it)");
+        auto t = std::make_shared<Transform>(m, nullptr);
+        t->make_target = [](const VMobject& src) { return src.saved_state ? src.saved_state->copy() : src.copy(); };
+        t->path_arc = p.f("path_arc");
+        return t;
+    }, "Back to the state remembered by save_state()."));
+    v.push_back(A("MoveToTarget", "Transform", {Pm("mobject"), Pa("path_arc", 0.0)}, [mob](auto& p, auto& c) -> AnimPtr {
+        auto m = mob(c, p);
+        if (!m) return nullptr;
+        if (!m->target) throw std::runtime_error("MoveToTarget: the object has no target (add the generate_target method to it)");
+        auto t = std::make_shared<Transform>(m, m->target);
+        t->path_arc = p.f("path_arc");
+        return t;
+    }, "Transforms the object into its target (generate_target, then methods on the target)."));
+    v.push_back(A("ChangeDecimalToValue", "Numbers", {Pm("decimal_mob"), pos(Pf("target_number", 1.0))}, [](auto& p, auto& c) -> AnimPtr {
+        auto m = c.lookup(p.s("decimal_mob"));
+        if (!m) return nullptr;
+        if (!m->attrs.count("number")) throw std::runtime_error("ChangeDecimalToValue needs a DecimalNumber or Integer");
+        double start = decimal_value(*m), end = p.f("target_number");
+        return std::make_shared<ChangingDecimal>(m, [start, end](double a) { return start + (end - start) * a; });
+    }, "Counts a DecimalNumber to a value."));
+    v.push_back(A("ChangingDecimal", "Numbers",
+                  {Pm("decimal_mob"), pos(P("number_update_func", PK::Python, "lambda a: 10 * a", "a Python lambda: alpha -> number"))},
+                  [](auto& p, auto& c) -> AnimPtr {
+                      auto m = c.lookup(p.s("decimal_mob"));
+                      if (!m) return nullptr;
+                      if (!m->attrs.count("number")) throw std::runtime_error("ChangingDecimal needs a DecimalNumber or Integer");
+                      auto f = std::make_shared<Lambda>(p.s("number_update_func"));
+                      return std::make_shared<ChangingDecimal>(m, [f](double a) { return f->number(a); });
+                  }, "A DecimalNumber showing f(alpha)."));
+
+    // ---- movement and indication
+    v.push_back(A("Rotating", "Movement",
+                  {Pm("mobject"), Pa("angle", TAU), Pv("axis", V(OUT)), Pv("about_point", nullptr), Pv("about_edge", nullptr)},
+                  [mob](auto& p, auto& c) -> AnimPtr {
+                      auto m = mob(c, p);
+                      if (!m) return nullptr;
+                      auto r = Rotating(m, p.f("angle"), p.vec("axis", OUT));
+                      if (p.is_set("about_point")) { r->has_about_point = true; r->about_point = p.vec("about_point"); }
+                      if (p.is_set("about_edge")) r->about_edge = p.vec("about_edge");
+                      return r;
+                  }, "A steady rotation (linear, 5 seconds by default)."));
+    v.push_back(A("ApplyWave", "Indication",
+                  {Pm("mobject"), Pv("direction", V(UP)), Pf("amplitude", 0.2, 0, 2), P("wave_func", PK::RateFunc, "smooth"),
+                   Pf("time_width", 1.0, 0.05, 3), Pi("ripples", 1, 1, 10)},
+                  [mob](auto& p, auto& c) -> AnimPtr {
+                      auto m = mob(c, p);
+                      return m ? ApplyWave(m, p.vec("direction", UP), p.f("amplitude"), rate_func_by_name(p.s("wave_func", "smooth")),
+                                           p.f("time_width"), p.i("ripples")) : nullptr;
+                  }));
+    v.push_back(A("Blink", "Indication",
+                  {Pm("mobject"), Pf("time_on", 0.5, 0.05, 3), Pf("time_off", 0.5, 0.05, 3), Pi("blinks", 1, 1, 20),
+                   P("hide_at_end", PK::Bool, false)},
+                  [mob](auto& p, auto& c) -> AnimPtr {
+                      auto m = mob(c, p);
+                      return m ? std::make_shared<Blink>(m, p.f("time_on"), p.f("time_off"), p.i("blinks"), p.b("hide_at_end")) : nullptr;
+                  }));
+    v.push_back(A("Flash", "Indication",
+                  {Pmp("point"), Pf("line_length", 0.2, 0, 2), Pi("num_lines", 12, 1, 60), Pf("flash_radius", 0.1, 0, 4),
+                   Pf("line_stroke_width", 3.0, 0, 20), P("color", PK::Color, "#FFFF00"), Pf("time_width", 1.0, 0.05, 3)},
+                  [](auto& p, auto& c) -> AnimPtr {
+                      Vec3 at;
+                      if (!point_of(p, c, "point", at)) return nullptr;
+                      auto g = Flash(at, p.f("line_length"), p.i("num_lines"), p.f("flash_radius"), p.f("line_stroke_width"),
+                                     p.color("color"), p.f("time_width"), p.f("run_time", 1.0));
+                      // rate_func and lag_ratio belong to the flashes of the single lines
+                      for (auto& a : g->anims) {
+                          if (p.is_set("rate_func")) a->rate_func = rate_func_by_name(p.s("rate_func"));
+                          if (p.is_set("lag_ratio")) a->lag_ratio = p.f("lag_ratio");
+                      }
+                      g->own_timing = true;
+                      return g;
+                  }, "Lines flashing outwards from a point or an object."));
+    v.push_back(A("FocusOn", "Indication", {Pmp("focus_point"), Pf("opacity", 0.2, 0, 1), P("color", PK::Color, "#888888")},
+                  [](auto& p, auto& c) -> AnimPtr {
+                      Vec3 at;
+                      if (!point_of(p, c, "focus_point", at)) return nullptr;
+                      MobPtr focus;
+                      if (p.raw("focus_point").is_string()) focus = c.lookup(p.raw("focus_point").template get<std::string>());
+                      return FocusOn(at, p.f("opacity"), p.color("color"), focus);
+                  }, "A spotlight shrinking onto a point or an object."));
+    v.push_back(A("Broadcast", "Indication",
+                  {Pm("mobject"), Pv("focal_point", V(ORIGIN)), Pi("n_mobs", 5, 1, 20), Pf("initial_opacity", 1.0, 0, 1),
+                   Pf("final_opacity", 0.0, 0, 1), Pf("initial_width", 0.0, 0, 14), P("remover", PK::Bool, true),
+                   Pf("lag_ratio", 0.2, 0, 1)},
+                  [mob](auto& p, auto& c) -> AnimPtr {
+                      auto m = mob(c, p);
+                      if (!m) return nullptr;
+                      auto g = Broadcast(m, p.vec("focal_point", ORIGIN), p.i("n_mobs"), p.f("initial_opacity"), p.f("final_opacity"),
+                                         p.f("initial_width"), p.b("remover", true), p.f("lag_ratio", 0.2));
+                      if (p.is_set("run_time")) g->run_time = p.f("run_time");
+                      if (p.is_set("rate_func")) g->rate_func = rate_func_by_name(p.s("rate_func"));
+                      g->own_timing = true;
+                      return g;
+                  }, "Copies of the object spreading out from a point, like a signal."));
+    v.push_back(A("ShowPassingFlashWithThinningStrokeWidth", "Indication",
+                  {Pm("vmobject"), Pi("n_segments", 10, 1, 40), Pf("time_width", 0.1, 0.01, 1)},
+                  [mob](auto& p, auto& c) -> AnimPtr {
+                      auto m = mob(c, p, "vmobject");
+                      if (!m) return nullptr;
+                      auto g = ShowPassingFlashWithThinningStrokeWidth(m, p.i("n_segments"), p.f("time_width"));
+                      for (auto& a : g->anims) {  // run_time, rate_func and lag_ratio go to every flash
+                          if (p.is_set("run_time")) a->run_time = p.f("run_time");
+                          if (p.is_set("rate_func")) a->rate_func = rate_func_by_name(p.s("rate_func"));
+                          if (p.is_set("lag_ratio")) a->lag_ratio = p.f("lag_ratio");
+                      }
+                      if (p.is_set("run_time")) g->run_time = g->max_end = p.f("run_time");
+                      g->own_timing = true;
+                      return g;
+                  }));
+
+    // .animate.<method> for every mobject method
+    for (auto& m : native_methods()) {
+        if (m.name == "add_vertices" || m.name == "add_edges" || m.name == "remove_vertices" || m.name == "remove_edges") v.push_back(GraphEdit(m));
+        else v.push_back(Animate(m));
+    }
+    return v;
+}
+
+// ------------------------------------------------------------------ registry
+Registry& Registry::get() {
+    static Registry r;
+    return r;
+}
+
+static bool api_default_compatible(const ParamDef& d, const json& v) {
+    if (v.is_null()) return false;
+    switch (d.kind) {
+        case PK::Float: case PK::Int: return v.is_number() && !d.angle;
+        case PK::Bool: return v.is_boolean();
+        case PK::String: case PK::Enum: return v.is_string();
+        case PK::Color: return v.is_string() && !v.get<std::string>().empty() && v.get<std::string>()[0] == '#';
+        case PK::Vec3: return v.is_array() && v.size() == 3;
+        case PK::FloatList: return v.is_array() && !v.empty() && v[0].is_number();
+        default: return false;
+    }
+}
+
+static std::vector<ParamDef> params_from_api(const ApiClass& c, bool is_animation, bool vmobject_like) {
+    std::vector<ParamDef> out;
+    for (auto& ap : c.params) {
+        if (ap.kind == "kwargs") continue;
+        ParamDef d;
+        d.name = ap.name;
+        d.kind = pk_from_api_kind(ap.kind);
+        if (ap.variadic && d.kind == PK::Python) { d.kind = PK::StringList; d.raw = true; }  // *args -> raw expressions
+        d.required = ap.required || ap.variadic;
+        d.positional = ap.positional_only || ap.variadic || ap.required;
+        d.variadic = ap.variadic;
+        d.help = (ap.annotation.empty() ? std::string() : ap.annotation + "\n") +
+                 (ap.has_default ? "Manim default: " + ap.default_repr : "required");
+        if (d.required) {
+            switch (d.kind) {
+                case PK::String: d.def = ""; break;
+                case PK::MobjectList: case PK::StringList: case PK::PointList: case PK::FloatList: d.def = json::array(); break;
+                case PK::Vec3: d.def = V(ORIGIN); break;
+                case PK::Float: case PK::Int: d.def = 0; break;
+                case PK::Bool: d.def = false; break;
+                case PK::Python: d.def = ""; break;
+                default: d.def = nullptr;
+            }
+        } else {
+            d.def = nullptr;  // null = keep Manim's default, not exported
+        }
+        d.suggested = ap.default_value;
+        if (d.kind == PK::Float && (ap.name.find("angle") != std::string::npos)) d.angle = true;
+        out.push_back(d);
+    }
+    if (!is_animation) {
+        if (vmobject_like)
+            for (auto& s : common_style_params())
+                if (std::none_of(out.begin(), out.end(), [&](auto& p) { return p.name == s.name; })) out.push_back(s);
+        for (auto& s : common_post_params())
+            if (s.name != "rotation" || std::none_of(out.begin(), out.end(), [&](auto& p) { return p.name == "rotation"; })) out.push_back(s);
+    } else {
+        for (auto& s : common_anim_params())
+            if (std::none_of(out.begin(), out.end(), [&](auto& p) { return p.name == s.name; })) out.push_back(s);
+    }
+    return out;
+}
+
+void Registry::rebuild() {
+    clear_redraw_memory();
+    mobjects_ = native_mobjects();
+    animations_ = native_animations();
+    methods_ = native_methods();
+    const ManimApi& api = manim_api();
+    // Take default values from the installed Manim where they are compatible.
+    auto sync_defaults = [&](std::vector<ParamDef>& params, const ApiClass* c) {
+        if (!c) return;
+        for (auto& p : params)
+            if (auto* ap = c->param(p.name))
+                if (ap->has_default && api_default_compatible(p, ap->default_value) && !p.post) p.def = ap->default_value;
+    };
+    for (auto& m : mobjects_) {
+        auto it = api.mobjects.find(m.name);
+        if (it != api.mobjects.end()) { sync_defaults(m.params, &it->second); if (m.doc.empty()) m.doc = it->second.doc; }
+    }
+    for (auto& a : animations_) {
+        auto it = api.animations.find(a.name);
+        if (it != api.animations.end()) { sync_defaults(a.params, &it->second); if (a.doc.empty()) a.doc = it->second.doc; }
+    }
+    // Every other Manim class becomes a Python-backed entry.
+    std::set<std::string> have;
+    for (auto& m : mobjects_) have.insert(m.name);
+    for (auto& [name, c] : api.mobjects) {
+        if (have.count(name) || name.empty() || name[0] == '_') continue;
+        MobjectDef d;
+        d.name = name; d.category = c.category(); d.doc = c.doc; d.native = false;
+        bool vm = std::find(c.bases.begin(), c.bases.end(), "VMobject") != c.bases.end() || name == "VMobject";
+        d.params = params_from_api(c, false, vm);
+        mobjects_.push_back(std::move(d));
+    }
+    have.clear();
+    for (auto& a : animations_) have.insert(a.name);
+    for (auto& [name, c] : api.animations) {
+        if (have.count(name) || name.empty() || name[0] == '_') continue;
+        AnimationDef d;
+        d.name = name; d.category = c.category(); d.doc = c.doc; d.native = false;
+        d.params = params_from_api(c, true, false);
+        animations_.push_back(std::move(d));
+    }
+}
+
+const MethodDef* Registry::method(const std::string& n) const {
+    for (auto& m : methods_) if (m.name == n) return &m;
+    return nullptr;
+}
+const MobjectDef* Registry::mobject(const std::string& n) const {
+    for (auto& m : mobjects_) if (m.name == n) return &m;
+    return nullptr;
+}
+const AnimationDef* Registry::animation(const std::string& n) const {
+    for (auto& a : animations_) if (a.name == n) return &a;
+    return nullptr;
+}
+std::vector<std::string> Registry::mobject_categories() const {
+    std::vector<std::string> c;
+    for (auto& m : mobjects_) if (std::find(c.begin(), c.end(), m.category) == c.end()) c.push_back(m.category);
+    return c;
+}
+std::vector<std::string> Registry::animation_categories() const {
+    std::vector<std::string> c;
+    for (auto& a : animations_) if (std::find(c.begin(), c.end(), a.category) == c.end()) c.push_back(a.category);
+    return c;
+}
+json Registry::default_params(const std::vector<ParamDef>& defs) const {
+    json j = json::object();
+    for (auto& d : defs) j[d.name] = d.def;
+    return j;
+}
+
+}  // namespace mc

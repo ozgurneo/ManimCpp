@@ -1,0 +1,113 @@
+#pragma once
+// Rendering to video (C++ engine -> ffmpeg) and running external commands
+// (Python Manim, the API sync script) in the background.
+#include <atomic>
+#include <cstdio>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <map>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "core/renderer.h"
+
+#include "model/project.h"
+
+namespace mc {
+
+struct Settings {
+#ifdef _WIN32
+    std::string python = "python";    // used for Manim and tools/sync_manim.py
+#else
+    std::string python = "python3";   // used for Manim and tools/sync_manim.py
+#endif
+    std::string ffmpeg = "ffmpeg";
+    // H.264 encoder for the C++ render: "auto" uses the GPU's hardware encoder when ffmpeg has a
+    // working one (NVIDIA nvenc, Intel qsv, AMD amf, Apple videotoolbox) and libx264 otherwise.
+    // "cpu" forces libx264; any other value is passed to ffmpeg as the encoder name.
+    std::string encoder = "auto";
+    int threads = 0;                  // frame-rendering threads; 0 = one per CPU core
+    std::string manim_quality = "m";  // l, m, h, p, k
+    std::string output_dir = "media";
+};
+
+// Renders the project with the native engine. Returns false and fills err on failure.
+// fast: the timeline is played once instead of once per frame (much quicker with updaters; the picture can differ a little
+// from the exact render, see docs/editor.md).
+bool export_video(const Project& p, const std::string& out_path, const Settings& s,
+                  const std::function<bool(double progress)>& on_progress, std::string* err, bool fast = false);
+// The ffmpeg encoder export_video will use for these settings ("libx264", "h264_qsv", ...).
+// The hardware probe runs once per ffmpeg path and is cached.
+std::string pick_video_encoder(const Settings& s);
+// Runs a command through the shell, hiding its output. Returns its exit code.
+int run_quiet(const std::string& command);
+
+// With MANIMCPP_STARTUP=1 in the environment: prints "<ms since the first call>  <what>" to stderr. For finding out where
+// the time until the editor's first picture goes (main.cpp and run_gui call it at every step); nothing otherwise.
+void startup_mark(const char* what);
+// popen() that copes with quoted program paths on Windows.
+FILE* open_pipe(const std::string& command, const char* mode);
+int close_pipe(FILE* f);
+
+// The fast render draws what stays the same from frame to frame once. The frames come in order on one thread
+// (LayerPlanner::plan: how many entries from the bottom of the draw order are as they were, and a name for that picture) and
+// are drawn on others (LayerStore::draw: that picture is drawn by the first thread that needs it, the others start from a
+// copy and draw only what lies on top). The result is pixel for pixel what render_mobjects draws.
+struct LayerPlan { size_t count = 0; uint64_t key = 0; };
+class LayerPlanner {
+public:
+    LayerPlan plan(const std::vector<MobPtr>& mobjects, const CameraConfig& cam);
+private:
+    std::vector<uint64_t> kept_, last_;  // fingerprints (the camera's first): of the kept picture, of the frame before
+    int rest_run_ = 0;                   // more has come to rest for this many frames ...
+    size_t rest_min_ = 0;                // ... at least up to here
+};
+class LayerStore {
+public:
+    void draw(Frame& frame, const std::vector<MobPtr>& mobjects, const CameraConfig& cam, const LayerPlan& plan);
+private:
+    struct Picture { std::mutex mu; std::vector<uint8_t> pixels; bool ready = false; uint64_t used = 0; };
+    std::mutex mu_;
+    std::map<uint64_t, std::shared_ptr<Picture>> pictures_;
+    uint64_t clock_ = 0;
+};
+
+bool export_frame_png(const Project& p, double t, const std::string& out_path, int w, int h, const EvalOptions& opt = {});
+
+// Runs a shell command, streaming its output into a log.
+class BackgroundJob {
+public:
+    ~BackgroundJob();
+    bool start(const std::string& title, const std::string& command, std::function<void(int exit_code)> on_done = nullptr);
+    bool start_fn(const std::string& title, std::function<int(BackgroundJob&)> fn);
+    bool running() const { return running_; }
+    std::string title() const;
+    std::string log() const;
+    void append(const std::string& s);
+    double progress() const { return progress_; }
+    void set_progress(double p) { progress_ = p; }
+    int exit_code() const { return exit_code_; }
+    void cancel() { cancel_ = true; }
+    bool cancelled() const { return cancel_; }
+
+private:
+    mutable std::mutex mu_;
+    std::string title_, log_;
+    std::atomic<bool> running_{false}, cancel_{false};
+    std::atomic<double> progress_{0};
+    std::atomic<int> exit_code_{0};
+    std::thread th_;
+};
+
+std::string shell_quote(const std::string& s);
+std::string tools_dir();  // folder containing sync_manim.py
+
+// Call first in main. macOS: a program started from the Finder gets neither the shell's PATH nor a folder to work in,
+// so this adds the usual places of ffmpeg, LaTeX and Python to PATH and, for the installed ManimCpp.app, makes
+// ~/ManimCpp the working folder (media/, the editor's settings; examples/ is copied there the first time).
+// Nothing on Windows and Linux.
+void prepare_environment(const std::string& executable_dir);
+
+}  // namespace mc

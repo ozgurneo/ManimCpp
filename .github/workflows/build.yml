@@ -1,0 +1,113 @@
+# Builds the same source on Windows, macOS and Linux and runs the engine tests on each.
+# This is what tells you that a change made on one system did not break the others:
+# look for the green check (or red cross) next to the commit on GitHub.
+#
+# There are two repositories with this file (packaging/publish.py copies the private one to the public one):
+#   public   every push builds and tests on the three systems, and a push to main publishes the macOS .dmg.
+#   private  nothing runs by itself (GitHub charges private repositories for macOS and Windows minutes). To test
+#            before publishing: Actions tab > build > "Run workflow". No .dmg is published from there.
+name: build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  macos:
+    if: ${{ !github.event.repository.private || github.event_name == 'workflow_dispatch' }}
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install libraries
+        run: brew install pkgconf pango cairo glfw
+      - name: Configure
+        run: cmake --preset unix
+      - name: Build
+        run: cmake --build --preset unix -j
+      - name: Test
+        run: ctest --preset unix
+
+  linux:
+    if: ${{ !github.event.repository.private || github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake pkg-config libpango1.0-dev libcairo2-dev libglfw3-dev libgl1-mesa-dev fonts-dejavu-core
+      - name: Configure
+        run: cmake --preset unix
+      - name: Build
+        run: cmake --build --preset unix -j
+      - name: Test
+        run: ctest --preset unix
+
+  windows:
+    if: ${{ !github.event.repository.private || github.event_name == 'workflow_dispatch' }}
+    runs-on: windows-latest
+    env:
+      # Cairo, Pango and GLFW are built by vcpkg (vcpkg.json). That takes 20-40 minutes the first time;
+      # the built libraries are kept in this folder and restored by the cache step below.
+      VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}\.vcpkg\archives
+    steps:
+      - uses: actions/checkout@v5
+      - name: Restore the vcpkg libraries
+        uses: actions/cache@v4
+        with:
+          path: .vcpkg/archives
+          key: vcpkg-${{ runner.os }}-${{ hashFiles('vcpkg.json') }}
+      - name: Configure
+        # Not the "windows" preset: it names one Visual Studio version, and the runner may have another.
+        # Without a generator CMake takes the newest Visual Studio installed; CMakeLists.txt finds vcpkg itself.
+        run: |
+          New-Item -ItemType Directory -Force -Path .vcpkg/archives | Out-Null
+          cmake -S . -B build -A x64
+      - name: Build
+        run: cmake --build build --config Release
+      - name: Test
+        run: ctest --test-dir build -C Release --output-on-failure
+
+  # The macOS application as a .dmg, published on the repository's Releases page as "latest" (replacing the one before).
+  # Only for pushes to main, and only when the macOS build and its tests passed.
+  # Download link that always gives the newest one:
+  #   https://github.com/<owner>/<repository>/releases/latest/download/ManimCpp-macOS-arm64.dmg
+  dmg:
+    needs: macos
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && !github.event.repository.private }}
+    # The application runs on the macOS version it was built on and newer ones (Homebrew's libraries decide that),
+    # so this is the oldest Apple Silicon runner GitHub offers, not macos-latest. Raise it when GitHub retires it.
+    runs-on: macos-15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0   # the build number is the number of commits
+      - name: Install libraries and ffmpeg
+        run: brew install pkgconf pango cairo glfw ffmpeg
+      - name: Configure
+        run: cmake --preset unix -DCMAKE_OSX_DEPLOYMENT_TARGET="$(sw_vers -productVersion | cut -d. -f1).0"
+      - name: Build
+        run: cmake --build --preset unix -j
+      - name: Make ManimCpp.app and the .dmg
+        run: python3 packaging/macos/make_dmg.py
+      - name: Publish as the "latest" release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          {
+            echo "Built automatically from commit ${GITHUB_SHA::7} on $(date -u +%Y-%m-%d)."
+            echo
+            echo "**macOS (Apple Silicon):** download \`ManimCpp-macOS-arm64.dmg\`, open it and drag ManimCpp onto Applications. To update, do the same again and choose Replace."
+            echo
+            echo "The application is not signed with an Apple Developer ID. The first time, macOS refuses to open it: open System Settings > Privacy & Security and click **Open Anyway**, or run \`xattr -dr com.apple.quarantine /Applications/ManimCpp.app\` in the Terminal."
+          } > notes.md
+          gh release delete latest --yes --cleanup-tag || true
+          gh release create latest dist/ManimCpp-macOS-arm64.dmg --target "$GITHUB_SHA" --title "ManimCpp (latest build)" --notes-file notes.md --latest

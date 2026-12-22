@@ -1,0 +1,11 @@
+{
+  "name": "manimcpp",
+  "version-string": "0.1.0",
+  "builtin-baseline": "8414b225bd6d0bd19d1fda0e291a6f1c0058011c",
+  "dependencies": [
+    "cairo",
+    "pango",
+    "glfw3",
+    "pkgconf"
+  ]
+}

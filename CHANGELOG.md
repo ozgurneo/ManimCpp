@@ -3,6 +3,13 @@
 What is new in each version of ManimCpp, newest first. The macOS and Windows downloads on the
 [Releases](https://github.com/ozgurneo/ManimCpp/releases/latest) page are always the newest ones.
 
+## 0.1.4 (22 December 2026)
+
+- macOS: scripts that compute what they draw (NumPy / SciPy) now open with the Python that comes with macOS
+  (Python 3.9); they stayed empty before.
+- When Python cannot run such a script, the reason is the first note instead of the last, and a missing package is
+  named with the command that installs it.
+
 ## 0.1.3 (22 December 2026)
 
 - Windows: an installer, `ManimCpp-Windows-x64-Setup.exe`: one file to download and start. It needs no administrator

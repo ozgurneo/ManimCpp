@@ -238,14 +238,23 @@ bool import_script(const std::string& path, Project& p, std::vector<std::string>
             } catch (std::exception&) {}  // (no table: the script has no updater that computes)
         } else {
             flat.notes.clear();
-            flat.notes.push_back("Python could not run this script for the parts above (" + (last.empty() ? "'" + s.python + "' did not start" : last) +
-                                 "). Python is set in Settings; it needs what the script imports (NumPy ...), not Manim.");
+            std::string why = last.empty() ? "'" + s.python + "' did not start" : last, how;
+            // a package the script imports is not installed: say how to get it
+            const std::string missing = "No module named '";
+            size_t at = why.find(missing);
+            if (at != std::string::npos) {
+                std::string module = why.substr(at + missing.size());
+                module = module.substr(0, module.find_first_of("'."));
+                if (!module.empty()) how = " Install it with:  " + s.python + " -m pip install " + module;
+            }
+            flat.notes.push_back("Python could not run this script, so the parts that compute are missing (" + why + ")." + how +
+                                 " Python is set in Settings; it needs what the script imports (NumPy ...), not Manim.");
         }
         fs::remove_all(dir, ec);
         std::lock_guard<std::mutex> l(g_flat_mu);
         g_flat = flat;
     }
-    if (!flat.ok) { n1.insert(n1.end(), flat.notes.begin(), flat.notes.end()); return give(n1, i1); }
+    if (!flat.ok) { n1.insert(n1.begin(), flat.notes.begin(), flat.notes.end()); return give(n1, i1); }  // (first: the one line that matters)
     if (stage) stage("reading what Python made of it");
     Project p2;
     std::vector<std::string> n2, i2;

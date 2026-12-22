@@ -983,7 +983,9 @@ def main():
     if args.baked:
         Path(args.baked).write_text(json.dumps(BAKED), encoding="utf-8")
     if args.output:
-        Path(args.output).write_text(text, encoding="utf-8", newline="\n")
+        # (not Path.write_text(newline=...): that needs Python 3.10, and macOS' own Python is 3.9)
+        with open(args.output, "w", encoding="utf-8", newline="\n") as f:
+            f.write(text)
     else:
         sys.stdout.reconfigure(encoding="utf-8")
         sys.stdout.write(text)

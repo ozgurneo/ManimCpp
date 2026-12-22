@@ -41,7 +41,7 @@ if(CMAKE_HOST_WIN32 AND CMAKE_TOOLCHAIN_FILE MATCHES "vcpkg" AND NOT DEFINED ENV
     set(ENV{VCPKG_DEFAULT_BINARY_CACHE} "${CMAKE_CURRENT_SOURCE_DIR}/.vcpkg/archives")
   endif()
 endif()
-project(ManimCpp VERSION 0.1.3 LANGUAGES C CXX)
+project(ManimCpp VERSION 0.1.4 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -136,11 +136,13 @@ else()
   target_link_libraries(manimcpp PRIVATE manimcpp_core)
 endif()
 
-# data/ (Manim API) and tools/ next to the executable
-add_custom_command(TARGET manimcpp POST_BUILD
+# data/ (Manim API), tools/ and examples/ next to the executable. A target of its own that runs at every build, not a
+# step after linking: a change in tools/*.py alone (the program runs those scripts) must reach the build folder too.
+add_custom_target(manimcpp_files ALL
   COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_CURRENT_SOURCE_DIR}/data $<TARGET_FILE_DIR:manimcpp>/data
   COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_CURRENT_SOURCE_DIR}/tools $<TARGET_FILE_DIR:manimcpp>/tools
   COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_CURRENT_SOURCE_DIR}/examples $<TARGET_FILE_DIR:manimcpp>/examples)
+add_dependencies(manimcpp_files manimcpp)
 
 # --- tests
 enable_testing()

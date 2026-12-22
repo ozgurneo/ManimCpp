@@ -27,6 +27,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 EXCLUDE_FILE = ROOT / "packaging" / "publish-exclude.txt"
+# The e-mail address the public commits carry (everyone can read it there), whatever git is configured with on the
+# machine that publishes. GitHub's no-reply address shows the commits under the account without giving an address away.
+PUBLIC_EMAIL = "ozgurneo@users.noreply.github.com"
 
 
 def git(*args, env=None, check=True):
@@ -102,7 +105,8 @@ def main():
         return
 
     message = args.message or f"Update {datetime.date.today().isoformat()}"
-    commit = git("commit-tree", tree, *(["-p", parent] if parent else []), "-m", message)
+    who = dict(os.environ, GIT_AUTHOR_EMAIL=PUBLIC_EMAIL, GIT_COMMITTER_EMAIL=PUBLIC_EMAIL)
+    commit = git("commit-tree", tree, *(["-p", parent] if parent else []), "-m", message, env=who)
     git("push", args.remote, f"{commit}:refs/heads/{args.branch}")
     git("fetch", "--quiet", args.remote, check=False)
     print(f"published as {commit[:7]}: \"{message}\"")

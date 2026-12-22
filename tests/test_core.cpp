@@ -29,6 +29,10 @@ static bool near(double a, double b, double tol = 1e-3) { return std::abs(a - b)
 int main() {
     manim_api().load(find_data_file("manim_api.json"));
     Registry::get().rebuild();
+    // The formulas of these tests are kept, compiled, in tests/cache (and the code colours next to them), so the tests
+    // give the same result on a machine without LaTeX or Pygments (GitHub's) as on one with them. A test with a new
+    // formula writes its file there when it is run on a machine that has LaTeX: commit that file with the test.
+    tex_directory() = "tests/cache/Tex";
 
     // geometry, values from Manim CE
     auto c = Circle();

@@ -1,0 +1,7 @@
+# Only the results are kept: the compiled formulas (Tex/*.svg) and the code colours (Code/*.txt).
+*
+!.gitignore
+!Tex/
+!Tex/*.svg
+!Code/
+!Code/*.txt

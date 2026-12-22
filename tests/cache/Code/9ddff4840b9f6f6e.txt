@@ -1,0 +1,19 @@
+#000000
+inherit
+#cccccc
+#cdcd00 646566
+#cccccc 20
+#cccccc 66
+#cccccc 28
+#cccccc 78
+#cccccc 29
+#cccccc 3a
+#cccccc 0a
+#cccccc 0a
+#cccccc 20202020
+#cdcd00 72657475726e
+#cccccc 20
+#cccccc 78
+#cccccc 2020
+#000080 232073616d65
+#cccccc 0a

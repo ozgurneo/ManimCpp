@@ -31,7 +31,12 @@ jobs:
       - name: Build
         run: cmake --build --preset unix -j
       - name: Test
-        run: ctest --preset unix
+        # (the failing lines are repeated as annotations, which can be read on the run's page without opening the log)
+        run: |
+          set +e
+          ctest --preset unix 2>&1 | tee test.log; status=${PIPESTATUS[0]}
+          grep -E "^FAIL|\*\*\*|Segmentation|SEGFAULT|Exception" test.log | head -9 | sed 's/^/::error::/'
+          exit $status
 
   linux:
     if: ${{ !github.event.repository.private || github.event_name == 'workflow_dispatch' }}
@@ -47,7 +52,12 @@ jobs:
       - name: Build
         run: cmake --build --preset unix -j
       - name: Test
-        run: ctest --preset unix
+        # (the failing lines are repeated as annotations, which can be read on the run's page without opening the log)
+        run: |
+          set +e
+          ctest --preset unix 2>&1 | tee test.log; status=${PIPESTATUS[0]}
+          grep -E "^FAIL|\*\*\*|Segmentation|SEGFAULT|Exception" test.log | head -9 | sed 's/^/::error::/'
+          exit $status
 
   windows:
     if: ${{ !github.event.repository.private || github.event_name == 'workflow_dispatch' }}
@@ -66,13 +76,28 @@ jobs:
       - name: Configure
         # Not the "windows" preset: it names one Visual Studio version, and the runner may have another.
         # Without a generator CMake takes the newest Visual Studio installed; CMakeLists.txt finds vcpkg itself.
+        # (In these three steps the failing lines are repeated as annotations, readable without opening the log.)
+        shell: bash
         run: |
-          New-Item -ItemType Directory -Force -Path .vcpkg/archives | Out-Null
-          cmake -S . -B build -A x64
+          set +e +o pipefail
+          mkdir -p .vcpkg/archives
+          cmake -S . -B build -A x64 2>&1 | tee configure.log; status=${PIPESTATUS[0]}
+          grep -E -A3 "CMake Error|error: |Error: " configure.log | grep -v "^--$" | head -9 | sed 's/^/::error::/'
+          exit $status
       - name: Build
-        run: cmake --build build --config Release
+        shell: bash
+        run: |
+          set +e +o pipefail
+          cmake --build build --config Release 2>&1 | tee build.log; status=${PIPESTATUS[0]}
+          grep -E ": (fatal )?error [A-Z]+[0-9]+" build.log | sort -u | head -9 | sed 's/^/::error::/'
+          exit $status
       - name: Test
-        run: ctest --test-dir build -C Release --output-on-failure
+        shell: bash
+        run: |
+          set +e +o pipefail
+          ctest --test-dir build -C Release --output-on-failure 2>&1 | tee test.log; status=${PIPESTATUS[0]}
+          grep -E "^FAIL|\*\*\*|Exception|SEGFAULT" test.log | head -9 | sed 's/^/::error::/'
+          exit $status
 
   # The macOS application as a .dmg, published on the repository's Releases page as "latest" (replacing the one before).
   # Only for pushes to main, and only when the macOS build and its tests passed.

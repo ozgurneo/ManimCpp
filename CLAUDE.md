@@ -48,7 +48,9 @@ Rules that keep it that way:
   `if(UNIX AND NOT APPLE)`. New libraries must be added to `vcpkg.json` **and** to the `brew` / `apt` lines in
   `README.md`, `docs/macos.md` and `.github/workflows/build.yml`.
 - **Tests must not depend on the machine**: the default font, the installed fonts and whether LaTeX is there differ.
-  Compare against a tolerance that covers the systems, or name a condition (as the LaTeX checks do).
+  Compare against a tolerance that covers the systems. The formulas the tests use are kept compiled in
+  `tests/cache/Tex` (GitHub's machines have no LaTeX): a test with a new formula writes its `.svg` there when run on a
+  machine with LaTeX, and that file is committed with the test.
 - **Checking the other systems**: `.github/workflows/build.yml` builds and tests on all three on every push to `main`
   and every pull request. That is the only check of the systems you are not sitting at, so after a push look at the
   result on GitHub, and in a report say which shared files you changed and on which system you built.

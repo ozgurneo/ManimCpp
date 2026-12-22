@@ -118,17 +118,21 @@ FFmpeg is inside the application, so video export works as it is. Formulas (`Mat
 
 ## Download (Windows)
 
-For 64-bit Windows 10 or 11 there is a folder that runs as it is, rebuilt from every change:
+For 64-bit Windows 10 or 11 there is an installer, rebuilt from every change:
 
-**[ManimCpp-Windows-x64.zip](https://github.com/ozgurneo/ManimCpp/releases/latest/download/ManimCpp-Windows-x64.zip)**
+**[ManimCpp-Windows-x64-Setup.exe](https://github.com/ozgurneo/ManimCpp/releases/latest/download/ManimCpp-Windows-x64-Setup.exe)**
 
-1. Unpack the .zip anywhere and start `manimcpp.exe` in the folder `ManimCpp`. To update later, replace the folder.
-2. The first start: the program is not signed, so Windows may show "Windows protected your PC". Click **More info**, then
-   **Run anyway**.
+1. Start it. ManimCpp is then in the Start menu; no administrator rights are needed. To update later, run a newer one.
+2. The program is not signed, so Windows may show "Windows protected your PC". Click **More info**, then **Run anyway**.
 
-Video export needs FFmpeg, which is not inside: `winget install Gyan.FFmpeg`, or set the path of `ffmpeg.exe` in the editor
-under Render > ffmpeg. Formulas (`MathTex`, `Tex`) need LaTeX (MiKTeX or TeX Live), "Render with Python Manim" needs Python
-with Manim. ManimCpp works in the folder it is started from: videos go to `media` next to `manimcpp.exe`.
+Installed, ManimCpp works in `Documents\ManimCpp`: videos go to its folder `media`, the examples are in `examples`.
+Uninstalling (Windows Settings > Apps) leaves that folder alone.
+
+Without installing: **[ManimCpp-Windows-x64.zip](https://github.com/ozgurneo/ManimCpp/releases/latest/download/ManimCpp-Windows-x64.zip)**
+is the same program as a folder. Unpack it anywhere and start `manimcpp.exe`; it works in the folder it is started from.
+
+Both have FFmpeg inside, so video export works as it is. Not inside: LaTeX, which formulas (`MathTex`, `Tex`) need (MiKTeX
+or TeX Live), and Python, which scripts that compute and "Render with Python Manim" need.
 
 ## Building
 

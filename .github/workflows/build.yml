@@ -75,7 +75,7 @@ jobs:
           fetch-depth: 0   # the build number is the number of commits
       - name: Restore the vcpkg libraries
         id: vcpkg
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v5
         with:
           path: .vcpkg/archives
           # The newest set kept for this vcpkg.json. The key ends in a hash of the libraries themselves (see the save
@@ -100,7 +100,7 @@ jobs:
         # updates the compiler on the runner: vcpkg then builds everything again, and with a key of vcpkg.json alone
         # the cache "hit", nothing was saved, and every run from then on built the libraries for half an hour.
         if: ${{ always() && hashFiles('.vcpkg/archives/**') != '' && steps.vcpkg.outputs.cache-matched-key != format('vcpkg-{0}-{1}-{2}', runner.os, hashFiles('vcpkg.json'), hashFiles('.vcpkg/archives/**')) }}
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v5
         with:
           path: .vcpkg/archives
           key: vcpkg-${{ runner.os }}-${{ hashFiles('vcpkg.json') }}-${{ hashFiles('.vcpkg/archives/**') }}
@@ -118,16 +118,41 @@ jobs:
           ctest --test-dir build -C Release --output-on-failure 2>&1 | tee test.log; status=${PIPESTATUS[0]}
           grep -E "^FAIL|\*\*\*|Exception|SEGFAULT" test.log | head -9 | sed 's/^/::error::/'
           exit $status
-      # The folder that runs anywhere, as a .zip for the Releases page (job "release" below).
-      - name: Make the Windows .zip
+      # The downloads for the Releases page (job "release" below): the installer (one .exe) and the folder that runs
+      # anywhere (.zip). Both have FFmpeg inside: the newest "essentials" build of gyan.dev, from its GitHub releases.
+      # Without it (the download failed) they are made without, and their READ ME says so; without Inno Setup, or when
+      # the installer fails, only the .zip is made.
+      - name: Get FFmpeg for the downloads
         if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && !github.event.repository.private }}
-        run: python packaging/windows/make_zip.py
-      - name: Hand the .zip to the release job
+        continue-on-error: true
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir ffmpeg_dl && cd ffmpeg_dl
+          gh release download -R GyanD/codexffmpeg -p "*essentials_build.zip"
+          7z x -y *.zip > /dev/null
+          mv ffmpeg-*essentials_build ffmpeg
+          ./ffmpeg/bin/ffmpeg.exe -version | head -1
+      - name: Make the Windows installer and .zip
         if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && !github.event.repository.private }}
-        uses: actions/upload-artifact@v4
+        shell: bash
+        run: |
+          ffmpeg=none
+          if [ -f ffmpeg_dl/ffmpeg/bin/ffmpeg.exe ]; then ffmpeg=ffmpeg_dl/ffmpeg/bin/ffmpeg.exe; else echo "::warning::FFmpeg was not downloaded: the Windows downloads are made without it"; fi
+          if ! ls "/c/Program Files (x86)/Inno Setup "*/ISCC.exe > /dev/null 2>&1 && ! command -v iscc > /dev/null; then choco install innosetup -y --no-progress || true; fi
+          python packaging/windows/make_zip.py --ffmpeg "$ffmpeg" --installer || {
+            echo "::warning::The Windows installer was not made (Inno Setup); the .zip only"
+            python packaging/windows/make_zip.py --ffmpeg "$ffmpeg"
+          }
+      - name: Hand them to the release job
+        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && !github.event.repository.private }}
+        uses: actions/upload-artifact@v6
         with:
           name: windows-zip
-          path: dist/ManimCpp-Windows-x64.zip
+          path: |
+            dist/ManimCpp-Windows-x64.zip
+            dist/ManimCpp-Windows-x64-Setup.exe
           if-no-files-found: error
           retention-days: 3
 
@@ -153,7 +178,7 @@ jobs:
       - name: Make ManimCpp.app and the .dmg
         run: python3 packaging/macos/make_dmg.py
       - name: Hand the .dmg to the release job
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: macos-dmg
           path: dist/ManimCpp-macOS-arm64.dmg
@@ -166,6 +191,7 @@ jobs:
   # nothing about Windows then).
   # Download links that always give the newest ones:
   #   https://github.com/<owner>/<repository>/releases/latest/download/ManimCpp-macOS-arm64.dmg
+  #   https://github.com/<owner>/<repository>/releases/latest/download/ManimCpp-Windows-x64-Setup.exe
   #   https://github.com/<owner>/<repository>/releases/latest/download/ManimCpp-Windows-x64.zip
   release:
     needs: [dmg, windows]
@@ -177,7 +203,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - name: Get the .dmg and the .zip
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           path: dist
           merge-multiple: true
@@ -187,6 +213,8 @@ jobs:
         run: |
           files=(dist/ManimCpp-macOS-arm64.dmg)
           windows=""
+          setup=""
+          if [ -f dist/ManimCpp-Windows-x64-Setup.exe ]; then files+=(dist/ManimCpp-Windows-x64-Setup.exe); setup=yes; fi
           if [ -f dist/ManimCpp-Windows-x64.zip ]; then files+=(dist/ManimCpp-Windows-x64.zip); windows=yes; fi
           {
             echo "Built automatically from commit ${GITHUB_SHA::7} on $(date -u +%Y-%m-%d)."
@@ -205,9 +233,15 @@ jobs:
             echo "The application is not signed with an Apple Developer ID. The first time, macOS refuses to open it: open System Settings > Privacy & Security and click **Open Anyway**, or run \`xattr -dr com.apple.quarantine /Applications/ManimCpp.app\` in the Terminal."
             if [ -n "$windows" ]; then
               echo
-              echo "**Windows (64-bit):** download \`ManimCpp-Windows-x64.zip\`, unpack it anywhere and start \`manimcpp.exe\` in the folder ManimCpp. To update, replace the folder."
+              if [ -n "$setup" ]; then
+                echo "**Windows (64-bit):** download \`ManimCpp-Windows-x64-Setup.exe\` and start it: ManimCpp is then in the Start menu (no administrator rights needed; it works in Documents\\ManimCpp). To update, run a newer one."
+                echo
+                echo "Without installing: \`ManimCpp-Windows-x64.zip\` is the same program as a folder. Unpack it anywhere and start \`manimcpp.exe\`."
+              else
+                echo "**Windows (64-bit):** download \`ManimCpp-Windows-x64.zip\`, unpack it anywhere and start \`manimcpp.exe\` in the folder ManimCpp. To update, replace the folder."
+              fi
               echo
-              echo "The program is not signed. If Windows shows \"Windows protected your PC\", click **More info**, then **Run anyway**. Video export needs FFmpeg, which is not inside: \`winget install Gyan.FFmpeg\`, or set the path of ffmpeg.exe under Render > ffmpeg."
+              echo "The program is not signed. If Windows shows \"Windows protected your PC\", click **More info**, then **Run anyway**. FFmpeg for the video export is inside; formulas need LaTeX (MiKTeX or TeX Live), which is not."
             fi
           } > notes.md
           gh release delete latest --yes --cleanup-tag || true

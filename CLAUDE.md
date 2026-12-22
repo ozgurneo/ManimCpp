@@ -161,6 +161,12 @@ Wherever a `p.json` is read, a Manim script (`.py`) can be given instead; it is 
   .dmg on its Releases page). On the private one it only runs when started by hand.
 - Something that must not become public goes into `private/`, or its path into `packaging/publish-exclude.txt`.
 
+The Windows downloads are made by `python packaging/windows/make_zip.py --installer` from the Release build: the folder as
+a `.zip`, and `ManimCpp-Windows-x64-Setup.exe` (Inno Setup, `packaging/windows/installer.iss`; per user, the program works in
+`Documents\ManimCpp`). Both carry `ffmpeg.exe` (the one on PATH, or `--ffmpeg`; `prepare_environment` puts the program's
+folder first on PATH when it is there). The `windows` job of the workflow makes them on every push to `main` of the public
+repository, with the newest gyan.dev "essentials" FFmpeg.
+
 `MANIMCPP_STARTUP=1` in the environment prints, for the editor, the time of every step from `main` to the first frames
 on screen (`startup_mark` in `src/app/tasks.cpp`). PowerShell: `$env:MANIMCPP_STARTUP=1; build/Release/manimcpp.exe examples/intro.py`.
 

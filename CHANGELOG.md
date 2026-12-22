@@ -3,6 +3,12 @@
 What is new in each version of ManimCpp, newest first. The macOS and Windows downloads on the
 [Releases](https://github.com/ozgurneo/ManimCpp/releases/latest) page are always the newest ones.
 
+## 0.1.3 (22 December 2026)
+
+- Windows: an installer, `ManimCpp-Windows-x64-Setup.exe`: one file to download and start. It needs no administrator
+  rights, adds ManimCpp to the Start menu and works in `Documents\ManimCpp`. The `.zip` stays for use without installing.
+- Windows: FFmpeg is inside both downloads, so video export works without installing anything else.
+
 ## 0.1.2 (22 December 2026)
 
 - Windows: a ready download, `ManimCpp-Windows-x64.zip` (unpack and start `manimcpp.exe`; FFmpeg is not inside).

@@ -1,20 +1,29 @@
 #!/usr/bin/env python3
-"""Builds ManimCpp-Windows-x64.zip from a finished build.
+"""Builds ManimCpp-Windows-x64.zip, and the installer ManimCpp-Windows-x64-Setup.exe, from a finished build.
 
     cmake --preset windows && cmake --build --preset release
-    python packaging/windows/make_zip.py           # -> dist/ManimCpp-Windows-x64.zip
+    python packaging/windows/make_zip.py              # -> dist/ManimCpp-Windows-x64.zip
+    python packaging/windows/make_zip.py --installer  # ... and dist/ManimCpp-Windows-x64-Setup.exe
+
+The installer is one file to download and start: it puts the same folder into the user's programs (no administrator
+rights), with a Start menu entry and an uninstaller (packaging/windows/installer.iss). It needs Inno Setup's compiler,
+ISCC.exe: on PATH, in its usual folder under Program Files, or given with --iscc (https://jrsoftware.org/isinfo.php;
+GitHub's Windows machines have it).
 
 The .zip holds one folder, ManimCpp, that runs from wherever it is unpacked:
   * manimcpp.exe and the DLLs next to it in build/Release (Cairo, Pango, GLFW, ... as vcpkg built them)
   * the Visual C++ runtime DLLs of the compiler that built it, so that no "redistributable" has to be installed
+  * ffmpeg.exe, for the video export: the one on PATH, or --ffmpeg PATH (--ffmpeg none: none). The program puts its own
+    folder first on PATH when there is one (prepare_environment in src/app/tasks.cpp)
   * data/, tools/, examples/
-  * LICENSE.txt, licenses/ (the licence of every library inside, as vcpkg recorded it) and READ ME.txt
+  * LICENSE.txt, licenses/ (the licence of every library inside, as vcpkg recorded it; FFmpeg's) and READ ME.txt
 
-Not inside: FFmpeg (see READ ME.txt). Needs only Python.
+Not inside: LaTeX and Python (see READ ME.txt). Needs only Python.
 The GitHub workflow (.github/workflows/build.yml, job "windows") runs this on every push to main.
 """
 import argparse
 import glob
+import os
 import re
 import shutil
 import subprocess
@@ -27,7 +36,9 @@ ROOT = Path(__file__).resolve().parents[2]
 READ_ME = """ManimCpp for Windows (64-bit)
 
 INSTALL
-  Unpack the .zip anywhere (for example into Documents) and start
+  The installer (ManimCpp-Windows-x64-Setup.exe): start it; ManimCpp is
+  then in the Start menu. To update, run a newer installer.
+  The .zip: unpack it anywhere (for example into Documents) and start
   manimcpp.exe in the folder ManimCpp. To update, replace the folder
   with the one of a newer download.
 
@@ -36,19 +47,21 @@ THE FIRST START
   your PC". Click "More info", then "Run anyway".
 
 WHERE THINGS ARE
-  ManimCpp works in the folder it is started from: rendered videos are
-  in the folder media next to manimcpp.exe, the example scenes are in
-  examples.
+  ManimCpp works in the folder it is started from. Installed, that is
+  Documents\\ManimCpp: rendered videos are in its folder media, the
+  example scenes in examples. From the .zip, it is the folder of
+  manimcpp.exe.
 
 INCLUDED AND NOT INCLUDED
-  Video export (MP4) needs FFmpeg, which is NOT inside: install it, for
-  example with "winget install Gyan.FFmpeg" in a terminal, or set the
-  path of ffmpeg.exe in the editor under Render > ffmpeg.
-  Formulas (MathTex, Tex) need LaTeX, for example MiKTeX or TeX Live.
+{ffmpeg}
+  Formulas (MathTex, Tex) need LaTeX, which is not inside (it is more
+  than a gigabyte): for example MiKTeX or TeX Live.
+  A script that computes what it draws (NumPy, SciPy) is run once with
+  Python: that needs Python with the packages the script imports.
   "Render with Python Manim" needs Python with Manim installed.
 
 LICENCES
-  The folder contains, among others, Cairo, Pango, GLib, HarfBuzz and
+  The folder contains, among others, {ffmpeg_licence}Cairo, Pango, GLib, HarfBuzz and
   FriBidi (GNU LGPL), GLFW (zlib), Dear ImGui and nlohmann/json (MIT),
   and the Microsoft Visual C++ runtime. The licence of each library is
   in the folder licenses; their source code is available from their
@@ -76,12 +89,27 @@ def runtime_dlls():
     return sorted(newest.glob("*.dll"))
 
 
+def find_iscc(given):
+    if given:
+        return given if Path(given).exists() else None
+    found = shutil.which("ISCC") or shutil.which("iscc")
+    if found:
+        return found
+    for base in (os.environ.get("ProgramFiles(x86)", ""), os.environ.get("ProgramFiles", ""), os.environ.get("LOCALAPPDATA", "") + "/Programs"):
+        for f in sorted(glob.glob(base + "/Inno Setup */ISCC.exe"), reverse=True):
+            return f
+    return None
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--build", default=str(ROOT / "build"), help="the CMake build folder (default: build)")
     ap.add_argument("--config", default="Release", help="the configuration that was built (default: Release)")
     ap.add_argument("--out", default=str(ROOT / "dist"), help="where the .zip is written (default: dist)")
     ap.add_argument("--url", default="", help="the project's page, for READ ME.txt (default: the git remote)")
+    ap.add_argument("--ffmpeg", default="", help="ffmpeg.exe to put inside; 'none' for none (default: the one on PATH, none when there is none)")
+    ap.add_argument("--installer", action="store_true", help="also make ManimCpp-Windows-x64-Setup.exe (needs Inno Setup)")
+    ap.add_argument("--iscc", default="", help="Inno Setup's ISCC.exe, when it is not found by itself")
     args = ap.parse_args()
 
     build = Path(args.build)
@@ -111,6 +139,15 @@ def main():
     for dll in runtime:
         shutil.copyfile(dll, stage / dll.name)
 
+    ffmpeg = None if args.ffmpeg == "none" else Path(args.ffmpeg or shutil.which("ffmpeg") or "none-found")
+    if ffmpeg is not None and not ffmpeg.is_file():
+        if args.ffmpeg:
+            sys.exit(f"{ffmpeg} is not there (--ffmpeg none for a download without FFmpeg)")
+        ffmpeg = None
+    if ffmpeg is not None:
+        ffmpeg = ffmpeg.resolve()
+        shutil.copyfile(ffmpeg, stage / "ffmpeg.exe")
+
     for name in ("data", "tools", "examples"):
         shutil.copytree(ROOT / name, stage / name, ignore=shutil.ignore_patterns("__pycache__", ".DS_Store", "*.mp4"))
     shutil.copyfile(ROOT / "LICENSE", stage / "LICENSE.txt")
@@ -120,7 +157,26 @@ def main():
         package = share.parent.name
         if not package.startswith("vcpkg-") and package not in ("pkgconf", "gperf"):  # (tools of the build, not inside)
             shutil.copyfile(share, licences / f"{package}.txt")
-    (stage / "READ ME.txt").write_text(READ_ME.format(url=url, version=version, build=count, commit=commit), encoding="utf-8", newline="\r\n")
+    if ffmpeg is not None:
+        # the build's own licence file (gyan.dev and BtbN put one next to bin/), and where its source is
+        for licence in (ffmpeg.parent.parent / "LICENSE", ffmpeg.parent.parent / "LICENSE.txt", ffmpeg.parent / "LICENSE.txt"):
+            if licence.is_file():
+                shutil.copyfile(licence, licences / "FFmpeg-LICENSE.txt")
+                break
+        banner = subprocess.run([str(ffmpeg), "-version"], capture_output=True, text=True, encoding="utf-8", errors="replace").stdout
+        (licences / "FFmpeg.txt").write_text(
+            "ffmpeg.exe in this folder is FFmpeg (https://ffmpeg.org), a separate program that ManimCpp starts for the video export.\n"
+            "It is under the GNU General Public License, version 3 or later, when it was built with --enable-gpl (see below),\n"
+            "otherwise under the GNU Lesser General Public License. Its source code: https://ffmpeg.org/download.html ; the\n"
+            "Windows builds ManimCpp's downloads take, with their sources: https://www.gyan.dev/ffmpeg/builds/ and\n"
+            "https://github.com/GyanD/codexffmpeg\n\nThis copy says about itself:\n\n" + banner, encoding="utf-8", newline="\r\n")
+    ffmpeg_text = ("  Video export (MP4) works as it is: FFmpeg is inside (ffmpeg.exe)." if ffmpeg is not None else
+                   "  Video export (MP4) needs FFmpeg, which is NOT inside: install it, for\n"
+                   "  example with \"winget install Gyan.FFmpeg\" in a terminal, or set the\n"
+                   "  path of ffmpeg.exe in the editor under Render > ffmpeg.")
+    (stage / "READ ME.txt").write_text(READ_ME.format(url=url, version=version, build=count, commit=commit, ffmpeg=ffmpeg_text,
+                                                      ffmpeg_licence="FFmpeg (GNU GPL),\n  " if ffmpeg is not None else ""),
+                                       encoding="utf-8", newline="\r\n")
 
     archive = out / "ManimCpp-Windows-x64.zip"
     if archive.exists():
@@ -130,11 +186,27 @@ def main():
             if f.is_file():
                 z.write(f, f.relative_to(out).as_posix())
     files = sum(1 for f in stage.rglob("*") if f.is_file())
+
+    setup = None
+    if args.installer:
+        iscc = find_iscc(args.iscc)
+        if not iscc:
+            shutil.rmtree(stage)
+            sys.exit("the .zip is made, the installer is not: Inno Setup's ISCC.exe was not found (give it with --iscc)")
+        r = subprocess.run([iscc, "/Q", f"/DAppVersion={version}", f"/DStage={stage.resolve()}", f"/DOut={out.resolve()}", f"/DUrl={url}",
+                            str(Path(__file__).with_name("installer.iss"))], capture_output=True, text=True)
+        if r.returncode != 0:
+            shutil.rmtree(stage)
+            sys.exit(f"Inno Setup failed:\n{r.stdout}{r.stderr}")
+        setup = out / "ManimCpp-Windows-x64-Setup.exe"
     shutil.rmtree(stage)
 
     print(f"{archive}: {archive.stat().st_size / 1e6:.0f} MB, {files} files, {len(libraries)} libraries, "
-          f"Visual C++ runtime {'inside (' + str(len(runtime)) + ' DLLs)' if runtime else 'NOT inside (none found on this machine)'}"
+          f"Visual C++ runtime {'inside (' + str(len(runtime)) + ' DLLs)' if runtime else 'NOT inside (none found on this machine)'}, "
+          f"FFmpeg {'inside' if ffmpeg is not None else 'NOT inside'}"
           f"  (version {version}, build {count}, {commit})")
+    if setup:
+        print(f"{setup}: {setup.stat().st_size / 1e6:.0f} MB")
 
 
 if __name__ == "__main__":

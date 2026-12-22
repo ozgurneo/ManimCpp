@@ -119,7 +119,7 @@ std::string tools_dir();  // folder containing sync_manim.py
 // Call first in main. macOS: a program started from the Finder gets neither the shell's PATH nor a folder to work in,
 // so this adds the usual places of ffmpeg, LaTeX and Python to PATH and, for the installed ManimCpp.app, makes
 // ~/ManimCpp the working folder (media/, the editor's settings; examples/ is copied there the first time).
-// Nothing on Windows and Linux.
+// Windows: the ffmpeg.exe next to the program (the downloads have one) goes first on PATH. Nothing on Linux.
 void prepare_environment(const std::string& executable_dir);
 
 }  // namespace mc

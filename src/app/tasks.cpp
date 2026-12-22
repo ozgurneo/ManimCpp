@@ -58,6 +58,13 @@ void prepare_environment(const std::string& executable_dir) {
         if (fresh) fs::copy(exe / ".." / "Resources" / "examples", work / "examples", fs::copy_options::recursive, ec);
         fs::current_path(work, ec);
     }
+#elif defined(_WIN32)
+    // the ffmpeg.exe that comes with the download (next to the program) is found without being on PATH
+    std::error_code ec;
+    if (fs::exists(fs::path(executable_dir) / "ffmpeg.exe", ec)) {
+        const char* path = std::getenv("PATH");
+        _putenv_s("PATH", (executable_dir + ";" + (path ? path : "")).c_str());
+    }
 #else
     (void)executable_dir;
 #endif

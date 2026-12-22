@@ -4950,6 +4950,10 @@ int run_gui(const GuiOptions& opt) {
 #ifdef __APPLE__
     // GLFW's own application menu costs about 70 ms at the first poll of events; app_menu() builds the same one.
     glfwInitHint(GLFW_COCOA_MENUBAR, GLFW_FALSE);
+    // GLFW otherwise makes the application's Contents/Resources the working folder. Everything the editor writes (media/,
+    // the LaTeX cache, its settings) would then go into the application itself, which fails where that is read-only: an
+    // application started from the .dmg or not yet moved to Applications. The working folder is prepare_environment's.
+    glfwInitHint(GLFW_COCOA_CHDIR_RESOURCES, GLFW_FALSE);
 #endif
     if (!glfwInit()) { fprintf(stderr, "glfwInit failed\n"); return 1; }
     app_menu();

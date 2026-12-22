@@ -3,6 +3,13 @@
 What is new in each version of ManimCpp, newest first. The macOS and Windows downloads on the
 [Releases](https://github.com/ozgurneo/ManimCpp/releases/latest) page are always the newest ones.
 
+## 0.1.5 (22 December 2026)
+
+- macOS: the application wrote its files (the formula cache, `media/`, its settings) into itself instead of into the
+  `ManimCpp` folder in the home folder. Started from the .dmg, or before it was moved to Applications, that failed:
+  formulas were missing, and a script that computes with NumPy / SciPy and contains a formula stayed empty with a long
+  list of notes.
+
 ## 0.1.4 (22 December 2026)
 
 - macOS: scripts that compute what they draw (NumPy / SciPy) now open with the Python that comes with macOS

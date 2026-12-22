@@ -156,6 +156,11 @@ python3 packaging/macos/make_dmg.py        # -> dist/ManimCpp.app and dist/Manim
   the first start of a downloaded copy until the user allows it in System Settings > Privacy & Security. The steps are
   in `README.md` and in the note inside the .dmg. With a Developer ID this would be `codesign` with that identity plus
   `notarytool` in the script, and the certificate as secrets of the GitHub repository.
+- GLFW makes `Contents/Resources` the working folder of an application bundle at `glfwInit`
+  (`GLFW_COCOA_CHDIR_RESOURCES`); `run_gui` switches that off. With it on, the editor (not the command line) wrote
+  `media/`, the LaTeX cache and its settings into the application, which is read-only when it runs from the .dmg or
+  from where the system moved a downloaded copy ("translocation"). Test the editor from a read-only mount, not only
+  the command line: `hdiutil attach -readonly` the .dmg and run `--screenshot` from it.
 - A program started from the Finder has `/` as its working folder and a `PATH` without Homebrew or LaTeX.
   `prepare_environment` (`src/app/tasks.cpp`, called first in `main`) puts the application's own ffmpeg and the usual
   folders on `PATH` and, for the installed application, works in `~/ManimCpp` (examples are copied there once).

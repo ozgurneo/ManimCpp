@@ -69,6 +69,41 @@ evaluated, a note says so), `self.clear()`, `self.bring_to_back(...)`, `self.bri
 (its children keep theirs); other group keywords are reported as ignored. `self.add_updater(lambda dt: obj.method(...))` becomes an
 updater of `obj`. `.animate(path_arc=...)` and the `path_*` keywords of the Transform family are read.
 
+## Scripts that compute: Python, once
+
+A script whose objects come out of a computation (a fit with NumPy / SciPy, helper functions with defaults and `**kwargs`,
+`VGroup(*[... for ...])` over data, a nested function that returns a tuple, updaters that index an array) cannot be unrolled
+from its text. For these `import_script` (`src/app/tasks.cpp`; the editor, and every command that takes a script) does this:
+
+1. The importer reads the script as always. No "kept as Python" note: done, Python is not started.
+2. Otherwise `python tools/flatten_manim.py script.py -o flat.py --baked baked.json --manimcpp <the program>` runs the
+   script. `manim` is a stand-in module there (classes made from `data/manim_api.json`): nothing is drawn, every
+   constructor, method call and `self.play` is written down as one plain statement with its values worked out. Manim is
+   not needed, only what the script imports besides it.
+3. The flattened text is imported; it is straight-line code, which the importer reads without loss.
+
+What only the engine knows stays an expression in the flattened text (`Sym`): `ax.c2p(1, 2)`, `line.get_end()`,
+`text.width`. When the script needs such a value as a number (`if formula.width > 4.3:`, `len(tex)`), the tool asks the
+program: `manimcpp value so_far.py probe__` evaluates the statements so far plus a `ValueTracker` that is given the
+expression (`Engine.ask`; each question starts the program once, about 0.2 s).
+
+Updaters. One that only calls methods with scene values is written as a lambda, as before. One that computes
+(`mob.set_points_as_corners(ax.c2p(model(tracker.get_value())))`) is run in Python for every value its `ValueTracker` has
+at a frame (`manimcpp trackers` gives them), and what it did is kept per value as statement text: a `BakedTable`
+(`registry.h`; `add_baked_table` / `baked_table`). In the project the updater is
+`lambda mob: (baked('<id>', tracker.get_value()))`; `apply_statements` takes the row of the nearest key. The id is a hash
+of the content, so a table never changes: the tables are kept for the run (up to 768 MB, oldest dropped) and are shared by
+every copy of the project (undo, the render threads); `Project::save` writes the ones the project names into the file,
+`from_json` registers them. `mob.set_points_as_corners([ax.c2p(x, y), ...])`, which is what such a row usually is, is read
+directly (`apply_corners_of_coords`), the rest the general way. `m.update()` in the script writes what the updaters do at
+that moment as statements.
+
+Limits, each reported as a note: an updater that computes with `dt`, with two trackers or with none; `always_redraw` whose
+function computes; an engine value needed as a number inside an updater. The tables are made for the frame rate the
+script has; at another one the nearest row is used. The result of the last run is remembered (`g_flat`), so reading the
+same text again (Follow file, a save without a change) does not start Python. `MANIMCPP_NO_PYTHON=1` switches the step
+off (the tool sets it for the program it starts), `MANIMCPP_IMPORT_LOG=1` prints the command and its output.
+
 ## Not converted
 
 Kept as Python code steps:

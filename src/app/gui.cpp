@@ -197,6 +197,8 @@ struct App {
     // rebuilds the project from the text.
     std::string py_text;
     bool py_dirty = false;
+    bool py_fresh = false;     // the project was just replaced by the code: the window's text is written again at once
+    double py_check_at = -1;   // when the typo check of the edited text runs (-1: nothing to check)
     std::vector<std::string> py_notes;
     std::vector<std::string> py_issues;  // typo check of the edited text ("did you mean ...")
     std::string py_error;
@@ -384,15 +386,59 @@ static std::string norm_path(const std::string& p) {
     return s;
 }
 
+// ---- reading a script, off the window's thread
+// A script that computes its objects is run with Python once (import_script), which takes seconds: the window goes on
+// drawing and says that it is importing. One at a time; what is asked for meanwhile is read next (the last request wins).
+struct ImportJob {
+    std::thread th;
+    std::atomic<bool> done{false};
+    std::mutex mu;
+    std::string stage;  // what it is doing now (mu)
+    std::string path, scene, err;
+    std::string module_dir;  // apply: where the script the text came from lies
+    bool reload = false, ok = false;
+    bool apply = false;  // the text of the code window (a copy of it in a file of its own, deleted afterwards): "Apply to timeline"
+    Project pr;
+    std::vector<std::string> notes, issues;
+    double started = 0;
+};
+static std::unique_ptr<ImportJob> import_job;
+static struct { bool set = false, reload = false; std::string path, scene; } import_next;
+static bool import_sync = false;  // (screenshots) a script is read at once
+static bool import_running() { return import_job != nullptr; }
+static void import_start(const std::string& path, const std::string& scene, bool reload, bool apply = false, const std::string& module_dir = "") {
+    if (import_job) { import_next.set = true; import_next.reload = reload; import_next.path = path; import_next.scene = scene; return; }
+    import_job = std::make_unique<ImportJob>();
+    ImportJob* j = import_job.get();
+    j->path = path; j->scene = scene; j->reload = reload; j->apply = apply; j->module_dir = module_dir;
+    j->started = ImGui::GetTime();
+    j->th = std::thread([j, settings = g->settings] {
+        try {
+            j->ok = import_script(j->path, j->pr, &j->notes, &j->err, &j->issues, j->scene, settings, [j](const std::string& what) {
+                { std::lock_guard<std::mutex> l(j->mu); j->stage = what; }
+                glfwPostEmptyEvent();
+            }, j->module_dir);
+        } catch (std::exception& e) { j->ok = false; j->err = e.what(); }
+        j->done = true;
+        glfwPostEmptyEvent();  // the window may be waiting for an event
+    });
+}
+
+static void opened(const std::string& p, const Project& pr, bool is_python);
 // `scene`: the class to open when a script has several scenes (empty: the first one)
 static bool open_project(const std::string& p, const std::string& scene = "") {
     Project pr;
     std::string err;
     bool is_python = fs::path(p).extension() == ".py";
+    if (is_python && !import_sync) { import_start(p, scene, false); return true; }
     g->py_notes.clear();
     g->py_error.clear();
     g->py_issues.clear();
-    if (is_python ? !pr.load_python(p, &g->py_notes, &err, &g->py_issues, scene) : !pr.load(p, &err)) { set_status("Open failed: " + err); return false; }
+    if (is_python ? !import_script(p, pr, &g->py_notes, &err, &g->py_issues, scene, g->settings) : !pr.load(p, &err)) { set_status("Open failed: " + err); return false; }
+    opened(p, pr, is_python);
+    return true;
+}
+static void opened(const std::string& p, const Project& pr, bool is_python) {
     size_t scenes = 0;
     if (is_python) {
         std::ifstream f(fs::path(p), std::ios::binary);
@@ -418,7 +464,6 @@ static bool open_project(const std::string& p, const std::string& scene = "") {
     g->modified = false;
     g->dirty_render = true;
     set_status("Opened " + p);
-    return true;
 }
 
 static void save_project(const std::string& p) {
@@ -441,6 +486,8 @@ static void set_scene_height(Project& p, int h) {
     p.pixel_width = std::abs(aspect - 16.0 / 9) < 0.01 ? (h == 480 ? 854 : (int)std::lround(h * 16.0 / 9)) : std::max(16, (int)std::lround(h * aspect / 2) * 2);
     p.pixel_height = h;
 }
+static bool reloaded(const std::string& p, const Project& pr, bool ok, const std::string& err, const std::vector<std::string>& notes,
+                     const std::vector<std::string>& issues);
 static bool reload_source() {
     if (g->source_path.empty()) return false;
     const std::string p = g->source_path;
@@ -456,7 +503,14 @@ static bool reload_source() {
         auto scenes = python_scenes(ss.str());
         if (std::find(scenes.begin(), scenes.end(), scene) == scenes.end()) scene.clear();  // renamed or gone: the first one
     }
-    if (is_python ? !pr.load_python(p, &notes, &err, &issues, scene) : !pr.load(p, &err)) {
+    if (is_python && !import_sync) { import_start(p, scene, true); return true; }
+    bool ok = is_python ? import_script(p, pr, &notes, &err, &issues, scene, g->settings) : pr.load(p, &err);
+    return reloaded(p, pr, ok, err, notes, issues);
+}
+static bool reloaded(const std::string& p, const Project& pr, bool ok, const std::string& err, const std::vector<std::string>& notes,
+                     const std::vector<std::string>& issues) {
+    bool is_python = fs::path(p).extension() == ".py";
+    if (!ok) {
         g->watch_error = err.empty() ? "cannot read the file" : err;
         set_status("Reload failed: " + g->watch_error);
         return false;
@@ -522,6 +576,54 @@ static void watch_tick() {
     g->watch_changed = m != g->watch_loaded;
     bool follow = g->follow || (g->player && !g->modified);  // the mini player shows the file as it is
     if (g->watch_changed && follow && now - g->watch_at >= 0.15) reload_source();
+}
+
+static void applied_python(const Project& pr, const std::vector<std::string>& notes, const std::vector<std::string>& issues);
+// Every frame: takes what the import thread has read, and says so while it is reading.
+static void import_tick() {
+    if (!import_job) return;
+    ImportJob& j = *import_job;
+    const std::string name = j.apply ? "the code" : fs::path(j.path).filename().string();
+    if (!j.done) {
+        std::string stage;
+        { std::lock_guard<std::mutex> l(j.mu); stage = j.stage; }
+        const std::string text = "Importing " + name + (stage.empty() ? " ..." : " (" + stage + ") ...");
+        set_status(text);
+        if (ImGui::GetTime() - j.started > 0.25) {  // (an ordinary script is read sooner than this)
+            const ImGuiViewport* vp = ImGui::GetMainViewport();
+            ImDrawList* dl = ImGui::GetForegroundDrawList();
+            ImVec2 size = ImGui::CalcTextSize(text.c_str()), pad(18, 12);
+            ImVec2 a(vp->Pos.x + (vp->Size.x - size.x) / 2 - pad.x, vp->Pos.y + (vp->Size.y - size.y) / 2 - pad.y);
+            ImVec2 b(a.x + size.x + pad.x * 2, a.y + size.y + pad.y * 2);
+            dl->AddRectFilled(a, b, IM_COL32(24, 26, 30, 235), 6);
+            dl->AddRect(a, b, IM_COL32(110, 150, 220, 255), 6);
+            dl->AddText(ImVec2(a.x + pad.x, a.y + pad.y), IM_COL32(235, 235, 235, 255), text.c_str());
+        }
+        return;
+    }
+    j.th.join();
+    std::unique_ptr<ImportJob> job = std::move(import_job);
+    if (job->apply) {
+        std::error_code ec;
+        fs::remove_all(fs::path(job->path).parent_path(), ec);
+        if (!job->ok) { g->py_error = job->err; set_status("Python not applied: " + job->err); }
+        else applied_python(job->pr, job->notes, job->issues);
+    } else if (!job->reload) {
+        if (!job->ok) set_status("Open failed: " + job->err);
+        else {
+            g->py_notes = job->notes;
+            g->py_error.clear();
+            g->py_issues = job->issues;
+            opened(job->path, job->pr, true);
+        }
+    } else if (job->path == g->source_path) {  // (another file was opened meanwhile: not that one's business any more)
+        reloaded(job->path, job->pr, job->ok, job->err, job->notes, job->issues);
+    }
+    if (import_next.set) {
+        import_next.set = false;
+        if (!import_next.reload) import_start(import_next.path, import_next.scene, false);
+        else if (import_next.path == g->source_path) reload_source();
+    }
 }
 
 // `code --goto file`: the file in the VS Code window that is open (or a new one). On a thread: the launcher takes a moment.
@@ -3608,16 +3710,36 @@ static void apply_python_code() {
     Project pr;
     std::vector<std::string> notes;
     std::string err;
-    g->py_issues.clear();
-    if (!Project::from_python(g->py_text, pr, &notes, &err, &g->py_issues)) {
+    std::vector<std::string> issues;
+    if (!Project::from_python(g->py_text, pr, &notes, &err, &issues)) {
+        g->py_issues = issues;
         g->py_error = err;
         set_status("Python not applied: " + err);
         return;
     }
+    if (!notes.empty() && !import_sync) {
+        // The text computes its objects: as when such a script is opened, Python runs it once (import_script), on the thread.
+        if (import_running()) { set_status("Still importing: apply again in a moment"); return; }
+        static int counter = 0;
+        std::error_code ec;
+        fs::path dir = fs::temp_directory_path(ec) / ("manimcpp_apply_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) +
+                                                      "_" + std::to_string(counter++));
+        fs::create_directories(dir, ec);
+        fs::path file = dir / "code.py";
+        { std::ofstream out(file, std::ios::binary); out << g->py_text; }
+        std::string from = g->source_path.empty() ? std::string() : fs::path(g->source_path).parent_path().string();
+        import_start(file.string(), "", false, true, from);
+        return;
+    }
+    applied_python(pr, notes, issues);
+}
+static void applied_python(const Project& pr, const std::vector<std::string>& notes, const std::vector<std::string>& issues) {
     g->proj = pr;
     g->py_notes = notes;
+    g->py_issues = issues;
     g->py_error.clear();
     g->py_dirty = false;  // the window shows the regenerated (normalised) code again
+    g->py_fresh = true;
     if (g->sel == Sel::Object && !g->proj.object(g->sel_obj)) g->sel = Sel::Scene;
     if ((g->sel == Sel::Step || g->sel == Sel::Anim) && g->sel_step >= (int)g->proj.steps.size()) g->sel = Sel::Scene;
     if (g->sel == Sel::Anim && g->sel_step >= 0 && g->sel_anim >= (int)g->proj.steps[g->sel_step].anims.size()) g->sel = Sel::Step;
@@ -3629,9 +3751,31 @@ static void apply_python_code() {
 static void python_window() {
     if (!g->show_python) return;
     ImGui::SetNextWindowSize(ImVec2(760, 600), ImGuiCond_FirstUseEver);
+    {   // Never larger than nine tenths of the program's window: a double click on its corner or edge makes an ImGui window as
+        // large as its content asks for, which for a long text is the whole program window, with every edge out of reach.
+        const ImGuiViewport* vp = ImGui::GetMainViewport();
+        ImGui::SetNextWindowSizeConstraints(ImVec2(360, 240), ImVec2(std::max(360.0f, vp->WorkSize.x * 0.9f), std::max(240.0f, vp->WorkSize.y * 0.9f)));
+    }
     if (ImGui::Begin("Python (Manim) code", &g->show_python)) {
-        std::string generated = g->proj.to_python();
-        if (!g->py_dirty) g->py_text = generated;  // follow the project until the text is edited
+        {   // ... and all of it inside (also a window that was saved larger, or outside, before)
+            const ImGuiViewport* vp = ImGui::GetMainViewport();
+            ImVec2 pos = ImGui::GetWindowPos(), size = ImGui::GetWindowSize();
+            ImVec2 to(std::clamp(pos.x, vp->WorkPos.x, std::max(vp->WorkPos.x, vp->WorkPos.x + vp->WorkSize.x - size.x)),
+                      std::clamp(pos.y, vp->WorkPos.y, std::max(vp->WorkPos.y, vp->WorkPos.y + vp->WorkSize.y - size.y)));
+            if ((to.x != pos.x || to.y != pos.y) && !ImGui::IsMouseDown(0)) ImGui::SetWindowPos(to);
+        }
+        // The project as code. Writing it takes time for a large project (code steps that hold data): then it is written
+        // again twice a second at most, not at every frame.
+        static std::string generated;
+        static double generated_at = -1, generated_cost = 0;
+        if (generated_at < 0 || generated_cost < 0.004 || ImGui::GetTime() - generated_at > 0.5 || g->py_fresh) {
+            auto t0 = std::chrono::steady_clock::now();
+            generated = g->proj.to_python();
+            generated_cost = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            generated_at = ImGui::GetTime();
+            g->py_fresh = false;
+        }
+        if (!g->py_dirty && g->py_text != generated) g->py_text = generated;  // follow the project until the text is edited
 
         ImGui::BeginDisabled(!g->py_dirty);
         bool apply = ImGui::Button(g->py_dirty && !g->py_issues.empty() ? "Apply anyway" : "Apply to timeline");
@@ -3673,10 +3817,13 @@ static void python_window() {
         if (g->py_accept >= 0 && !code_active) g->py_refocus = true;  // clicked an entry: back to the text box
         else if (!keep) g->py_comp.clear();
         python_completion_popup();
-        if (code_changed)
-        {
+        if (code_changed) {
             g->py_dirty = g->py_text != generated;
+            g->py_check_at = ImGui::GetTime() + (g->py_text.size() > 20000 ? 0.4 : 0.0);  // a long text: once the typing pauses
+        }
+        if (g->py_check_at >= 0 && ImGui::GetTime() >= g->py_check_at) {
             // typo check while typing, before anything is applied
+            g->py_check_at = -1;
             Project scratch;
             g->py_issues.clear();
             g->py_error.clear();
@@ -3701,7 +3848,18 @@ static void python_window() {
             for (auto& n : g->py_issues) copyable_text({1, 0.6f, 0.45f, 1}, n);
             if (!g->py_notes.empty())
                 ImGui::TextDisabled("Lines the editor has no step for (kept as Python code steps, rendered only by Python Manim):");
-            for (auto& n : g->py_notes) copyable_text(ImGui::GetStyleColorVec4(ImGuiCol_Text), n, true);
+            // (a note can hold a whole table of numbers, and there can be thousands: the start of each, the first 200)
+            size_t shown = 0;
+            for (auto& n : g->py_notes) {
+                if (++shown > 200) { ImGui::TextDisabled("... and %zu more (Copy all has them)", g->py_notes.size() - 200); break; }
+                size_t cut = std::min(n.find('\n'), (size_t)300);
+                while (cut < n.size() && ((unsigned char)n[cut] & 0xC0) == 0x80) --cut;  // (a whole UTF-8 character)
+                if (cut >= n.size()) { copyable_text(ImGui::GetStyleColorVec4(ImGuiCol_Text), n, true); continue; }
+                ImGui::Bullet();
+                ImGui::TextUnformatted((n.substr(0, cut) + " ...").c_str());
+                if (ImGui::IsItemHovered()) { ImGui::SetMouseCursor(ImGuiMouseCursor_Hand); ImGui::SetTooltip("Click to copy (all of it)"); }
+                if (ImGui::IsItemClicked()) { ImGui::SetClipboardText(n.c_str()); set_status("Copied to the clipboard"); }
+            }
             ImGui::EndChild();
         }
         if (apply && g->py_dirty) apply_python_code();
@@ -4855,12 +5013,15 @@ int run_gui(const GuiOptions& opt) {
     startup_mark("settings read (manimcpp_gui.ini)");
     new_project();
     startup_mark("empty project");
+    // a screenshot shows the project, not that it is being read (--window importing: it shows that)
+    import_sync = !opt.screenshot_path.empty() && opt.window != "importing" && opt.window != "imported";
     {
         std::error_code ec;
         if (!opt.folder.empty()) set_folder(opt.folder);
         if (!opt.project_path.empty() && fs::is_directory(fs::path(opt.project_path), ec)) set_folder(opt.project_path);
-        else if (!opt.project_path.empty()) open_project(opt.project_path);
+        else if (!opt.project_path.empty() && opt.window != "apply") open_project(opt.project_path);
     }
+    import_sync = false;
     if (!opt.drop.empty()) dropped_paths.push_back(opt.drop);
     startup_mark("project / folder opened");
     if (!manim_api().loaded) set_status("Manim API not loaded - use Manim > Sync");
@@ -4879,7 +5040,7 @@ int run_gui(const GuiOptions& opt) {
     app.guide_test = opt.guide;
     if (opt.links) app.show_links = true;
     if (opt.follow) app.follow = true;
-    app.show_python = opt.window == "python";
+    app.show_python = opt.window == "python" || opt.window == "apply";
     app.show_sync = opt.window == "sync";
     app.show_render = opt.window == "render";
     if (opt.window == "trackers") app.show_trackers = true;
@@ -4895,7 +5056,7 @@ int run_gui(const GuiOptions& opt) {
     while (!glfwWindowShouldClose(win)) {
         // the first two frames (ImGui needs two for its layout) are not held up waiting for an event
         if (frame_count < 2 || app.playing || app.job.running() || app.dragging || app.resizing) glfwPollEvents();
-        else glfwWaitEventsTimeout(cache_running() || app.cache.restart_at > 0 ? 0.1 : app.watch_fast ? 0.05 : 0.25);  // a render: the bar keeps growing
+        else glfwWaitEventsTimeout(cache_running() || app.cache.restart_at > 0 || import_running() ? 0.1 : app.watch_fast ? 0.05 : 0.25);  // a render: the bar keeps growing
         auto now = std::chrono::steady_clock::now();
         double dt = std::chrono::duration<double>(now - last).count();
         last = now;
@@ -5006,6 +5167,7 @@ int run_gui(const GuiOptions& opt) {
         ImGui_ImplGlfw_NewFrame();
         ImGui::NewFrame();
         cache_tick();
+        import_tick();
         watch_tick();
         if (vscode_failed.exchange(0)) set_status("Could not start VS Code: is 'code' on PATH? (VS Code: \"Shell Command: Install 'code' command in PATH\")");
         shortcuts();
@@ -5136,6 +5298,19 @@ int run_gui(const GuiOptions& opt) {
         if (!opt.render_cache.empty() && frame_no == 3 && !app.cache.used) { app.cache.fast = opt.render_cache == "fast"; cache_start(); }
         if (!opt.render_cache.empty() && frame_no >= 3 && cache_running()) frame_no = 3;  // wait for the render, then three more frames
         if (!opt.screenshot_path.empty() && app.show_trackers && frame_no >= 3 && app.tr_job) frame_no = 3;  // wait for the curves
+        if (!opt.screenshot_path.empty() && opt.window == "apply" && frame_no == 2) {  // (testing) the script as text in the code window, applied
+            std::ifstream f(fs::path(opt.project_path), std::ios::binary);
+            std::stringstream ss;
+            ss << f.rdbuf();
+            app.py_text = ss.str();
+            app.py_dirty = true;
+            apply_python_code();
+        }
+        if (!opt.screenshot_path.empty() && frame_no >= 3 && import_job) {  // (testing) the box while it reads / the project read on the thread
+            std::string stage;
+            { std::lock_guard<std::mutex> l(import_job->mu); stage = import_job->stage; }
+            if (opt.window == "imported" || opt.window == "apply" || (opt.window == "importing" && stage.empty() && !import_job->done)) frame_no = 3;
+        }
         // (testing) the mini player: the screenshot is taken when its frames are rendered (or after 20 s)
         if (!opt.screenshot_path.empty() && app.player && frame_no >= 3 && ImGui::GetTime() < 20 &&
             (!app.cache.used || cache_running() || app.cache.restart_at > 0)) frame_no = 3;
@@ -5175,6 +5350,7 @@ int run_gui(const GuiOptions& opt) {
         if (frame_count < 3) { startup_mark(frame_count == 0 ? "first frame on screen" : "next frame on screen"); ++frame_count; }
     }
 
+    if (import_job) { import_job->th.join(); import_job.reset(); }
     cache_stop();
     cache_reap(true);
     trackers_reap(true);

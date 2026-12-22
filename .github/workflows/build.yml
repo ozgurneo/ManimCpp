@@ -3,9 +3,10 @@
 # look for the green check (or red cross) next to the commit on GitHub.
 #
 # There are two repositories with this file (packaging/publish.py copies the private one to the public one):
-#   public   every push builds and tests on the three systems, and a push to main publishes the macOS .dmg.
+#   public   every push builds and tests on the three systems, and a push to main publishes the macOS .dmg and the
+#            Windows .zip on the Releases page.
 #   private  nothing runs by itself (GitHub charges private repositories for macOS and Windows minutes). To test
-#            before publishing: Actions tab > build > "Run workflow". No .dmg is published from there.
+#            before publishing: Actions tab > build > "Run workflow". Nothing is published from there.
 name: build
 
 on:
@@ -70,12 +71,18 @@ jobs:
       VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}\.vcpkg\archives
     steps:
       - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0   # the build number is the number of commits
       - name: Restore the vcpkg libraries
         id: vcpkg
         uses: actions/cache/restore@v4
         with:
           path: .vcpkg/archives
-          key: vcpkg-${{ runner.os }}-${{ hashFiles('vcpkg.json') }}
+          # The newest set kept for this vcpkg.json. The key ends in a hash of the libraries themselves (see the save
+          # step), so this never matches exactly and restore-keys picks the newest.
+          key: vcpkg-${{ runner.os }}-${{ hashFiles('vcpkg.json') }}-none
+          # (no "-" at the end: the set saved before the keys had that hash is found too)
+          restore-keys: vcpkg-${{ runner.os }}-${{ hashFiles('vcpkg.json') }}
       - name: Configure
         # Not the "windows" preset: it names one Visual Studio version, and the runner may have another.
         # Without a generator CMake takes the newest Visual Studio installed; CMakeLists.txt finds vcpkg itself.
@@ -88,12 +95,15 @@ jobs:
           grep -E -A3 "CMake Error|error: |Error: " configure.log | grep -v "^--$" | head -9 | sed 's/^/::error::/'
           exit $status
       - name: Keep the vcpkg libraries
-        # right after they were built, and also when a later step fails: the next run then takes seconds for them
-        if: ${{ always() && steps.vcpkg.outputs.cache-hit != 'true' }}
+        # Right after they were built, and also when a later step fails: the next run then takes seconds for them.
+        # Saved whenever the folder is not what was restored. That is the first run, and also the run after GitHub
+        # updates the compiler on the runner: vcpkg then builds everything again, and with a key of vcpkg.json alone
+        # the cache "hit", nothing was saved, and every run from then on built the libraries for half an hour.
+        if: ${{ always() && hashFiles('.vcpkg/archives/**') != '' && steps.vcpkg.outputs.cache-matched-key != format('vcpkg-{0}-{1}-{2}', runner.os, hashFiles('vcpkg.json'), hashFiles('.vcpkg/archives/**')) }}
         uses: actions/cache/save@v4
         with:
           path: .vcpkg/archives
-          key: vcpkg-${{ runner.os }}-${{ hashFiles('vcpkg.json') }}
+          key: vcpkg-${{ runner.os }}-${{ hashFiles('vcpkg.json') }}-${{ hashFiles('.vcpkg/archives/**') }}
       - name: Build
         shell: bash
         run: |
@@ -108,11 +118,21 @@ jobs:
           ctest --test-dir build -C Release --output-on-failure 2>&1 | tee test.log; status=${PIPESTATUS[0]}
           grep -E "^FAIL|\*\*\*|Exception|SEGFAULT" test.log | head -9 | sed 's/^/::error::/'
           exit $status
+      # The folder that runs anywhere, as a .zip for the Releases page (job "release" below).
+      - name: Make the Windows .zip
+        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && !github.event.repository.private }}
+        run: python packaging/windows/make_zip.py
+      - name: Hand the .zip to the release job
+        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && !github.event.repository.private }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-zip
+          path: dist/ManimCpp-Windows-x64.zip
+          if-no-files-found: error
+          retention-days: 3
 
-  # The macOS application as a .dmg, published on the repository's Releases page as "latest" (replacing the one before).
+  # The macOS application as a .dmg (published by the job "release" below).
   # Only for pushes to main, and only when the macOS build and its tests passed.
-  # Download link that always gives the newest one:
-  #   https://github.com/<owner>/<repository>/releases/latest/download/ManimCpp-macOS-arm64.dmg
   dmg:
     needs: macos
     concurrency: { group: "dmg-${{ github.ref }}", cancel-in-progress: true }
@@ -120,8 +140,6 @@ jobs:
     # The application runs on the macOS version it was built on and newer ones (Homebrew's libraries decide that),
     # so this is the oldest Apple Silicon runner GitHub offers, not macos-latest. Raise it when GitHub retires it.
     runs-on: macos-15
-    permissions:
-      contents: write
     steps:
       - uses: actions/checkout@v5
         with:
@@ -134,10 +152,42 @@ jobs:
         run: cmake --build --preset unix -j
       - name: Make ManimCpp.app and the .dmg
         run: python3 packaging/macos/make_dmg.py
+      - name: Hand the .dmg to the release job
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-dmg
+          path: dist/ManimCpp-macOS-arm64.dmg
+          if-no-files-found: error
+          retention-days: 3
+
+  # The downloads on the repository's Releases page, as "latest" (replacing the release before).
+  # Waits for the .dmg and for the Windows job. Needs the .dmg; the Windows .zip is added when that job passed, so a
+  # failing or slow Windows build does not keep the macOS download back for ever (it is left out, and the notes say
+  # nothing about Windows then).
+  # Download links that always give the newest ones:
+  #   https://github.com/<owner>/<repository>/releases/latest/download/ManimCpp-macOS-arm64.dmg
+  #   https://github.com/<owner>/<repository>/releases/latest/download/ManimCpp-Windows-x64.zip
+  release:
+    needs: [dmg, windows]
+    if: ${{ always() && needs.dmg.result == 'success' && github.event_name == 'push' && github.ref == 'refs/heads/main' && !github.event.repository.private }}
+    concurrency: { group: "release-${{ github.ref }}", cancel-in-progress: false }
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+      - name: Get the .dmg and the .zip
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
       - name: Publish as the "latest" release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          files=(dist/ManimCpp-macOS-arm64.dmg)
+          windows=""
+          if [ -f dist/ManimCpp-Windows-x64.zip ]; then files+=(dist/ManimCpp-Windows-x64.zip); windows=yes; fi
           {
             echo "Built automatically from commit ${GITHUB_SHA::7} on $(date -u +%Y-%m-%d)."
             echo
@@ -153,6 +203,12 @@ jobs:
             echo "**macOS (Apple Silicon):** download \`ManimCpp-macOS-arm64.dmg\`, open it and drag ManimCpp onto Applications. To update, do the same again and choose Replace."
             echo
             echo "The application is not signed with an Apple Developer ID. The first time, macOS refuses to open it: open System Settings > Privacy & Security and click **Open Anyway**, or run \`xattr -dr com.apple.quarantine /Applications/ManimCpp.app\` in the Terminal."
+            if [ -n "$windows" ]; then
+              echo
+              echo "**Windows (64-bit):** download \`ManimCpp-Windows-x64.zip\`, unpack it anywhere and start \`manimcpp.exe\` in the folder ManimCpp. To update, replace the folder."
+              echo
+              echo "The program is not signed. If Windows shows \"Windows protected your PC\", click **More info**, then **Run anyway**. Video export needs FFmpeg, which is not inside: \`winget install Gyan.FFmpeg\`, or set the path of ffmpeg.exe under Render > ffmpeg."
+            fi
           } > notes.md
           gh release delete latest --yes --cleanup-tag || true
-          gh release create latest dist/ManimCpp-macOS-arm64.dmg --target "$GITHUB_SHA" --title "ManimCpp (latest build)" --notes-file notes.md --latest
+          gh release create latest "${files[@]}" --target "$GITHUB_SHA" --title "ManimCpp (latest build)" --notes-file notes.md --latest

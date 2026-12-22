@@ -2,6 +2,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -3516,6 +3519,43 @@ int main() {
         tri->fill_color = parse_color("WHITE");
         tri->fill_opacity = 1;
         CHECK(lit({tri}, true) > 500);
+    }
+
+    {   // An updater Python worked out beforehand (tools/flatten_manim.py): baked('id', key) applies the row of the nearest key.
+        BakedTable table;
+        table.keys = {0, 0.5, 1};
+        table.rows = {"(mob.set_points_as_corners([ax.c2p(0, 0), ax.c2p(1, 0)]))",
+                      "(mob.set_points_as_corners([ax.c2p(0, 0), ax.c2p(1, 1), ax.c2p(2, 0)]), d.move_to(ax.c2p(1, 1)))",
+                      "(mob.set_points_as_corners([ax.c2p(0, 0), ax.c2p(2, 2)]))"};
+        add_baked_table("test_table", table);
+        Project bp;
+        CHECK(Project::from_python("from manim import *\nclass B(Scene):\n    def construct(self):\n"
+                                   "        ax = Axes(x_range=[0, 4, 1], y_range=[0, 4, 1], x_length=4, y_length=4)\n"
+                                   "        tr = ValueTracker(0)\n        d = Dot()\n        line = VMobject()\n"
+                                   "        line.add_updater(lambda mob: (baked('test_table', tr.get_value())))\n"
+                                   "        self.add(ax, line, d)\n"
+                                   "        self.play(tr.animate.set_value(0.6), run_time=1, rate_func=linear)\n"
+                                   "        probe = Dot(ax.x_axis.n2p(2))\n        self.add(probe)\n", bp));
+        EvalInfo binfo;
+        evaluate(bp, 1e18, &binfo);
+        for (auto& w : binfo.warnings) std::printf("  baked: %s\n", w.c_str());
+        CHECK(binfo.warnings.empty());
+        auto bax = binfo.objects["ax"], bline = binfo.objects["line"], bd = binfo.objects["d"], bprobe = binfo.objects["probe"];
+        CHECK(bax && bline && bd && bprobe);
+        if (bax && bline && bd && bprobe) {
+            CHECK(bline->points.size() == 8);  // the row of 0.5 (the nearest key to 0.6): three corners, two lines
+            CHECK(approx(bline->points.back(), coords_to_point(*bax, 2, 0), 1e-9));
+            CHECK(approx(bd->get_center(), coords_to_point(*bax, 1, 1), 1e-9));  // a statement on another object, read the general way
+            CHECK(approx(bprobe->get_center(), coords_to_point(*bax, 2, 0), 1e-9));  // a value of a part that is named with a dot
+        }
+        std::string where = (std::filesystem::temp_directory_path() / "manimcpp_test_baked.json").string();
+        CHECK(bp.save(where));  // the table goes into the project file
+        std::ifstream saved(where);
+        std::stringstream text;
+        text << saved.rdbuf();
+        CHECK(text.str().find("\"test_table\"") != std::string::npos);
+        saved.close();
+        std::filesystem::remove(where);
     }
 
     // API-driven classes exist when the API file is present

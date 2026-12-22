@@ -3,6 +3,8 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <map>
+#include <set>
 #include <algorithm>
 #include <string>
 #include <thread>
@@ -40,7 +42,7 @@ static void usage() {
 static bool load(const char* path, Project& p) {
     std::string err;
     bool python = fs::path(path).extension() == ".py";
-    if (!(python ? p.load_python(path, nullptr, &err) : p.load(path, &err))) { std::fprintf(stderr, "error: %s\n", err.c_str()); return false; }
+    if (!(python ? import_script(path, p, nullptr, &err) : p.load(path, &err))) { std::fprintf(stderr, "error: %s\n", err.c_str()); return false; }
     return true;
 }
 
@@ -48,6 +50,7 @@ int main(int argc, char** argv) {
     startup_mark("main");
     prepare_environment(fs::absolute(fs::path(argv[0])).parent_path().string());
     set_executable_dir(fs::absolute(fs::path(argv[0])).parent_path().string());
+    set_program_path(fs::absolute(fs::path(argv[0])).string());
     std::string api_path = find_data_file("manim_api.json");
     if (!manim_api().load(api_path)) std::fprintf(stderr, "note: Manim API not loaded (%s); run tools/sync_manim.py\n", manim_api().error.c_str());
     startup_mark("Manim API read (data/manim_api.json)");
@@ -100,7 +103,7 @@ int main(int argc, char** argv) {
         Project p;
         std::vector<std::string> notes, issues;
         std::string err;
-        if (!p.load_python(argv[2], &notes, &err, &issues)) { std::fprintf(stderr, "error: %s\n", err.c_str()); return 1; }
+        if (!import_script(argv[2], p, &notes, &err, &issues)) { std::fprintf(stderr, "error: %s\n", err.c_str()); return 1; }
         std::string out = argc >= 4 ? argv[3] : fs::path(argv[2]).replace_extension(".json").string();
         if (!p.save(out, &err)) { std::fprintf(stderr, "error: %s\n", err.c_str()); return 1; }
         std::printf("%zu objects, %zu steps -> %s\n", p.objects.size(), p.steps.size(), out.c_str());
@@ -119,6 +122,49 @@ int main(int argc, char** argv) {
                         info.step_duration[i]);
         for (auto& w : info.warnings) std::printf("  warning: %s\n", w.c_str());
         std::printf("Python-only: %d objects, %d animations\n", info.python_only_objects, info.python_only_animations);
+        return 0;
+    }
+    // For tools/flatten_manim.py. `value script.py name ...`: after the whole timeline, the number of each ValueTracker named
+    // (`len:name`: how many submobjects that object or part has), as a JSON list.
+    if (cmd == "value" && argc >= 4) {
+        Project p;
+        if (!load(argv[2], p)) return 1;
+        EvalInfo info;
+        evaluate(p, 1e18, &info);
+        auto whole = [&](const std::string& id) -> MobPtr { auto it = info.objects.find(id); return it == info.objects.end() ? nullptr : it->second; };
+        json out = json::array();
+        for (int i = 3; i < argc; ++i) {
+            std::string a = argv[i];
+            bool len = a.rfind("len:", 0) == 0;
+            if (len) a.erase(0, 4);
+            MobPtr m = whole(a);
+            if (!m && a.find_first_of("[.") != std::string::npos) m = object_part(whole, a);
+            if (!m || (!len && m->points.empty())) {
+                std::fprintf(stderr, "error: no value for '%s'\n", a.c_str());
+                for (auto& w : info.warnings) std::fprintf(stderr, "  %s\n", w.c_str());
+                return 1;
+            }
+            if (len) out.push_back(m->submobjects.size());
+            else out.push_back(m->points[0].x);
+        }
+        std::printf("%s\n", out.dump().c_str());
+        return 0;
+    }
+    // `trackers script.py`: every value each ValueTracker has at a frame of the timeline (ascending, each once).
+    if (cmd == "trackers" && argc >= 3) {
+        Project p;
+        if (!load(argv[2], p)) return 1;
+        std::map<std::string, std::set<double>> values;
+        EvalOptions o;
+        o.each_frame = [&](double, const std::map<std::string, MobPtr>& objects) {
+            for (auto& [id, m] : objects)
+                if (m && m->type_name == "ValueTracker" && !m->points.empty()) values[id].insert(m->points[0].x);
+        };
+        EvalInfo info;
+        evaluate(p, 1e18, &info, o);
+        json out = {{"fps", p.fps}, {"total", info.total}, {"values", json::object()}};
+        for (auto& [id, v] : values) out["values"][id] = std::vector<double>(v.begin(), v.end());
+        std::printf("%s\n", out.dump().c_str());
         return 0;
     }
     if (cmd == "classes") {

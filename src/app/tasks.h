@@ -101,6 +101,18 @@ private:
     std::thread th_;
 };
 
+// Reads a Manim script as a project, as Project::load_python does, and when that leaves Python code behind (the script
+// computes its objects: helper functions, loops over data, NumPy) runs the script once with Python:
+// tools/flatten_manim.py writes it out as plain statements, which are imported instead. Python needs what the script
+// imports (NumPy, SciPy ...), not Manim. Without Python, or when that run fails, the first result stays (a note says why).
+// `stage` is told what is being done (shown while the editor waits). Safe to call on a background thread.
+// `module_dir`: a folder the script's own imports are also looked for in (the script is a copy of text from elsewhere).
+bool import_script(const std::string& path, Project& p, std::vector<std::string>* notes = nullptr, std::string* err = nullptr,
+                   std::vector<std::string>* issues = nullptr, const std::string& scene = "", const Settings& s = Settings(),
+                   const std::function<void(const std::string&)>& stage = nullptr, const std::string& module_dir = "");
+// The program itself (argv[0], absolute): tools/flatten_manim.py asks it for values only the engine knows.
+void set_program_path(const std::string& path);
+
 std::string shell_quote(const std::string& s);
 std::string tools_dir();  // folder containing sync_manim.py
 

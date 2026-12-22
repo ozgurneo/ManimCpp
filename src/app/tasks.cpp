@@ -10,6 +10,7 @@
 #include <deque>
 #include <filesystem>
 #include <map>
+#include <sstream>
 #include <vector>
 
 #include "model/manim_api.h"
@@ -147,6 +148,107 @@ void LayerStore::draw(Frame& frame, const std::vector<MobPtr>& mobjects, const C
         }
     }
     render_layer(frame, mobjects, cam, plan.count, (size_t)-1, pic->pixels.data());
+}
+
+// ------------------------------------------------------------------ a script that needs Python once
+namespace {
+std::string g_program;
+struct Flattened { std::string key, text; std::vector<std::string> notes; bool ok = false; };
+std::mutex g_flat_mu;
+Flattened g_flat;  // the last script that was run: following a file imports it again at every save of anything
+std::string read_file(const fs::path& p) {
+    FILE* f = std::fopen(p.string().c_str(), "rb");
+    if (!f) return {};
+    std::string out;
+    char buf[65536];
+    for (size_t n; (n = std::fread(buf, 1, sizeof buf, f)) > 0;) out.append(buf, n);
+    std::fclose(f);
+    return out;
+}
+}  // namespace
+
+void set_program_path(const std::string& path) { g_program = path; }
+
+bool import_script(const std::string& path, Project& p, std::vector<std::string>* notes, std::string* err,
+                   std::vector<std::string>* issues, const std::string& scene, const Settings& s,
+                   const std::function<void(const std::string&)>& stage, const std::string& module_dir) {
+    std::vector<std::string> n1, i1;
+    if (!p.load_python(path, &n1, err, &i1, scene)) return false;
+    auto give = [&](const std::vector<std::string>& n, const std::vector<std::string>& i) {
+        if (notes) *notes = n;
+        if (issues) *issues = i;
+        return true;
+    };
+    const char* off = std::getenv("MANIMCPP_NO_PYTHON");
+    fs::path tool = fs::path(tools_dir()) / "flatten_manim.py";
+    std::error_code ec;
+    if (n1.empty() || (off && *off && *off != '0') || g_program.empty() || !fs::exists(tool, ec)) return give(n1, i1);
+
+    Flattened flat;
+    const std::string key = path + "\n" + scene + "\n" + read_file(path);
+    {
+        std::lock_guard<std::mutex> l(g_flat_mu);
+        if (g_flat.key == key) flat = g_flat;
+    }
+    if (flat.key.empty()) {
+        if (stage) stage("running the script with Python");
+        static std::atomic<int> counter{0};
+        fs::path dir = fs::temp_directory_path(ec) / ("manimcpp_import_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) +
+                                                      "_" + std::to_string(counter++));
+        fs::create_directories(dir, ec);
+        fs::path out = dir / "flat.py", baked = dir / "baked.json";
+        std::string cmd = shell_quote(s.python) + " " + shell_quote(tool.string()) + " " + shell_quote(path) + " -o " + shell_quote(out.string()) +
+                          " --baked " + shell_quote(baked.string()) + " --manimcpp " + shell_quote(g_program);
+        if (!scene.empty()) cmd += " --scene " + shell_quote(scene);
+        if (!module_dir.empty()) cmd += " --path " + shell_quote(module_dir);
+        std::string log;
+        int code = -1;
+        if (FILE* f = open_pipe(cmd + " 2>&1", "r")) {
+            char buf[4096];
+            while (std::fgets(buf, sizeof buf, f)) log += buf;
+            code = close_pipe(f);
+        }
+        if (std::getenv("MANIMCPP_IMPORT_LOG")) std::fprintf(stderr, "%s\n-> %d\n%s\n", cmd.c_str(), code, log.c_str());
+        flat.key = key;
+        std::string last;
+        std::stringstream lines(log);
+        for (std::string line; std::getline(lines, line);) {
+            while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+            if (line.rfind("note: ", 0) == 0) flat.notes.push_back(line.substr(6));
+            else if (!line.empty()) last = line;
+        }
+        flat.ok = code == 0 && fs::exists(out, ec);
+        if (flat.ok) {
+            flat.text = read_file(out);
+            try {
+                json j = json::parse(read_file(baked));
+                for (auto& [id, t] : j.items()) {
+                    BakedTable table;
+                    table.keys = t.at("keys").get<std::vector<double>>();
+                    table.rows = t.at("rows").get<std::vector<std::string>>();
+                    if (!table.keys.empty() && table.keys.size() == table.rows.size()) add_baked_table(id, std::move(table));
+                }
+            } catch (std::exception&) {}  // (no table: the script has no updater that computes)
+        } else {
+            flat.notes.clear();
+            flat.notes.push_back("Python could not run this script for the parts above (" + (last.empty() ? "'" + s.python + "' did not start" : last) +
+                                 "). Python is set in Settings; it needs what the script imports (NumPy ...), not Manim.");
+        }
+        fs::remove_all(dir, ec);
+        std::lock_guard<std::mutex> l(g_flat_mu);
+        g_flat = flat;
+    }
+    if (!flat.ok) { n1.insert(n1.end(), flat.notes.begin(), flat.notes.end()); return give(n1, i1); }
+    if (stage) stage("reading what Python made of it");
+    Project p2;
+    std::vector<std::string> n2, i2;
+    std::string err2;
+    if (!Project::from_python(flat.text, p2, &n2, &err2, &i2)) return give(n1, i1);
+    n2.insert(n2.end(), flat.notes.begin(), flat.notes.end());
+    for (auto& i : i2)  // "line 7: ..." counts the lines of the flattened text
+        if (i.rfind("line ", 0) == 0 && i.find(": ") != std::string::npos) i.erase(0, i.find(": ") + 2);
+    p = p2;
+    return give(n2, i2);
 }
 
 // ------------------------------------------------------------------ shell helpers

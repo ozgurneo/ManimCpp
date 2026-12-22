@@ -1,7 +1,19 @@
 # Changes
 
-What is new in each version of ManimCpp, newest first. The macOS download on the
-[Releases](https://github.com/ozgurneo/ManimCpp/releases/latest) page is always the newest one.
+What is new in each version of ManimCpp, newest first. The macOS and Windows downloads on the
+[Releases](https://github.com/ozgurneo/ManimCpp/releases/latest) page are always the newest ones.
+
+## 0.1.2 (22 December 2026)
+
+- Windows: a ready download, `ManimCpp-Windows-x64.zip` (unpack and start `manimcpp.exe`; FFmpeg is not inside).
+- Scripts that compute what they draw now open: a fit with NumPy / SciPy, helper functions with defaults, objects made
+  in comprehensions over data, updaters that redraw a curve from arrays. Such a script is run once with Python when it
+  is opened (Python with the packages the script imports; Manim is not needed). Scripts that worked before are read as
+  before, without Python.
+- The editor says "Importing ..." while a script is read, and stays usable meanwhile.
+- `ax.x_axis.n2p(0)` and other values of a part that is named with a dot are read.
+- The Python code window: applying a long script no longer makes the editor slow, and the window stays inside the
+  program's window (it could grow larger than the screen, with no edge left to make it smaller).
 
 ## 0.1.1 (22 December 2026)
 

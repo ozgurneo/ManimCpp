@@ -36,6 +36,18 @@ Most features have a `--screenshot` test switch, listed with each.
   own `construct`) and `.json` projects. A click opens one (`open_project(path, scene)`; `select_python_scene` renames the `construct`
   of the other classes, so the importer reads the chosen one), after asking about unsaved changes. A script with several scenes saves to
   `<script>.<Scene>.json`. The folder and the visibility are kept in `manimcpp_gui.ini` (a settings handler; not read for `--screenshot`).
+- **Importing (gui.cpp, `import_start` / `import_tick`).** A script is read on a thread (`import_script`: with Python once
+  when it computes, which takes seconds), for Open and for the reload of Follow file alike. Meanwhile the window goes on
+  drawing the project it has; the status says "Importing <file> ..." and, after a quarter of a second, a box in the middle
+  of the window says so too. One import at a time: what is asked for meanwhile is read next, the last request wins. A
+  screenshot reads at once (`import_sync`), `--screenshot out.png script.py --window importing` shows the box, `--window imported` the project once the thread has read it,
+  `--window apply` the script put into the code window as text and applied. "Apply to timeline" in the code window takes the same
+  way when the text leaves Python code behind: the text goes into a file of its own in the temporary folder and is imported from
+  there (`ImportJob::apply`); the folder of the script the project came from is where its own imports are looked for.
+  The code window: its text (`Project::to_python`) is written again at every frame only while that is quick (under 4 ms; otherwise
+  twice a second), the typo check of a long text waits until the typing pauses, a note is shown up to its first line break or
+  300 characters, and the window is kept inside the program's window and under nine tenths of its size (a double click on an
+  ImGui window's edge makes it as large as its content).
 - **Follow file (gui.cpp, `watch_tick` / `reload_source` / `locked`).** The file the project was opened from (`g->source_path`) is
   looked at (`last_write_time`) when Windows reports a write in its folder (`watch_folder` in dialogs.cpp: a thread on
   `FindFirstChangeNotification` that wakes the main loop; once a second besides), elsewhere ten times a second; a change counts

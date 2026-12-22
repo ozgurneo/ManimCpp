@@ -137,6 +137,8 @@ manimcpp info    p.json                      timeline, warnings
 manimcpp classes                             every Manim class, native or python
 manimcpp coverage                            native classes vs. the Manim API, parameter by parameter
 manimcpp --screenshot out.png [p.json]       editor screenshot (testing)
+manimcpp value script.py name ...            (for tools/flatten_manim.py) the number of each ValueTracker named, after the timeline
+manimcpp trackers script.py                  (for tools/flatten_manim.py) every value each ValueTracker has at a frame
 ```
 
 Wherever a `p.json` is read, a Manim script (`.py`) can be given instead; it is imported first (`load` in `main.cpp`).
@@ -181,9 +183,10 @@ on screen (`startup_mark` in `src/app/tasks.cpp`). PowerShell: `$env:MANIMCPP_ST
 | `src/model/project.*` | `Project` (objects + steps), JSON load/save, `evaluate(project, t)`, `to_python()` |
 | `src/model/python_import.cpp` | `Project::from_python()` (the inverse of `to_python`), the typo check ("did you mean"), `python_completions()` for the editor's autocomplete |
 | `src/app/gui.cpp` | The whole editor (one file, global `g` app state) |
-| `src/app/tasks.*` | Video export, PNG export, `BackgroundJob`, shell helpers |
+| `src/app/tasks.*` | Video export, PNG export, `BackgroundJob`, shell helpers, `import_script` (a script, with Python once when it computes) |
 | `src/main.cpp` | CLI dispatch, then `run_gui` |
 | `tools/sync_manim.py` | Introspects the installed Manim and writes `data/manim_api.json` |
+| `tools/flatten_manim.py` | Runs a script against a stand-in `manim` module and writes it as plain statements (objects, method calls, `self.play`), with tables for the updaters that compute. Started by `import_script`; asks `manimcpp value` / `manimcpp trackers` for what only the engine knows |
 | `src/core/three_d.*` | `Surface`, `Sphere`, `Cube`, `Cone`, `Cylinder`, `Line3D`, `Arrow3D`, `Torus`, polyhedra, `ConvexHull3D`, `ThreeDAxes` |
 | `tools/compare_video.py` | `script.py video.mp4`: imports the script and compares `manimcpp frame` with frames of a video Manim rendered from it (side-by-side images in `media/compare_video/`). Thin lines in a compressed video make the percentage large; look at the images |
 | `tools/compare_manim.py` | Renders ~610 frames (every native mobject and animation) with Manim and with `manimcpp frame`, reports the pixel difference, writes side-by-side images to `media/compare/` |
@@ -201,6 +204,10 @@ on screen (`startup_mark` in `src/app/tasks.cpp`). PowerShell: `$env:MANIMCPP_ST
   the reference images).
 - **Native vs Python-only.** `MobjectDef::native` / `AnimationDef::native`; the preview skips Python-only entries.
 - **The importer does not run Python**, it unrolls the script. What it can and cannot convert: [docs/importer.md](docs/importer.md).
+  One exception, outside the importer: a script the importer leaves Python code in (it computes its objects: NumPy fits,
+  helpers with `**kwargs`, comprehensions over data) is run once by the user's Python through `tools/flatten_manim.py`
+  (`import_script` in `src/app/tasks.cpp`), and the plain statements that writes are imported instead. Python needs what the
+  script imports, not Manim; without Python the first result stays. See "Scripts that compute" in docs/importer.md.
 - **Editor changes** go in `src/app/gui.cpp`; test them with `manimcpp --screenshot out.png ...` (switches per feature in
   [docs/editor.md](docs/editor.md)).
 

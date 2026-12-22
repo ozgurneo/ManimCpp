@@ -62,6 +62,11 @@ The methods of coordinate systems are native: `graph = ax.plot(lambda x: x**2)`,
 `get_vertical_lines_to_graph`, `get_T_label`, `get_secant_slope_group`, `add_coordinates`. Arguments may read the scene
 (`Dot(ax.c2p(2, 1))`, `Line(a.get_center(), b.get_center())`, `ax.i2gp(3, graph)`), objects can be copied (`d2 = dot.copy()`), parts can be
 used wherever an object is (`tex[0]`, `group[1:3]`, `ax.x_axis`), and a constructor may be written inside a call (`VGroup(Circle(), Square())`).
+A script that computes what it draws (a fit with NumPy or SciPy, helper functions, objects made in comprehensions over
+data, updaters that redraw a curve from arrays) is run once with your Python when it is opened: Python does the computing,
+ManimCpp the drawing. That needs Python with the packages the script imports, not Manim; the editor says "Importing ..."
+while it runs. Other scripts are read without Python:
+
 `for` / `while` loops, `if` / `else`, variables, list comprehensions, f-strings and one-line functions are unrolled when a script is
 imported: a loop becomes its body once per item (`d = Dot()` in a loop makes `d_0`, `d_1`, ...). What the importer still keeps as
 Python: blocks whose condition or items depend on something only Python knows (`random`, a mobject's size), loops with
@@ -110,6 +115,20 @@ For a Mac with Apple Silicon (M1 or newer) there is a ready application, rebuilt
 FFmpeg is inside the application, so video export works as it is. Formulas (`MathTex`, `Tex`) need LaTeX on the Mac
 (MacTeX), "Render with Python Manim" needs Python with Manim. Started from the Finder, ManimCpp works in the folder
 `ManimCpp` in your home folder: videos go to `ManimCpp/media`, the example scenes are in `ManimCpp/examples`.
+
+## Download (Windows)
+
+For 64-bit Windows 10 or 11 there is a folder that runs as it is, rebuilt from every change:
+
+**[ManimCpp-Windows-x64.zip](https://github.com/ozgurneo/ManimCpp/releases/latest/download/ManimCpp-Windows-x64.zip)**
+
+1. Unpack the .zip anywhere and start `manimcpp.exe` in the folder `ManimCpp`. To update later, replace the folder.
+2. The first start: the program is not signed, so Windows may show "Windows protected your PC". Click **More info**, then
+   **Run anyway**.
+
+Video export needs FFmpeg, which is not inside: `winget install Gyan.FFmpeg`, or set the path of `ffmpeg.exe` in the editor
+under Render > ffmpeg. Formulas (`MathTex`, `Tex`) need LaTeX (MiKTeX or TeX Live), "Render with Python Manim" needs Python
+with Manim. ManimCpp works in the folder it is started from: videos go to `media` next to `manimcpp.exe`.
 
 ## Building
 
@@ -212,7 +231,8 @@ What is new in each version: [CHANGELOG.md](CHANGELOG.md).
 ManimCpp is released under the [MIT licence](LICENSE). It follows the design, the names and the behaviour of
 [Manim Community](https://www.manim.community) (MIT licence), and `data/manim_api.json` is generated from it. It uses
 Cairo, Pango and their dependencies (LGPL), GLFW (zlib), Dear ImGui and nlohmann/json (MIT). The macOS download also
-contains FFmpeg as built by Homebrew (GPL version 3 or later), as a separate program.
+contains FFmpeg as built by Homebrew (GPL version 3 or later), as a separate program. The Windows download contains the
+libraries as DLLs, each with its licence in the folder `licenses`, and the Microsoft Visual C++ runtime.
 
 ## Roadmap
 

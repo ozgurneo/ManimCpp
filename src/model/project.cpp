@@ -114,6 +114,12 @@ Project Project::from_json(const json& j) {
     p.fps = j.value("fps", 30);
     p.three_d = j.value("three_d", false);
     p.near_clip = j.value("near_clip", false);
+    if (j.contains("baked") && j["baked"].is_object())
+        for (auto& [id, t] : j["baked"].items()) {
+            BakedTable table;
+            if (t.contains("keys") && t.contains("rows")) { table.keys = t["keys"].get<std::vector<double>>(); table.rows = t["rows"].get<std::vector<std::string>>(); }
+            if (!table.keys.empty() && table.keys.size() == table.rows.size()) add_baked_table(id, std::move(table));
+        }
     if (j.contains("objects"))
         for (auto& o : j["objects"]) {
             ObjectEntry e;
@@ -161,7 +167,18 @@ Project Project::from_json(const json& j) {
 bool Project::save(const std::string& path, std::string* err) const {
     std::ofstream f(path);
     if (!f) { if (err) *err = "cannot write " + path; return false; }
-    f << to_json().dump(2);
+    json j = to_json();
+    {   // the tables of the updaters Python worked out (BakedTable) go into the file with the project that names them
+        const std::string text = j.dump();
+        for (size_t at = text.find("baked('"); at != std::string::npos; at = text.find("baked('", at + 1)) {
+            size_t end = text.find('\'', at + 7);
+            if (end == std::string::npos) break;
+            const std::string id = text.substr(at + 7, end - at - 7);
+            auto table = baked_table(id);
+            if (table && !(j.contains("baked") && j["baked"].contains(id))) j["baked"][id] = {{"keys", table->keys}, {"rows", table->rows}};
+        }
+    }
+    f << j.dump(j.contains("baked") ? -1 : 2);
     return true;
 }
 

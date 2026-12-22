@@ -4,6 +4,7 @@
 // generated from data/manim_api.json and rendered through Python Manim.
 #include <functional>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -130,6 +131,13 @@ void apply_method_chain(VMobject& m, const std::string& chain, BuildCtx& ctx, co
 void apply_statements(VMobject& m, const std::string& body, BuildCtx& ctx, const std::string& self_name);
 // The point an expression gives ("d.get_center() + UP", "np.array([tr.get_value(), 1, 0])"), values read through ctx.lookup.
 bool eval_point_expression(const std::string& expr, BuildCtx& ctx, Vec3& out);
+// What an updater does, worked out by Python beforehand (tools/flatten_manim.py) for every value its ValueTracker takes:
+// `lambda mob: (baked('ID', tracker.get_value()))` applies the row whose key is nearest to the value. A row is statements
+// on `mob` and on other objects, as apply_statements reads them. The tables are constants: one id always names the same
+// content (the id is a hash of it), so they are kept for the whole run and shared by every copy of a project.
+struct BakedTable { std::vector<double> keys; std::vector<std::string> rows; };  // keys ascending
+void add_baked_table(const std::string& id, BakedTable table);
+std::shared_ptr<const BakedTable> baked_table(const std::string& id);
 // Builds a project object (constructor and method calls) outside a project.
 MobPtr build_object(const struct ObjectEntry& entry, BuildCtx& ctx);
 

@@ -1,4 +1,5 @@
 #include "registry.h"
+#include <cstdlib>
 #include <cstring>
 
 #include <algorithm>
@@ -4444,6 +4445,16 @@ static std::string live_values(const std::string& text, BuildCtx& ctx, const VMo
         while (e < text.size() && text[e] == '.' && me < text.size() && ident_char(text[me])) ++me;
         if (e >= text.size() || text[e] != '.' || me == e + 1) { out += id; i = e; continue; }
         std::string member = text.substr(e + 1, me - e - 1);
+        // ax.x_axis.n2p(0), sq.target.get_center(): a part of an object that is named with a dot
+        while (me < text.size() && text[me] == '.' && ctx.lookup && (self_name.empty() || id != self_name) && ctx.lookup(id + "." + member)) {
+            size_t m2 = me + 1;
+            while (m2 < text.size() && ident_char(text[m2])) ++m2;
+            if (m2 == me + 1) break;
+            id += "." + member;
+            e = me;
+            me = m2;
+            member = text.substr(e + 1, me - e - 1);
+        }
         MobPtr other = !self_name.empty() && id == self_name ? nullptr : ctx.lookup ? ctx.lookup(id) : nullptr;
         const VMobject* m = !self_name.empty() && id == self_name ? self : other.get();
         std::string value;
@@ -4547,9 +4558,92 @@ void apply_method_chain(VMobject& m, const std::string& chain, BuildCtx& ctx, co
     }
 }
 
+namespace {
+struct BakedStore {
+    std::mutex mu;
+    std::map<std::string, std::shared_ptr<const BakedTable>> tables;
+    std::vector<std::string> order;  // oldest first
+    size_t bytes = 0;
+};
+BakedStore& baked_store() { static BakedStore s; return s; }
+size_t baked_bytes(const BakedTable& t) {
+    size_t n = t.keys.size() * sizeof(double);
+    for (auto& r : t.rows) n += r.size();
+    return n;
+}
+const size_t kBakedBytes = 768u << 20;  // a script that is saved again and again makes new tables: the oldest go
+}  // namespace
+
+void add_baked_table(const std::string& id, BakedTable table) {
+    auto& st = baked_store();
+    std::lock_guard<std::mutex> l(st.mu);
+    if (st.tables.count(id)) return;
+    st.bytes += baked_bytes(table);
+    st.tables[id] = std::make_shared<const BakedTable>(std::move(table));
+    st.order.push_back(id);
+    while (st.bytes > kBakedBytes && st.order.size() > 1) {
+        auto it = st.tables.find(st.order.front());
+        if (it != st.tables.end()) { st.bytes -= baked_bytes(*it->second); st.tables.erase(it); }
+        st.order.erase(st.order.begin());
+    }
+}
+std::shared_ptr<const BakedTable> baked_table(const std::string& id) {
+    auto& st = baked_store();
+    std::lock_guard<std::mutex> l(st.mu);
+    auto it = st.tables.find(id);
+    return it == st.tables.end() ? nullptr : it->second;
+}
+
 // The body of a lambda that does several things, as the importer writes a function with state or with calls on other
 // objects: "(m.set(on=not m.on), other.set_stroke(opacity=(1 if m.on else 0)), m.set_color(RED) if m.on else None)".
 // Each item reads the scene as the items before left it.
+// mob.set_points_as_corners([ax.c2p(1, 2), ax.c2p(1.5, 2.25), ...]): a curve drawn again from data, which is what a baked
+// updater does at every frame with hundreds of points. Read directly; anything else in the text: false, and the general
+// way reads it.
+static bool apply_corners_of_coords(VMobject& m, const std::string& s, BuildCtx& ctx, const std::string& self_name) {
+    static const std::string call = ".set_points_as_corners([";
+    size_t at = s.find(call);
+    if (at == std::string::npos || at == 0 || s.size() < 2 || s.compare(s.size() - 2, 2, "])") != 0 || !ctx.lookup) return false;
+    const std::string target = s.substr(0, at);
+    for (char ch : target) if (!ident_char(ch)) return false;
+    size_t i = at + call.size(), open = s.find(".c2p(", i);
+    if (open == std::string::npos) return false;
+    const std::string axes_id = s.substr(i, open - i), prefix = axes_id + ".c2p(";
+    for (char ch : axes_id) if (!ident_char(ch)) return false;
+    MobPtr axes = ctx.lookup(axes_id), other = target == self_name ? nullptr : ctx.lookup(target);
+    if (!axes || !axis_of(*axes, 0) || (target != self_name && !other)) return false;
+    std::vector<Vec3> points;
+    const char* text = s.c_str();
+    const size_t end = s.size() - 2;
+    while (i < end) {
+        if (s.compare(i, prefix.size(), prefix) != 0) return false;
+        i += prefix.size();
+        double n[3] = {0, std::nan(""), std::nan("")};
+        int count = 0;
+        for (;; ++count) {
+            char* stop = nullptr;
+            double v = std::strtod(text + i, &stop);
+            if (stop == text + i || count >= 3) return false;
+            n[count] = v;
+            i = (size_t)(stop - text);
+            if (s[i] == ')') { ++count; ++i; break; }
+            if (s[i] != ',') return false;
+            ++i;
+            while (s[i] == ' ') ++i;
+        }
+        if (count < 2) return false;
+        points.push_back(coords_to_point(*axes, n[0], n[1], n[2]));
+        if (i < end) {
+            if (s[i] != ',') return false;
+            ++i;
+            while (s[i] == ' ') ++i;
+        }
+    }
+    if (points.empty()) return false;
+    (other ? *other : m).set_points_as_corners(points);
+    return true;
+}
+
 void apply_statements(VMobject& m, const std::string& body, BuildCtx& ctx, const std::string& self_name) {
     auto trim = [](const std::string& t) {
         size_t a = t.find_first_not_of(" \t\n"), b = t.find_last_not_of(" \t\n");
@@ -4568,6 +4662,23 @@ void apply_statements(VMobject& m, const std::string& body, BuildCtx& ctx, const
     };
     std::string s = trim(body);
     if (s.empty() || s == "None") return;
+    if (s.rfind("baked(", 0) == 0 && s.back() == ')') {  // what Python worked out for this value of the tracker (BakedTable)
+        auto args = top_level_split(s.substr(6, s.size() - 7));
+        if (args.size() != 2) throw std::runtime_error("baked(id, value) takes two arguments");
+        std::string id = trim(args[0]);
+        if (id.size() >= 2 && (id[0] == '\'' || id[0] == '"')) id = id.substr(1, id.size() - 2);
+        auto table = baked_table(id);
+        if (!table || table->keys.empty() || table->keys.size() != table->rows.size())
+            throw std::runtime_error("the values Python computed for this updater are not loaded (open the script again)");
+        double key = 0;
+        if (!number_value(live_values(args[1], ctx, &m, self_name), key)) throw std::runtime_error("cannot evaluate " + trim(args[1]));
+        auto& keys = table->keys;
+        size_t k = (size_t)(std::lower_bound(keys.begin(), keys.end(), key) - keys.begin());
+        if (k >= keys.size()) k = keys.size() - 1;
+        else if (k > 0 && key - keys[k - 1] < keys[k] - key) --k;
+        apply_statements(m, table->rows[k], ctx, "mob");
+        return;
+    }
     if (s[0] == '(') {  // a tuple, when the bracket that opens it closes at the end
         int depth = 0;
         size_t close = 0;
@@ -4582,6 +4693,7 @@ void apply_statements(VMobject& m, const std::string& body, BuildCtx& ctx, const
             return;
         }
     }
+    if (apply_corners_of_coords(m, s, ctx, self_name)) return;
     size_t iff = top_word(s, " if ", 0), els = iff == std::string::npos ? iff : top_word(s, " else ", iff);
     if (els != std::string::npos) {  // call if condition else call
         std::string cond = live_values(s.substr(iff + 4, els - iff - 4), ctx, &m, self_name);

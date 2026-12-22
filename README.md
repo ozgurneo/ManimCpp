@@ -203,6 +203,10 @@ tests/        engine checks against values measured in Manim
 
 The class turns green in the library and previews live.
 
+## Changes
+
+What is new in each version: [CHANGELOG.md](CHANGELOG.md).
+
 ## Licence
 
 ManimCpp is released under the [MIT licence](LICENSE). It follows the design, the names and the behaviour of

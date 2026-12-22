@@ -14,13 +14,13 @@ on:
   pull_request:
   workflow_dispatch:
 
-concurrency:
-  group: build-${{ github.ref }}
-  cancel-in-progress: true
+# A newer push replaces a run that is still going, per job. Not for Windows: its first run builds the libraries for
+# half an hour, and stopping it would throw that away; a newer Windows job waits for the one before it.
 
 jobs:
   macos:
     if: ${{ !github.event.repository.private || github.event_name == 'workflow_dispatch' }}
+    concurrency: { group: "macos-${{ github.ref }}", cancel-in-progress: true }
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v5
@@ -40,6 +40,7 @@ jobs:
 
   linux:
     if: ${{ !github.event.repository.private || github.event_name == 'workflow_dispatch' }}
+    concurrency: { group: "linux-${{ github.ref }}", cancel-in-progress: true }
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -61,6 +62,7 @@ jobs:
 
   windows:
     if: ${{ !github.event.repository.private || github.event_name == 'workflow_dispatch' }}
+    concurrency: { group: "windows-${{ github.ref }}", cancel-in-progress: false }
     runs-on: windows-latest
     env:
       # Cairo, Pango and GLFW are built by vcpkg (vcpkg.json). That takes 20-40 minutes the first time;
@@ -69,7 +71,8 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - name: Restore the vcpkg libraries
-        uses: actions/cache@v4
+        id: vcpkg
+        uses: actions/cache/restore@v4
         with:
           path: .vcpkg/archives
           key: vcpkg-${{ runner.os }}-${{ hashFiles('vcpkg.json') }}
@@ -84,6 +87,13 @@ jobs:
           cmake -S . -B build -A x64 2>&1 | tee configure.log; status=${PIPESTATUS[0]}
           grep -E -A3 "CMake Error|error: |Error: " configure.log | grep -v "^--$" | head -9 | sed 's/^/::error::/'
           exit $status
+      - name: Keep the vcpkg libraries
+        # right after they were built, and also when a later step fails: the next run then takes seconds for them
+        if: ${{ always() && steps.vcpkg.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: .vcpkg/archives
+          key: vcpkg-${{ runner.os }}-${{ hashFiles('vcpkg.json') }}
       - name: Build
         shell: bash
         run: |
@@ -105,6 +115,7 @@ jobs:
   #   https://github.com/<owner>/<repository>/releases/latest/download/ManimCpp-macOS-arm64.dmg
   dmg:
     needs: macos
+    concurrency: { group: "dmg-${{ github.ref }}", cancel-in-progress: true }
     if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && !github.event.repository.private }}
     # The application runs on the macOS version it was built on and newer ones (Homebrew's libraries decide that),
     # so this is the oldest Apple Silicon runner GitHub offers, not macos-latest. Raise it when GitHub retires it.
@@ -129,6 +140,15 @@ jobs:
         run: |
           {
             echo "Built automatically from commit ${GITHUB_SHA::7} on $(date -u +%Y-%m-%d)."
+            echo
+            echo "## What is new"
+            echo
+            # the newest section of CHANGELOG.md (from its first "## " heading to the next one)
+            awk '/^## /{n++; if (n == 2) exit} n == 1' CHANGELOG.md
+            echo
+            echo "All changes: [CHANGELOG.md](https://github.com/${GITHUB_REPOSITORY}/blob/main/CHANGELOG.md)"
+            echo
+            echo "## Installing"
             echo
             echo "**macOS (Apple Silicon):** download \`ManimCpp-macOS-arm64.dmg\`, open it and drag ManimCpp onto Applications. To update, do the same again and choose Replace."
             echo

@@ -64,7 +64,7 @@ called from there.
 |---|---|---|
 | `physical_memory()` | the machine's RAM | the machine's RAM (`sysconf`) |
 | `watch_folder()` / `watch_poke()` | the system reports a write to the source file's folder | false: the editor looks at the file ten times a second |
-| `pick_folder()` | the system's folder dialog | none: the editor asks for the path in a text field |
+| `pick_folder()` | the system's folder dialog | the system's folder dialog (`NSOpenPanel`, in `dialogs_mac.mm`) |
 | `window_own_titlebar()` and friends | menus drawn in the title bar, the editor's own window buttons at the right | the same bar, with the system's three round buttons kept at its left (`src/app/dialogs_mac.mm`) |
 | `window_fullscreen()` | borderless window over the monitor | false: GLFW's full screen |
 

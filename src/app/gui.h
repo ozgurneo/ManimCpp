@@ -11,6 +11,7 @@ struct GuiOptions {
     std::string select;          // (testing) object id, or "step:anim"
     std::string window;          // (testing) open a window: python, sync, render, trackers
     std::string folder;          // the folder the Explorer shows (also: a folder given instead of a project)
+    std::string drop;             // (testing) a path handled as if it had been dropped onto the window
     std::string render_cache;    // (testing) render the playback cache before the screenshot: "on", "play" (then play), "edit" (then change step 3)
     bool links = false;          // (testing) "Labels & links" on
     bool follow = false;         // "Follow file" on: the file is read again when it is saved, the editor is locked

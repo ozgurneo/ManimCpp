@@ -183,6 +183,7 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--follow") == 0) opt.follow = true;
         else if (std::strcmp(argv[i], "--player") == 0) opt.player = true;
         else if (std::strcmp(argv[i], "--folder") == 0 && i + 1 < argc) opt.folder = argv[++i];
+        else if (std::strcmp(argv[i], "--drop") == 0 && i + 1 < argc) opt.drop = argv[++i];
         else if (argv[i][0] != '-') opt.project_path = argv[i];
     }
     return run_gui(opt);

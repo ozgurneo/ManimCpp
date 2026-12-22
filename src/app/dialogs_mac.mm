@@ -5,7 +5,28 @@
 #include <GLFW/glfw3.h>
 #include <GLFW/glfw3native.h>
 
+#include <string>
+
 namespace mc {
+
+// ---------------------------------------------------------------- the "choose a folder" dialog
+// The system's open panel, for folders only, starting in `start`. "" when it was cancelled.
+std::string mac_pick_folder(const std::string& start) {
+    @autoreleasepool {
+        NSOpenPanel* panel = [NSOpenPanel openPanel];
+        panel.title = @"Open folder";
+        panel.prompt = @"Open";
+        panel.canChooseDirectories = YES;
+        panel.canChooseFiles = NO;
+        panel.allowsMultipleSelection = NO;
+        panel.canCreateDirectories = YES;
+        if (!start.empty()) panel.directoryURL = [NSURL fileURLWithPath:[NSString stringWithUTF8String:start.c_str()] isDirectory:YES];
+        std::string out;
+        if ([panel runModal] == NSModalResponseOK && panel.URL) out = panel.URL.fileSystemRepresentation;
+        [[NSApp mainWindow] makeKeyWindow];  // the keyboard goes back to the editor
+        return out;
+    }
+}
 
 // ---------------------------------------------------------------- the menu bar as the title bar
 // The window keeps its title bar as far as the system is concerned (the three round buttons, the rounded corners, the

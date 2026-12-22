@@ -150,6 +150,9 @@ Wherever a `p.json` is read, a Manim script (`.py`) can be given instead; it is 
   `python3 packaging/publish.py`, which takes the last commit here, leaves out what `packaging/publish-exclude.txt`
   lists (`private/` at least) and pushes the rest as one new commit. It gets neither this history nor these commit
   messages. Never `git push public` by hand: that would send the private history.
+- Before a publish: add what changed for users to the top of `CHANGELOG.md` (a new `## x.y.z (date)` section) and
+  raise `VERSION` in `CMakeLists.txt` to match. The newest section becomes the text of the release on GitHub. (Not
+  `vcpkg.json`: changing that file makes the Windows job build its libraries again.)
 - Publish only when asked to. Before: tests pass here, and for a change in shared code the Windows build was checked
   (on the Windows machine, or with "Run workflow" on the private repository's Actions tab).
 - The GitHub workflow runs by itself only on the public repository (every push; a push to `main` also replaces the

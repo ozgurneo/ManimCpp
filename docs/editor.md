@@ -27,6 +27,9 @@ Most features have a `--screenshot` test switch, listed with each.
   Inspector lists both under "Connections". "Guide": the point / direction parameter under the mouse in the Inspector (or the one
   clicked last; `param_editor` fills `g->guide_*`) is drawn into the preview with what it is measured from (ORIGIN and the scene's
   axes, the other object, a side of the object or of the frame); `--guide owner.parameter` shows it in a screenshot. `--screenshot out.png --select id --time t` shows the overlay without clicking.
+- **Dropping files on the window** (`take_dropped`, GLFW's drop callback, every system): a folder becomes the Explorer's
+  folder; a `.py` or `.json` is opened and the Explorer shows the folder it is in. Nothing is copied. `--drop path` with
+  `--screenshot` does the same for testing.
 - **Explorer (gui.cpp, `explorer_panel`).** File > Open folder (the system dialog, `pick_folder` in `src/app/dialogs.cpp`, which keeps
   `<windows.h>` out of gui.cpp) or a folder on the command line; Ctrl+B / View > Explorer / "Hide" shows and hides the column. It lists
   folders that have a script or a project somewhere in them, `.py` files with their scene classes (`python_scenes`: every class with its

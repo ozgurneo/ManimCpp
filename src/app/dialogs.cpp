@@ -34,6 +34,7 @@ void mac_titlebar_restore(GLFWwindow* window);
 void mac_titlebar_layout(int height, int x0, int x1);
 int mac_titlebar_left(GLFWwindow* window);
 void mac_app_menu();
+std::string mac_pick_folder(const std::string& start);
 #endif
 
 // The application's own menu where the system has one outside the window (macOS: the bar at the top of the screen, with
@@ -44,7 +45,8 @@ void app_menu() {
 #endif
 }
 
-// Returns the chosen folder (UTF-8), or "" when the dialog was cancelled or there is no such dialog on this system.
+// Returns the chosen folder (UTF-8), or "" when the dialog was cancelled or there is no such dialog on this system
+// (Linux; Windows and macOS have one).
 std::string pick_folder(const std::string& start) {
     std::string out;
 #ifdef _WIN32
@@ -77,6 +79,8 @@ std::string pick_folder(const std::string& start) {
         dlg->Release();
     }
     if (SUCCEEDED(init)) CoUninitialize();
+#elif defined(__APPLE__)
+    out = mac_pick_folder(start);
 #else
     (void)start;
 #endif

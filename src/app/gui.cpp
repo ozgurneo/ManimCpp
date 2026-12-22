@@ -545,6 +545,17 @@ static void reload_api() {
 static ImU32 col(int r, int gg, int b, int a = 255) { return IM_COL32(r, gg, b, a); }
 static const ImVec4 kNativeColor{0.45f, 0.85f, 0.55f, 1}, kPythonColor{0.95f, 0.75f, 0.35f, 1};
 
+// A line of text that a click copies to the clipboard: the warnings and notes, which one wants to paste into a search or a
+// message.
+static void copyable_text(const ImVec4& color, const std::string& text, bool bullet = false) {
+    if (bullet) ImGui::Bullet();
+    ImGui::PushStyleColor(ImGuiCol_Text, color);
+    ImGui::TextUnformatted(text.c_str());
+    ImGui::PopStyleColor();
+    if (ImGui::IsItemHovered()) { ImGui::SetMouseCursor(ImGuiMouseCursor_Hand); ImGui::SetTooltip("Click to copy"); }
+    if (ImGui::IsItemClicked()) { ImGui::SetClipboardText(text.c_str()); set_status("Copied to the clipboard"); }
+}
+
 static void help_marker(const std::string& text) {
     if (text.empty()) return;
     ImGui::SameLine();
@@ -1563,7 +1574,7 @@ static void inspector_scene() {
     if (g->info.python_only_objects || g->info.python_only_animations)
         ImGui::TextColored(kPythonColor, "%d object(s) and %d animation(s) need Python Manim to render.",
                            g->info.python_only_objects, g->info.python_only_animations);
-    for (auto& w : g->info.warnings) ImGui::TextColored({1, 0.5f, 0.4f, 1}, "%s", w.c_str());
+    for (auto& w : g->info.warnings) copyable_text({1, 0.5f, 0.4f, 1}, w);
 }
 
 static void inspector_panel() {
@@ -3644,7 +3655,7 @@ static void python_window() {
 
         bool has_notes = !g->py_notes.empty() || !g->py_error.empty() || !g->py_issues.empty();
         float notes_h = has_notes ? ImGui::GetTextLineHeightWithSpacing() *
-                                        (float)std::min<size_t>(8, g->py_notes.size() + g->py_issues.size() + 2) : 0;
+                                        (float)std::min<size_t>(9, g->py_notes.size() + g->py_issues.size() + 3) : 0;
         if (g->py_refocus) { ImGui::SetKeyboardFocusHere(); g->py_refocus = false; }
         // While the list is open, Esc closes the list; without this the text box would take
         // Esc as "cancel editing" and restore the text from before it got the focus.
@@ -3676,11 +3687,21 @@ static void python_window() {
             apply = true;
         if (has_notes) {
             ImGui::BeginChild("##notes", ImVec2(-FLT_MIN, -FLT_MIN));
-            if (!g->py_error.empty()) ImGui::TextColored({1, 0.5f, 0.4f, 1}, "Cannot apply: %s", g->py_error.c_str());
-            for (auto& n : g->py_issues) ImGui::TextColored({1, 0.6f, 0.45f, 1}, "%s", n.c_str());
+            // every line is copied by a click on it, all of them by the button
+            if (ImGui::SmallButton("Copy all")) {
+                std::string all = g->py_error.empty() ? "" : "Cannot apply: " + g->py_error + "\n";
+                for (auto& n : g->py_issues) all += n + "\n";
+                for (auto& n : g->py_notes) all += n + "\n";
+                ImGui::SetClipboardText(all.c_str());
+                set_status("Copied to the clipboard");
+            }
+            ImGui::SameLine();
+            ImGui::TextDisabled("or click a line to copy it");
+            if (!g->py_error.empty()) copyable_text({1, 0.5f, 0.4f, 1}, "Cannot apply: " + g->py_error);
+            for (auto& n : g->py_issues) copyable_text({1, 0.6f, 0.45f, 1}, n);
             if (!g->py_notes.empty())
                 ImGui::TextDisabled("Lines the editor has no step for (kept as Python code steps, rendered only by Python Manim):");
-            for (auto& n : g->py_notes) ImGui::BulletText("%s", n.c_str());
+            for (auto& n : g->py_notes) copyable_text(ImGui::GetStyleColorVec4(ImGuiCol_Text), n, true);
             ImGui::EndChild();
         }
         if (apply && g->py_dirty) apply_python_code();
@@ -4330,14 +4351,37 @@ static void set_folder(const std::string& p) {
 static void choose_folder() {
     std::string p = pick_folder(g->folder);
     if (!p.empty()) { set_folder(p); return; }
-#ifndef _WIN32
-    g->show_open_folder = true;  // no system dialog here: ask for the path
+#if !defined(_WIN32) && !defined(__APPLE__)
+    g->show_open_folder = true;  // no system dialog here (Linux): ask for the path
     g->folder_input = g->folder.empty() ? fs::current_path().string() : g->folder;
 #endif
 }
 static void request_open(const std::string& path, const std::string& scene) {
     if (g->modified) { g->pending_path = path; g->pending_scene = scene; g->ask_switch = true; }
     else open_project(path, scene);
+}
+
+// Files and folders dragged from the system's file manager onto the window (GLFW's drop callback, every system). A folder
+// becomes the Explorer's folder. A script (.py) or a project (.json) is opened, and the Explorer shows the folder it is
+// in, so that it is listed there with its neighbours. Nothing is copied or moved.
+static std::vector<std::string> dropped_paths;
+static void take_dropped() {
+    if (dropped_paths.empty()) return;
+    std::vector<std::string> paths;
+    paths.swap(dropped_paths);
+    std::error_code ec;
+    std::string folder, file;
+    for (auto& p : paths) {
+        fs::path path = fs::u8path(p);
+        std::string ext = path.extension().string();
+        for (auto& ch : ext) ch = (char)std::tolower((unsigned char)ch);
+        if (fs::is_directory(path, ec)) { if (folder.empty()) folder = p; }
+        else if ((ext == ".py" || ext == ".json") && file.empty()) file = p;
+    }
+    if (file.empty() && folder.empty()) { set_status("Drop a Manim script (.py), a project (.json) or a folder"); return; }
+    if (!file.empty()) folder = fs::u8path(file).parent_path().u8string();
+    if (!folder.empty() && (folder != g->folder || !g->show_explorer)) set_folder(folder);
+    if (!file.empty()) request_open(file, "");
 }
 
 // What a file holds: the scene classes of a script, or whether a .json file is a project. Read again when the file changed.
@@ -4767,6 +4811,10 @@ int run_gui(const GuiOptions& opt) {
     GLFWwindow* win = glfwCreateWindow(opt.width, opt.height, "ManimCpp", nullptr, nullptr);
     if (!win) { fprintf(stderr, "could not create a window (OpenGL 3)\n"); glfwTerminate(); return 1; }
     startup_mark("window created");
+    glfwSetDropCallback(win, [](GLFWwindow*, int count, const char** paths) {
+        for (int i = 0; i < count; ++i) dropped_paths.emplace_back(paths[i]);
+        glfwPostEmptyEvent();
+    });
     own_titlebar = window_own_titlebar(win);  // Windows, macOS: no title bar, the menu bar takes its place
     if (own_titlebar) glfwSetWindowSize(win, opt.width, opt.height - window_titlebar_inset(win));  // the size asked for, as before
     glfwMakeContextCurrent(win);
@@ -4813,6 +4861,7 @@ int run_gui(const GuiOptions& opt) {
         if (!opt.project_path.empty() && fs::is_directory(fs::path(opt.project_path), ec)) set_folder(opt.project_path);
         else if (!opt.project_path.empty()) open_project(opt.project_path);
     }
+    if (!opt.drop.empty()) dropped_paths.push_back(opt.drop);
     startup_mark("project / folder opened");
     if (!manim_api().loaded) set_status("Manim API not loaded - use Manim > Sync");
     app.time = opt.time;
@@ -4960,6 +5009,7 @@ int run_gui(const GuiOptions& opt) {
         watch_tick();
         if (vscode_failed.exchange(0)) set_status("Could not start VS Code: is 'code' on PATH? (VS Code: \"Shell Command: Install 'code' command in PATH\")");
         shortcuts();
+        take_dropped();
         if (!app.fullscreen && !app.player) menu_bar();
         else window_titlebar_layout(0, 0, 0);
 

@@ -1,5 +1,0 @@
-# What packaging/publish.py leaves out of the public repository: one path per line, a folder or a single file,
-# relative to the top of the project. Everything else that is committed here is published.
-private/
-# A friend's script, used for testing scripts that compute. Remove this line to publish it as an example.
-examples/peak_fitting.py

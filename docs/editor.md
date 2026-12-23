@@ -42,6 +42,16 @@ Most features have a `--screenshot` test switch, listed with each.
   installs: point it at a throwaway environment).
   The choice and the folders are in `manimcpp_gui.ini` (`PythonAuto=`, `Python=`, `PythonFolder=`). `--window python-finder` with
   `--screenshot` shows it (a screenshot waits for the search).
+  Each line is one Python, not one name: every candidate is started once and says what it is (`sys.executable`,
+  `PythonChoice::exe`) and its version, and a command (`python`, `py`) or a path that turns out to be a Python already
+  listed is folded into that line (`also`, named in the tooltip). The line shows the program's file, not the command.
+  Where `python_candidates` looks: the configured command; `.venv`-like folders next to the script; the folders the
+  user added; on Windows `py`, the registry (PEP 514, `registered_pythons`: python.org's installer, the Microsoft
+  Store, the Python install manager, Anaconda), `%LOCALAPPDATA%\Python` (the install manager), `Programs\Python`,
+  `Program Files\Python3*`, `C:\Python3*`, the Store's `WindowsApps`, Miniconda / Anaconda in the user's folder,
+  `C:\Users\Public`, `ProgramData` and `%LOCALAPPDATA%`, uv's Pythons; on macOS / Linux Homebrew, python.org's
+  framework, conda in the usual folders, pyenv, uv, the system's. On every system `~/.conda/environments.txt`, conda's
+  own list of every environment it made, wherever that is.
 - **Dropping files on the window** (`take_dropped`, GLFW's drop callback, every system): a folder becomes the Explorer's
   folder; a `.py` or `.json` is opened and the Explorer shows the folder it is in. Nothing is copied. `--drop path` with
   `--screenshot` does the same for testing.

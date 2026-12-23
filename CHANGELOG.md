@@ -3,6 +3,18 @@
 What is new in each version of ManimCpp, newest first. The macOS and Windows downloads on the
 [Releases](https://github.com/ozgurneo/ManimCpp/releases/latest) page are always the newest ones.
 
+## 0.1.7 (23 December 2026)
+
+- Python finder, Windows: Miniconda / Anaconda installed for all users (`C:\Users\Public\miniconda3`) and its
+  environments were not found, nor a Python installed by the new Python install manager or the Microsoft Store, nor one
+  installed into a folder of one's own choice. The finder now reads conda's own list of every environment it made
+  (on every system) and Windows' list of installed Pythons, and looks in the install manager's, the Store's, uv's and
+  the all-users folders.
+- Python finder: each line now says which Python it is. Until now a command such as `python` or `py` was listed as
+  that word, with no version and no place, and both could be the same Python twice. Every line is one Python, with
+  its version and the file it is, and the commands that start it are in the tooltip (`py` is the Python launcher).
+  A chosen Python is remembered by its file, so it stays the same when PATH changes.
+
 ## 0.1.6 (23 December 2026)
 
 - A script that computes what it draws needs Python with the packages it imports, and a new Mac or PC has neither.

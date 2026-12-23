@@ -686,16 +686,30 @@ static void python_finder_tick(bool wait = false) {
     }
 }
 
+// The line is this Python: chosen by its file, or by one of the commands that start it (`python`, `py`).
+static bool python_finder_is(const PythonChoice& c, const std::string& chosen) {
+    if (c.path == chosen || c.exe == chosen) return true;
+    std::istringstream also(c.also);
+    for (std::string a; std::getline(also, a, ',');) {
+        while (!a.empty() && a.front() == ' ') a.erase(a.begin());
+        if (a == chosen) return true;
+    }
+    return false;
+}
+
 // 0: still looking, 1: a Python that can run the open script (or any Python, with no script open), 2: Pythons, but
 // none has what the script imports, 3: no Python at all.
 // The line of the list that runs the script: the chosen Python, or with "Choose automatically" the first that can.
 static const PythonChoice* python_finder_used() {
     if (!finder.looked) return nullptr;
     for (auto& c : finder.list) {
-        if (g->settings.python_auto ? c.starts && c.missing.empty() : c.path == g->settings.python) return &c;
+        if (g->settings.python_auto ? c.starts && c.missing.empty() : python_finder_is(c, g->settings.python)) return &c;
     }
     return nullptr;
 }
+
+// The file of a Python, for the user and for pip: the program it turned out to be, else what it was started as.
+static std::string python_file(const PythonChoice& c) { return c.exe.empty() ? c.path : c.exe; }
 
 static int python_finder_state() {
     if (!finder.looked) return 0;
@@ -715,6 +729,14 @@ static std::string python_env_name(const std::string& python) {
     if (leaf == "bin" || leaf == "Scripts") dir = dir.parent_path();
     if (dir == dir.root_path() || dir.filename().empty() || dir == "/usr" || dir == "/usr/local" || dir == "/opt/homebrew") return python;
     return dir.filename().u8string();
+}
+
+// What a bare command of the list is, for the tooltip: `py` is unknown to most.
+static std::string python_command_note(const std::string& command) {
+    if (command == "py") return "py is the Python launcher that python.org's installer and the Python install manager add: "
+                                "it starts the newest Python installed, or the one asked for (py -3.12).";
+    if (command == "python" || command == "python3") return command + " is the command of the terminal (the first Python on PATH).";
+    return "";
 }
 
 // Installing what a Python lacks, asked for from the finder. Three steps in one window: the question (what goes where,
@@ -824,7 +846,7 @@ static void python_finder_ui() {
     if (ImGui::Checkbox("Choose automatically (the first Python that has what the script needs)", &auto_box)) {
         g->settings.python_auto = auto_box;
         if (auto_box) g->settings.python = Settings().python;
-        else if (used) g->settings.python = used->path;
+        else if (used) g->settings.python = python_file(*used);
         ImGui::MarkIniSettingsDirty();
     }
     ImGui::SetItemTooltip("On: ManimCpp picks. Off, or after a click on a line: only that Python is used,\n"
@@ -840,28 +862,45 @@ static void python_finder_ui() {
         );
         for (size_t k = 0; k < finder.list.size(); ++k) {
             const PythonChoice& c = finder.list[k];
-            std::string shown = c.path;
+            // what it lacks first (it must stay in sight), its version, then where it is (the program itself, not the
+            // command that started it: `python` and `py` say nothing), a long path cut at its start
+            std::string shown = python_file(c);
             if (home && *home && shown.rfind(home, 0) == 0) shown = "~" + shown.substr(std::strlen(home));
-            // what it lacks first (it must stay in sight), then the path, a long one cut at its start
             const std::string status = !c.starts ? "does not start" : c.missing.empty() ? "ready" : "missing: " + c.missing;
             const ImVec4 colour = !c.starts ? ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled)
                                 : c.missing.empty() ? ImVec4(0.45f, 0.85f, 0.5f, 1) : ImVec4(1, 0.6f, 0.45f, 1);
-            const size_t room = 50;
+            const size_t room = 48;
             if (shown.size() > room) {
                 size_t from = shown.size() - room;
                 while (from < shown.size() && ((unsigned char)shown[from] & 0xC0) == 0x80) ++from;  // (a whole UTF-8 character)
                 shown = "..." + shown.substr(from);
             }
+            // the tooltip has everything: the file, the version, the commands that start it, the environment's name
+            std::string tip = python_file(c);
+            if (!c.version.empty()) tip += "\nPython " + c.version + ", environment \"" + python_env_name(python_file(c)) + "\"";
+            if (!c.exe.empty() && c.exe != c.path) tip += "\nStarted as: " + c.path + (c.also.empty() ? "" : ", also as: " + c.also);
+            else if (!c.also.empty()) tip += "\nAlso started as: " + c.also;
+            for (const std::string& cmd : {c.path, c.also}) {
+                std::istringstream parts(cmd);
+                for (std::string a; std::getline(parts, a, ',');) {
+                    while (!a.empty() && a.front() == ' ') a.erase(a.begin());
+                    std::string note = python_command_note(a);
+                    if (!note.empty()) tip += "\n" + note;
+                }
+            }
+            if (!c.starts) tip += "\nIt could not be started, or it is not a Python.";
             ImGui::PushID((int)k);
             if (ImGui::Selectable("##choose", &c == used, ImGuiSelectableFlags_NoAutoClosePopups)) {
-                g->settings.python = c.path;  // this one and no other
+                g->settings.python = python_file(c);  // this one and no other
                 g->settings.python_auto = false;
                 ImGui::MarkIniSettingsDirty();
             }
-            ImGui::SetItemTooltip("%s\nClick to use this one, and only this one.", c.path.c_str());
+            ImGui::SetItemTooltip("%s\nClick to use this one, and only this one.", tip.c_str());
             ImGui::SameLine(0, 0);
             ImGui::TextColored(colour, "%s", status.c_str());
             ImGui::SameLine(ImGui::GetFontSize() * 11);
+            ImGui::TextDisabled("%s", c.version.c_str());
+            ImGui::SameLine(ImGui::GetFontSize() * 15);
             ImGui::TextUnformatted(shown.c_str());
             if (&c == used) { ImGui::SameLine(); ImGui::TextColored({0.6f, 0.85f, 1, 1}, automatic ? "  in use (automatic)" : "  in use (chosen)"); }
             ImGui::PopID();
@@ -872,12 +911,12 @@ static void python_finder_ui() {
     // there to copy) and has the list looked up again. Installing from here is the second choice, and asked about first.
     if (used && used->starts && !used->missing.empty()) {
         std::string unknown;
-        const std::string packages = pip_packages(used->missing, &unknown), env = python_env_name(used->path);
+        const std::string packages = pip_packages(used->missing, &unknown), env = python_env_name(python_file(*used));
         ImGui::PushTextWrapPos(0);
         ImGui::TextUnformatted("The safest way: install the missing libraries yourself in a terminal, then press Refresh.");
         ImGui::PopTextWrapPos();
         if (!packages.empty()) {
-            const std::string command = pip_install_command(used->path, packages);
+            const std::string command = pip_install_command(python_file(*used), packages);
             if (ImGui::SmallButton("Copy##pip")) { ImGui::SetClipboardText(command.c_str()); set_status("Copied: paste it into the Terminal"); }
             ImGui::SameLine();
             ImGui::PushTextWrapPos(0);
@@ -893,7 +932,7 @@ static void python_finder_ui() {
         ImGui::SetItemTooltip("Looks at every Python again: press it after installing something.");
         ImGui::SameLine();
         if (ImGui::Button(("Or try installing into \"" + env + "\" from here...").c_str())) {
-            py_install.python = used->path;
+            py_install.python = python_file(*used);
             py_install.missing = used->missing;
             py_install.packages = packages;
             py_install.unknown = unknown;
@@ -945,9 +984,9 @@ static void python_finder_ui() {
 // The window of View > Python finder (and of a click on "Python" in the menu bar).
 static void python_finder_window() {
     if (!g->show_settings) return;
-    ImGui::SetNextWindowSize(ImVec2(ImGui::GetFontSize() * 40, 0), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSize(ImVec2(ImGui::GetFontSize() * 46, 0), ImGuiCond_FirstUseEver);
     if (ImGui::Begin("Python finder", &g->show_settings, ImGuiWindowFlags_AlwaysAutoResize)) {
-        ImGui::PushTextWrapPos(ImGui::GetFontSize() * 38);
+        ImGui::PushTextWrapPos(ImGui::GetFontSize() * 44);
         ImGui::TextDisabled("Ordinary Manim scripts need no Python. A script that computes what it draws (NumPy, SciPy ...) is run once with "
                             "one of these, which must have the packages the script imports.");
         ImGui::PopTextWrapPos();
@@ -5057,7 +5096,7 @@ static void explorer_popups() {
             g->py_problem_shown = key;
             if (blocked) ImGui::OpenPopup("This script needs Python");
         }
-        ImGui::SetNextWindowSize(ImVec2(ImGui::GetFontSize() * 38, 0), ImGuiCond_Appearing);
+        ImGui::SetNextWindowSize(ImVec2(ImGui::GetFontSize() * 46, 0), ImGuiCond_Appearing);
         if (ImGui::BeginPopupModal("This script needs Python", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
             if (blocked) python_problem_text(problem);
             ImGui::Spacing();
@@ -5710,7 +5749,7 @@ int run_gui(const GuiOptions& opt) {
             static int step = 0;
             const PythonChoice* used = python_finder_used();
             if (step == 0 && used && !used->missing.empty()) {
-                py_install.python = used->path; py_install.missing = used->missing; py_install.stage = 0; py_install.open = true;
+                py_install.python = python_file(*used); py_install.missing = used->missing; py_install.stage = 0; py_install.open = true;
                 py_install.packages = pip_packages(used->missing, &py_install.unknown);
                 py_install.typed = opt.window == "python-install-run" ? "yes" : "";
                 step = 1;

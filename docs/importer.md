@@ -81,8 +81,9 @@ from its text. For these `import_script` (`src/app/tasks.cpp`; the editor, and e
    constructor, method call and `self.play` is written down as one plain statement with its values worked out. Manim is
    not needed, only what the script imports besides it.
    Which Python: `find_python` (tasks.cpp) tries the configured command and then the usual places (Homebrew,
-   python.org, Anaconda / Miniconda, pyenv, the system's; `python_candidates`) and takes the first that imports what
-   the script imports. On macOS `/usr/bin/python3` is not started while Apple's developer tools are missing (it would
+   python.org, the Microsoft Store and the Python install manager, Anaconda / Miniconda and every environment in conda's
+   list, pyenv, uv, the system's; on Windows also every Python in the registry; `python_candidates`, listed in
+   docs/editor.md under "Python finder") and takes the first that imports what the script imports. On macOS `/usr/bin/python3` is not started while Apple's developer tools are missing (it would
    only open Apple's install window). When the run fails, the first note is `python_failed_note`'s: Python missing, a
    package missing, or an error in the script, with the commands that put it right; the editor shows that note in a
    window of its own (`python_problem`), with a field for another Python and "Try again". A failed run is not cached.

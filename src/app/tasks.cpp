@@ -10,6 +10,7 @@
 #include <cstring>
 #include <deque>
 #include <filesystem>
+#include <fstream>
 #include <map>
 #include <sstream>
 #include <set>
@@ -20,6 +21,13 @@
 #ifdef _WIN32
 #define popen _popen
 #define pclose _pclose
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>  // (the registry: the Pythons installed on this computer, PEP 514. The only Windows API in this file.)
 #endif
 
 namespace fs = std::filesystem;
@@ -231,6 +239,53 @@ std::vector<std::string> script_packages(const std::string& text, bool pip = tru
     return out;
 }
 
+#ifdef _WIN32
+// The Pythons registered on this computer (PEP 514): HKCU and HKLM, Software\Python\<company>\<tag>\InstallPath, with
+// ExecutablePath or the folder. Everything that installs a Python writes itself there: python.org's installer (also
+// into a folder of the user's choice), the Microsoft Store, the Python install manager, Anaconda. The `py` launcher
+// reads the same list.
+std::vector<std::string> registered_pythons() {
+    std::vector<std::string> out;
+    auto subkeys = [](HKEY key) {
+        std::vector<std::wstring> names;
+        wchar_t name[256];
+        for (DWORD i = 0;; ++i) {
+            DWORD n = 256;
+            if (RegEnumKeyExW(key, i, name, &n, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) break;
+            names.emplace_back(name, n);
+        }
+        return names;
+    };
+    auto value = [](HKEY key, const wchar_t* name) {
+        wchar_t buf[1024];
+        DWORD n = sizeof buf;
+        if (RegGetValueW(key, nullptr, name, RRF_RT_REG_SZ, nullptr, buf, &n) != ERROR_SUCCESS) return std::wstring();
+        return std::wstring(buf);
+    };
+    struct Root { HKEY hive; REGSAM view; };
+    for (Root root : {Root{HKEY_CURRENT_USER, 0}, Root{HKEY_LOCAL_MACHINE, KEY_WOW64_64KEY}, Root{HKEY_LOCAL_MACHINE, KEY_WOW64_32KEY}}) {
+        HKEY python;
+        if (RegOpenKeyExW(root.hive, L"Software\\Python", 0, KEY_READ | root.view, &python) != ERROR_SUCCESS) continue;
+        for (auto& company : subkeys(python)) {
+            if (company == L"PyLauncher") continue;  // (the launcher itself, not a Python)
+            HKEY ck;
+            if (RegOpenKeyExW(python, company.c_str(), 0, KEY_READ | root.view, &ck) != ERROR_SUCCESS) continue;
+            for (auto& tag : subkeys(ck)) {
+                HKEY ik;
+                if (RegOpenKeyExW(ck, (tag + L"\\InstallPath").c_str(), 0, KEY_READ | root.view, &ik) != ERROR_SUCCESS) continue;
+                std::wstring exe = value(ik, L"ExecutablePath");
+                if (exe.empty()) { std::wstring dir = value(ik, nullptr); if (!dir.empty()) exe = (fs::path(dir) / "python.exe").wstring(); }
+                if (!exe.empty()) out.push_back(fs::path(exe).u8string());
+                RegCloseKey(ik);
+            }
+            RegCloseKey(ck);
+        }
+        RegCloseKey(python);
+    }
+    return out;
+}
+#endif
+
 // Every place a Python is usually installed in, the configured one first. A program started from the Finder or the Start
 // menu does not have the terminal's PATH, and a computer often has several Pythons of which only one has the packages
 // (Homebrew's, python.org's, Anaconda's, the system's), so `python3` alone finds the wrong one or none.
@@ -268,6 +323,16 @@ std::vector<std::string> python_candidates(const std::string& configured, const 
         std::sort(found.begin(), found.end());
         for (auto& p : found) add_env(p);
     };
+    // every environment conda ever made, wherever it is (an installation for all users in C:\Users\Public, a folder of
+    // the user's choice): conda writes each one's folder into ~/.conda/environments.txt
+    auto add_conda_list = [&](const char* home) {
+        if (!home) return;
+        std::ifstream f(fs::path(home) / ".conda" / "environments.txt");
+        for (std::string line; std::getline(f, line);) {
+            while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+            if (!line.empty()) add_env(fs::u8path(line));
+        }
+    };
     // virtual environments next to the script: its folder and the three above it (a project's .venv)
     auto add_script_envs = [&] {
         fs::path dir = script.empty() ? fs::path() : fs::absolute(fs::u8path(script), ec).parent_path();
@@ -293,21 +358,36 @@ std::vector<std::string> python_candidates(const std::string& configured, const 
     add_script_envs();
     if (configured != "py") out.push_back("py");  // the launcher python.org installs
     const char* local = std::getenv("LOCALAPPDATA");
+    const char* roaming = std::getenv("APPDATA");
     const char* home = std::getenv("USERPROFILE");
-    if (local) newest_first(fs::path(local) / "Programs" / "Python", "Python3", "python.exe");
+    const char* pub = std::getenv("PUBLIC");
+    // every Python registered for this computer (PEP 514): python.org's installer, the Microsoft Store, the Python
+    // install manager (python.org's new one, `py`), Anaconda; also one installed into a folder of the user's choice
+    for (auto& p : registered_pythons()) add(p);
+    if (local) add_envs_in(fs::path(local) / "Python");  // the install manager: pythoncore-3.14-64, ...
+    if (local) newest_first(fs::path(local) / "Programs" / "Python", "Python3", "python.exe");  // python.org, for this user
+    for (const char* var : {"ProgramFiles", "ProgramFiles(x86)"})  // python.org, for all users
+        if (const char* dir = std::getenv(var)) newest_first(fs::path(dir), "Python3", "python.exe");
+    newest_first("C:/", "Python3", "python.exe");  // python.org's old default, pyenv-win's copies
+    if (local) newest_first(fs::path(local) / "Microsoft" / "WindowsApps", "PythonSoftwareFoundation.Python.", "python.exe");  // the Store
     std::vector<fs::path> conda;
     for (const char* name : {"miniconda3", "anaconda3", "miniforge3", "mambaforge"}) {
         if (home) conda.push_back(fs::path(home) / name);
+        if (pub) conda.push_back(fs::path(pub) / name);  // "install for all users" puts it into C:\Users\Public
         conda.push_back(fs::path("C:/ProgramData") / name);
+        if (local) conda.push_back(fs::path(local) / name);
     }
     for (auto& root : conda) add(root / "python.exe");
+    add_conda_list(home);
     for (auto& root : conda) add_envs_in(root / "envs");
     if (home) {
         add_envs_in(fs::path(home) / ".conda" / "envs");
         add_envs_in(fs::path(home) / ".virtualenvs");
+        add_envs_in(fs::path(home) / ".venvs");
         add_envs_in(fs::path(home) / "Envs");
         add_envs_in(fs::path(home) / ".pyenv" / "pyenv-win" / "versions");
     }
+    if (roaming) add_envs_in(fs::path(roaming) / "uv" / "python");  // uv's own Pythons
 #else
     bool use_configured = true;
 #ifdef __APPLE__
@@ -338,12 +418,14 @@ std::vector<std::string> python_candidates(const std::string& configured, const 
     if (home)
         for (const char* name : {"miniconda3", "anaconda3", "miniforge3", "mambaforge", "opt/anaconda3", "opt/miniconda3", "opt/miniforge3"})
             conda.push_back(fs::path(home) / name);
+    add_conda_list(home);
     for (auto& root : conda) add_envs_in(root / "envs");
     if (home) {
         add_envs_in(fs::path(home) / ".conda" / "envs");
         add_envs_in(fs::path(home) / ".pyenv" / "versions");
         add_envs_in(fs::path(home) / ".virtualenvs");
         add_envs_in(fs::path(home) / ".venvs");
+        add_envs_in(fs::path(home) / ".local" / "share" / "uv" / "python");  // uv's own Pythons
     }
 #ifdef __APPLE__
     if (apple_python) add("/usr/bin/python3");
@@ -444,31 +526,69 @@ std::vector<PythonChoice> list_pythons(const Settings& settings, const std::stri
     // A Python that was found ready stays ready for this run of the program (packages are not taken away meanwhile);
     // one that lacked something is asked again, since that is what the user is about to change.
     static std::mutex mu;
-    static std::set<std::string> ready;
+    static std::map<std::string, PythonChoice> ready;
     std::string wanted;
     for (auto& m : modules) wanted += " " + m;
-    // (no quotes inside: the same text goes through cmd.exe and through sh)
-    std::string ask = "import importlib.util as u,sys;print(*[m for m in sys.argv[1:] if u.find_spec(m) is None])";
+    // Each Python says what it is (sys.executable: `python` and `py` are commands, and a symlink is another name), its
+    // version, and which of the modules it lacks; one line, tab-separated, the last line it prints (a launcher may
+    // print a notice of its own first). No quotes inside: the same text goes through cmd.exe and through sh.
+    std::string ask = "import importlib.util as u,sys;print(sys.executable,sys.version.split()[0],*[m for m in sys.argv[1:] "
+                      "if u.find_spec(m) is None],sep=chr(9))";
+    // the same Python under two names is one line: the file, as the system knows it
+    std::error_code ec;
+    auto identity = [&](const std::string& exe) {
+        fs::path p = fs::weakly_canonical(fs::u8path(exe), ec);
+        std::string s = ec ? exe : p.u8string();
+#ifdef _WIN32
+        for (auto& ch : s) ch = (char)std::tolower((unsigned char)ch);
+#endif
+        return s;
+    };
     std::vector<PythonChoice> out;
+    std::map<std::string, size_t> seen;  // identity -> line
     for (auto& python : python_candidates(configured, script, settings.python_folders)) {
         PythonChoice c;
         c.path = python;
+        bool known = false;
         {
             std::lock_guard<std::mutex> l(mu);
-            if (ready.count(python + "\n" + wanted)) { c.starts = true; out.push_back(c); continue; }
+            auto it = ready.find(python + "\n" + wanted);
+            if (it != ready.end()) { c = it->second; known = true; }
         }
-        std::string cmd = shell_quote(python) + " -c " + shell_quote(ask), said;
-        for (auto& m : modules) cmd += " " + m;
-        int code = -1;
-        if (FILE* f = open_pipe(cmd + " 2>&1", "r")) {
-            char buf[1024];
-            while (std::fgets(buf, sizeof buf, f)) said += buf;
-            code = close_pipe(f);
+        if (!known) {
+            std::string cmd = shell_quote(python) + " -c " + shell_quote(ask), said;
+            for (auto& m : modules) cmd += " " + m;
+            int code = -1;
+            if (FILE* f = open_pipe(cmd + " 2>&1", "r")) {
+                char buf[1024];
+                while (std::fgets(buf, sizeof buf, f)) said += buf;
+                code = close_pipe(f);
+            }
+            while (!said.empty() && (said.back() == '\n' || said.back() == '\r' || said.back() == ' ')) said.pop_back();
+            c.starts = code == 0;
+            if (c.starts) {
+                std::string line = said.substr(said.find_last_of('\n') == std::string::npos ? 0 : said.find_last_of('\n') + 1);
+                std::vector<std::string> fields;
+                for (size_t a = 0, b; a <= line.size(); a = b + 1) {
+                    b = line.find('\t', a);
+                    if (b == std::string::npos) b = line.size();
+                    fields.push_back(line.substr(a, b - a));
+                }
+                if (fields.size() >= 2) { c.exe = fields[0]; c.version = fields[1]; }
+                for (size_t i = 2; i < fields.size(); ++i) if (!fields[i].empty()) c.missing += (c.missing.empty() ? "" : " ") + fields[i];
+            }
+            if (c.starts && c.missing.empty()) { std::lock_guard<std::mutex> l(mu); ready[python + "\n" + wanted] = c; }
         }
-        while (!said.empty() && (said.back() == '\n' || said.back() == '\r' || said.back() == ' ')) said.pop_back();
-        c.starts = code == 0;
-        if (c.starts) c.missing = said;
-        if (c.starts && c.missing.empty()) { std::lock_guard<std::mutex> l(mu); ready.insert(python + "\n" + wanted); }
+        if (!c.exe.empty()) {
+            auto it = seen.find(identity(c.exe));
+            if (it != seen.end()) {  // the same Python again, under another name: noted on its line
+                PythonChoice& first = out[it->second];
+                if (python != first.path && identity(python) != it->first && first.also.find(python) == std::string::npos)
+                    first.also += (first.also.empty() ? "" : ", ") + python;
+                continue;
+            }
+            seen[identity(c.exe)] = out.size();
+        }
         out.push_back(c);
     }
     return out;

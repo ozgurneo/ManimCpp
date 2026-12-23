@@ -120,11 +120,16 @@ struct PythonProblem { std::string what, command, detail; };
 bool python_problem(const std::vector<std::string>& notes, PythonProblem* out = nullptr);
 
 // Every Python found on this computer, for choosing one: the configured command, the usual installations (Homebrew,
-// python.org, Anaconda / Miniconda, pyenv, the system's), conda's and pyenv's environments, and virtual environments in
-// the usual folders and next to `script` (.venv, venv, env in its folder and the three above it). `starts`: it runs;
+// python.org, the Microsoft Store and the Python install manager, Anaconda / Miniconda, pyenv, uv, the system's), every
+// environment conda made (its list, ~/.conda/environments.txt), pyenv's versions, and virtual environments in the usual
+// folders and next to `script` (.venv, venv, env in its folder and the three above it). On Windows also every Python
+// registered for the system (PEP 514: python.org's installer, the Store, the install manager and the `py` launcher).
+// `path`: the command or file it is started as; `exe`: the program it turns out to be (sys.executable; a command such as
+// `python` or `py` is resolved to it) and `version`, both empty when it does not start; `also`: the other commands and
+// paths of the search that start the same Python ("py", a symlink), so each Python is listed once. `starts`: it runs;
 // `missing`: the modules the script imports that it does not have (empty: it can run the script).
 // Starts each of them once, so it takes a moment: call it on a thread.
-struct PythonChoice { std::string path, missing; bool starts = false; };
+struct PythonChoice { std::string path, exe, version, also, missing; bool starts = false; };
 std::vector<PythonChoice> list_pythons(const Settings& settings, const std::string& script);
 // For installing what a Python lacks. A module is not always called what its package is called (cv2 is in
 // opencv-python), so only modules from a list of well-known packages are translated:

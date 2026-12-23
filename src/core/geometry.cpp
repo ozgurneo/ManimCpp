@@ -1389,9 +1389,12 @@ MobPtr ImageMobject(const std::string& file_name, double scale_to_resolution, bo
                     for (int ch = 0; ch < 3; ++ch) px[ch] = (unsigned char)(px[3] - px[ch]);
                 }
         data = im;
+        // (by size, not by count: a scene made of a hundred computed pictures reads each of them once, not at every frame)
+        static size_t bytes = 0;
         std::lock_guard<std::mutex> lock(mu);
-        if (cache.size() >= 32) cache.clear();
+        if (bytes + data->pixels.size() > ((size_t)1 << 30)) { cache.clear(); bytes = 0; }
         cache[key] = data;
+        bytes += data->pixels.size();
     }
     return ImageMobjectFromData(data, scale_to_resolution);
 }

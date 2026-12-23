@@ -78,6 +78,11 @@ How the engine works and what it does to match Manim. Read the part you touch be
   animations replay every frame up to the current one from the state at the start of the animation.
 - **Images.** `VMobject::image` (`ImageData`, premultiplied BGRA) makes a mobject a picture: `points[0..2]` are its upper left,
   upper right and lower left corner, `fill_opacity` its opacity. Only PNG is read (Cairo); there is no JPEG decoder in the build.
+  `draw_image` follows `Camera.display_image_mobject`: an upright picture goes to its corners rounded down to whole pixels (as
+  `points_to_pixel_coords` truncates), so pictures side by side meet without a seam; edges are clamped (`CAIRO_EXTEND_PAD`), as
+  PIL's resize does. A turned or sheared one (3D) is drawn through its exact corners. `ImageMobject(array)` in a script that
+  computes is saved by `tools/flatten_manim.py` as `manimcpp_import/<script name>/images/array_<hash>.png` next to the script (`import_folder`) (its pixels as text would be megabytes); the
+  engine keeps up to 1 GB of decoded pictures in memory.
 - **Moving and zoomed cameras.** There is no scene-class flag: an object of type `CameraFrame` (`self.camera.frame`; the importer names
   it `frame`) makes the project a `MovingCameraScene`, `ZoomedCameraFrame` / `ZoomedDisplay` (`self.zoomed_camera.frame`,
   `self.zoomed_display`; their parameters are the arguments of `ZoomedScene.__init__`) a `ZoomedScene`. They are exported as

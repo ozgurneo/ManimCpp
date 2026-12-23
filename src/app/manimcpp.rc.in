@@ -1,0 +1,30 @@
+// The Windows resources of manimcpp.exe: the icon (Explorer, the taskbar and the window's title bar; GLFW takes the one
+// named GLFW_ICON) and the version shown in the file's Properties. CMake fills in the version and copies the icon
+// (packaging/windows/icon.ico, made from packaging/macos/icon/icon.png) next to the generated file.
+#include <windows.h>
+
+GLFW_ICON ICON "manimcpp.ico"
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION    @PROJECT_VERSION_MAJOR@,@PROJECT_VERSION_MINOR@,@PROJECT_VERSION_PATCH@,0
+PRODUCTVERSION @PROJECT_VERSION_MAJOR@,@PROJECT_VERSION_MINOR@,@PROJECT_VERSION_PATCH@,0
+FILEOS         VOS_NT_WINDOWS32
+FILETYPE       VFT_APP
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "FileDescription", "ManimCpp"
+            VALUE "FileVersion", "@PROJECT_VERSION@"
+            VALUE "InternalName", "manimcpp"
+            VALUE "OriginalFilename", "manimcpp.exe"
+            VALUE "ProductName", "ManimCpp"
+            VALUE "ProductVersion", "@PROJECT_VERSION@"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END

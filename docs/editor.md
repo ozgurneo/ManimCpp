@@ -57,15 +57,24 @@ Most features have a `--screenshot` test switch, listed with each.
   `--screenshot` does the same for testing.
 - **Explorer (gui.cpp, `explorer_panel`).** File > Open folder (the system dialog, `pick_folder` in `src/app/dialogs.cpp`, which keeps
   `<windows.h>` out of gui.cpp) or a folder on the command line; Ctrl+B / View > Explorer / "Hide" shows and hides the column. It lists
-  folders that have a script or a project somewhere in them, `.py` files with their scene classes (`python_scenes`: every class with its
-  own `construct`) and `.json` projects. A click opens one (`open_project(path, scene)`; `select_python_scene` renames the `construct`
+  every folder and file (`list_dir`; hidden ones and `__pycache__` left out): `.py` files with their scene classes (`python_scenes`:
+  every class with its own `construct`), `.json` projects, and in grey with its size every other file (`explorer_file`: the data a
+  script loads, images, helper scripts), which a double click opens with the system's program (`open_with_system` in dialogs.cpp;
+  never a program or a script) and whose right-click menu has "Show in folder" (`show_in_folder`), "Open in VS Code" and "Copy
+  path". A click on a scene opens it (`open_project(path, scene)`; `select_python_scene` renames the `construct`
   of the other classes, so the importer reads the chosen one), after asking about unsaved changes. A script with several scenes saves to
   `<script>.<Scene>.json`. The folder and the visibility are kept in `manimcpp_gui.ini` (a settings handler; not read for `--screenshot`).
 - **Importing (gui.cpp, `import_start` / `import_tick`).** A script is read on a thread (`import_script`: with Python once
   when it computes, which takes seconds), for Open and for the reload of Follow file alike. Meanwhile the window goes on
   drawing the project it has; the status says "Importing <file> ..." and, after a quarter of a second, a box in the middle
-  of the window says so too. One import at a time: what is asked for meanwhile is read next, the last request wins. A
-  screenshot reads at once (`import_sync`), `--screenshot out.png script.py --window importing` shows the box, `--window imported` the project once the thread has read it,
+  of the window says so too, with what it is doing, the line of the script it has reached and a bar with the percentage
+  (`ImportJob::progress`). `import_script` weighs the parts: reading the script 0-15 %, the Python run 15-85 %, reading what
+  Python wrote 85-100 %. The C++ importer reports the furthest line it has run (`ImportProgress` in project.h, a hook in
+  `Importer::run`); `tools/flatten_manim.py` traces only the script's own lines while the scenes run (`Progress`,
+  `sys.settrace`) and prints `progress: <fraction> <text>` lines, which `import_script` takes out of the log as they come
+  (a script with several scenes counts each scene as an equal part). The furthest line is the measure because a scene's
+  parts are mostly written in the order they play. One import at a time: what is asked for meanwhile is read next, the last request wins. A
+  screenshot reads at once (`import_sync`), `--screenshot out.png script.py --window importing` shows the box (once it is past 20 %), `--window imported` the project once the thread has read it,
   `--window apply` the script put into the code window as text and applied. "Apply to timeline" in the code window takes the same
   way when the text leaves Python code behind: the text goes into a file of its own in the temporary folder and is imported from
   there (`ImportJob::apply`); the folder of the script the project came from is where its own imports are looked for.
@@ -73,6 +82,16 @@ Most features have a `--screenshot` test switch, listed with each.
   twice a second), the typo check of a long text waits until the typing pauses, a note is shown up to its first line break or
   300 characters, and the window is kept inside the program's window and under nine tenths of its size (a double click on an
   ImGui window's edge makes it as large as its content).
+- **Fresh start (gui.cpp, `fresh_start`; the menu bar when a script is open, File menu, Ctrl+Shift+R).** `clear_import_caches`
+  (tasks.cpp) forgets the last Python run (`g_flat`) and deletes `flatten_answers` and `images` of `import_folder` (`manimcpp_import/<script name>` next to the script; and of `media/`, where they were before), then the file is
+  read again (`reload_source`). Ctrl+R reads it again with them. The LaTeX cache (`media/Tex`) stays: a formula's file is
+  named by its own text.
+- **Calls in a row (gui.cpp, `timeline_panel`).** Two or more `call` steps next to one another (what a script does to its
+  objects between two animations, often dozens) are drawn as one narrow block, "12 calls", whose button lays them out to
+  its right ("Show") and folds them again ("Hide"); its tooltip lists them. A folded call takes no room (width 0, at the
+  end of its block: `x_to_time` steps over it). The open runs are kept by their first step (`open_runs`); a call selected
+  elsewhere (the object list) opens its run, and a folded run that holds the selection has a yellow outline.
+  `--screenshot out.png p.json --select 10:0` selects step 10 and so opens the run it is in.
 - **Follow file (gui.cpp, `watch_tick` / `reload_source` / `locked`).** The file the project was opened from (`g->source_path`) is
   looked at (`last_write_time`) when Windows reports a write in its folder (`watch_folder` in dialogs.cpp: a thread on
   `FindFirstChangeNotification` that wakes the main loop; once a second besides), elsewhere ten times a second; a change counts
@@ -123,6 +142,17 @@ Most features have a `--screenshot` test switch, listed with each.
   (`cache_first_frame`: whatever mentions it in parameters or method calls, and the members of a group; every frame when one
   of them is added at the start or is a camera frame; `MANIMCPP_CACHE_DEBUG=1` prints the decision); a render that was running starts again 0.4 s after the last edit. The timeline draws the
   state under the ruler (green rendered, red not). `--render-cache on|play|edit|move` with `--screenshot` (and `--select id` for `move`) tests it.
+  A fast render plays the timeline from the start also after an edit late in it (`evaluate` cannot start in the middle):
+  the frames kept from before the edit are passed without layer plan, boxes or a copy of the scene (`cache_fast_player`,
+  `put`), and the knob shows the percentage of this pass (`cache_pass_progress`, `PlayJob::reached`: the frames behind the
+  player that are there), so it starts at 0 and climbs quickly through the kept part instead of standing at the kept share.
+  A click on Render when every frame is there starts nothing and says so (with Fresh start for a script changed on disk).
+  `--render-cache fast-edit` renders, edits the step at 80 % and prints the percentage while it renders again;
+  `MANIMCPP_LOOP_DEBUG=1` prints the parts of a pass of the window's loop that took longer than 0.3 s.
+- Keep rendered (checkbox before `|<`, `PlayCache::keep`, saved as `Keep=` in the ini): the render starts by itself when
+  frames are missing and no player runs, and again 0.4 s after an edit (`cache_sync` sets `restart_at` also when the render
+  was not running) or 1 s after it was stopped. `--render-cache keep-edit` makes the same edit without starting the render
+  by hand and prints the percentage.
 - `export_video` (`src/app/tasks.cpp`): frames are rendered on all CPU cores (`Settings::threads`,
   0 = all) and written to ffmpeg in order. `Settings::encoder = "auto"` probes ffmpeg for a working
   hardware H.264 encoder (`h264_nvenc`, `h264_qsv`, `h264_amf`, `h264_videotoolbox`) and uses

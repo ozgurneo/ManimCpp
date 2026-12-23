@@ -162,6 +162,14 @@ int bracket_balance(const std::string& s) {
 // with the line number and the closest known name, compiler style.
 struct Diagnostics { std::vector<std::string>* out = nullptr; int line = 0; };
 thread_local Diagnostics t_diag;
+// ImportProgress (project.h): the furthest line run so far, of how many
+thread_local std::function<void(int, int)> t_progress;
+thread_local int t_progress_lines = 0, t_progress_furthest = 0;
+static void progress_at(int line) {
+    if (!t_progress || line <= t_progress_furthest) return;
+    t_progress_furthest = line;
+    t_progress(line, t_progress_lines);
+}
 
 void issue(const std::string& msg) {
     if (!t_diag.out) return;
@@ -464,7 +472,11 @@ private:
             if (prefix.find_first_of("fF") != std::string::npos) {
                 size_t end = skip_string(s_, i_ + n - 1);
                 std::string filled = fill_fstring(prefix, s_.substr(i_ + n - 1, end - (i_ + n - 1)), [](const std::string& e) { return e; });
-                if (filled.empty() || (filled[0] != '"' && filled[0] != '\'' && filled[0] != 'r')) return fail();  // a value is missing
+                // a value is missing: fill_fstring gave the f-string back (f"...", rf"...") or a sum of pieces. Only a
+                // plain string ("..." or r"...") is done; rf"..." also starts with r, and parsing it again would
+                // fill it again, without end (a stack overflow)
+                const size_t q = !filled.empty() && filled[0] == 'r' ? 1 : 0;
+                if (filled.size() <= q || (filled[q] != '"' && filled[q] != '\'')) return fail();
                 one = Expr(filled).parse();
                 i_ = end;
             } else {
@@ -4111,6 +4123,7 @@ struct Importer {
             };
             size_t j = block_end(i);
             t_diag.line = L[i].no;
+            progress_at(L[i].no);
             const std::string& line = L[i].line;
             if (j == i + 1) { run_statement(L[i]); i = j; continue; }
             bool done = false;
@@ -4940,8 +4953,13 @@ static std::string join_triple_quoted(const std::string& code) {
     return out;
 }
 
+ImportProgress::ImportProgress(std::function<void(int, int)> f) : prev(std::move(t_progress)) { t_progress = std::move(f); }
+ImportProgress::~ImportProgress() { t_progress = std::move(prev); }
+
 bool Project::from_python(const std::string& source, Project& out, std::vector<std::string>* notes, std::string* err,
                           std::vector<std::string>* issues) {
+    t_progress_lines = (int)std::count(source.begin(), source.end(), '\n') + 1;
+    t_progress_furthest = 0;
     Importer im;
     im.notes = notes;
     t_templates.clear();

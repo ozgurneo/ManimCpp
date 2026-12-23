@@ -15,13 +15,18 @@ as the expression it was written as and ends up in the flattened text, where Man
 What cannot be flattened is reported on stderr as `note: ...`; the statement is left out.
 """
 import argparse
+import ast
+import hashlib
 import inspect
 import json
 import math
 import os
 import re
+import struct
 import sys
+import textwrap
 import types
+import zlib
 from pathlib import Path
 
 import numpy as np
@@ -50,6 +55,69 @@ def note(text):
     if text not in NOTES:
         NOTES.append(text)
         print("note: " + text, file=sys.stderr)
+
+
+# ------------------------------------------------------------------------------------------------ pictures
+# ImageMobject(array): a picture the script computed (a NumPy array of pixels). Written into the text it would be a list
+# of every pixel, megabytes per picture, which the engine then reads for minutes; so it is saved as a PNG file and the
+# picture is made from that file. Small arrays (an icon, a test pattern) stay as written.
+IMAGES = {"dir": Path("media/images")}  # (main sets it from --images)
+SMALL_IMAGE = 4096                      # pixels: up to this many, the array stays in the text
+
+
+def write_png(path, rgba):
+    """An RGBA picture (height x width x 4, uint8) as a PNG file, with nothing but zlib (Pillow is not needed)."""
+    h, w = rgba.shape[:2]
+    rows = np.concatenate([np.zeros((h, 1), np.uint8), rgba.reshape(h, w * 4)], axis=1)  # filter byte 0 before each row
+
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+
+    data = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0)) +
+            chunk(b"IDAT", zlib.compress(rows.tobytes(), 6)) + chunk(b"IEND", b""))
+    tmp = path.with_name(path.name + ".part")
+    tmp.write_bytes(data)
+    os.replace(tmp, path)  # (whole or not at all: another import may read it meanwhile)
+
+
+def image_file(value):
+    """The PNG file of a computed picture, or None when it stays in the text (small, or not an array of pixels). A file
+    name that exists becomes its whole path with `/`: `str(Path(__file__).with_name("assets") / "a.png")` is relative
+    and has backslashes on Windows, and the project is not always kept next to the script."""
+    if isinstance(value, (str, os.PathLike)):
+        try:
+            f = Path(value)
+            return f.resolve().as_posix() if f.is_file() else None
+        except (OSError, ValueError):
+            return None
+    if not isinstance(value, (np.ndarray, list, tuple)):
+        return None
+    try:
+        a = np.asarray(value)
+    except ValueError:
+        return None
+    if a.ndim not in (2, 3) or a.shape[0] * a.shape[1] <= SMALL_IMAGE or a.dtype.kind not in "biuf":
+        return None
+    # utils/images.py change_to_rgba_array: grey and one channel become three, three get an opaque alpha. Numbers are
+    # bytes (as the engine reads a pixel list: rounded, modulo 256)
+    if a.ndim == 2:
+        a = a[:, :, None]
+    if a.shape[2] == 1:
+        a = np.repeat(a, 3, axis=2)
+    if a.shape[2] == 3:
+        a = np.concatenate([a, np.full(a.shape[:2] + (1,), 255, dtype=a.dtype)], axis=2)
+    if a.shape[2] != 4:
+        return None
+    if a.dtype != np.uint8:  # (bytes already, as a picture read with PIL is: nothing to convert)
+        a = (np.rint(a).astype(np.int64) & 255).astype(np.uint8) if a.dtype.kind == "f" else (a.astype(np.int64) & 255).astype(np.uint8)
+    a = np.ascontiguousarray(a)
+    name = "array_" + hashlib.sha1(struct.pack("<II", a.shape[0], a.shape[1]) + a.tobytes()).hexdigest()[:20] + ".png"
+    folder = IMAGES["dir"]
+    folder.mkdir(parents=True, exist_ok=True)
+    path = (folder / name).resolve()
+    if not path.exists():  # (the same picture is the same file: made once)
+        write_png(path, a)
+    return path.as_posix()
 
 
 # ------------------------------------------------------------------------------------------------ writing values
@@ -137,11 +205,57 @@ def function_text(f):
                 break
         body = " ".join(body.split())
         return substitute_closure(f, body)
-    lines = [l for l in src.splitlines() if l.strip() and not l.strip().startswith(("#", '"""', "'''"))]
-    if len(lines) == 2 and lines[1].strip().startswith("return "):
-        params = ", ".join(inspect.signature(f).parameters)
-        return substitute_closure(f, f"lambda {params}: {lines[1].strip()[7:]}")
-    raise TypeError(f"the function {f.__name__} has more than one statement")
+    body = statements_as_lambda(f, src)
+    if body is None:
+        raise TypeError(f"the function {f.__name__} has statements that cannot be one expression (if, for, ...)")
+    return substitute_closure(f, body)
+
+
+def statements_as_lambda(f, src):
+    """A `def` made of plain statements as one lambda: local names (`width = ...`) are written into the places that use
+    them, the calls (`m.stretch_to_fit_width(width)`) become a tuple, a last `return x` is the value. None when the body
+    has anything else (if, for, a name assigned twice)."""
+    try:
+        tree = ast.parse(textwrap.dedent(src))
+    except SyntaxError:
+        return None
+    fn = next((n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))), None)
+    if fn is None:
+        return None
+    stmts = list(fn.body)
+    if stmts and isinstance(stmts[0], ast.Expr) and isinstance(stmts[0].value, ast.Constant) \
+            and isinstance(stmts[0].value.value, str):
+        stmts = stmts[1:]  # the docstring
+    local, calls, result = {}, [], None
+
+    class Inline(ast.NodeTransformer):
+        def visit_Name(self, node):
+            if isinstance(node.ctx, ast.Load) and node.id in local:
+                return local[node.id]
+            return node
+
+    for i, st in enumerate(stmts):
+        if isinstance(st, ast.Assign) and len(st.targets) == 1 and isinstance(st.targets[0], ast.Name) \
+                and st.targets[0].id not in local:
+            local[st.targets[0].id] = Inline().visit(st.value)
+        elif isinstance(st, ast.Expr) and isinstance(st.value, ast.Call):
+            calls.append(Inline().visit(st.value))
+        elif isinstance(st, ast.Return) and i == len(stmts) - 1:
+            result = Inline().visit(st.value) if st.value is not None else None
+        elif isinstance(st, ast.Pass):
+            pass
+        else:
+            return None
+    params = ", ".join(inspect.signature(f).parameters)
+    if result is not None and calls:
+        return None  # calls and a value: not one expression Manim's callers would use
+    if result is not None:
+        return f"lambda {params}: {ast.unparse(result)}"
+    if not calls:
+        return f"lambda {params}: None"
+    if len(calls) == 1:
+        return f"lambda {params}: {ast.unparse(calls[0])}"
+    return f"lambda {params}: (" + ", ".join(ast.unparse(c) for c in calls) + ")"
 
 
 def substitute_closure(f, body):
@@ -280,15 +394,71 @@ class Engine:
     def run(self, lines, *args):
         import subprocess
         import tempfile
+        text = script_text(lines, *self.head)
+        # The answer depends only on this text, the question and the program (evaluation is stateless), so it is kept on
+        # disk (flatten_answers, next to the images folder: manimcpp_import next to the script): after a small change to the script the questions before
+        # the change are answered from there, the ones after it are asked again. The files the text names (pictures,
+        # SVGs) count with their size and date: a picture made again with other pixels has another size.
+        key = self.answer_key(text, args)
+        known = self.recall(key)
+        if known is not None:
+            return known
         with tempfile.TemporaryDirectory() as d:
             p = Path(d) / "so_far.py"
-            p.write_text(script_text(lines, *self.head), encoding="utf-8")
+            p.write_text(text, encoding="utf-8")
             env = dict(os.environ, MANIMCPP_NO_PYTHON="1")
             r = subprocess.run([self.exe, args[0], str(p), *args[1:]], capture_output=True, text=True, encoding="utf-8", errors="replace", env=env)
         out = r.stdout.strip().splitlines()
         if r.returncode != 0 or not out:
             raise NeedsEngine(f"{args[-1]}  (ManimCpp: {' '.join((r.stderr or r.stdout).split())[:300]})")
-        return json.loads(out[-1])
+        answer = json.loads(out[-1])
+        self.remember(key, out[-1])
+        return answer
+
+    def answer_key(self, text, args):
+        h = hashlib.sha1()
+        try:
+            st = os.stat(self.exe)
+            h.update(f"{self.exe}|{st.st_size}|{st.st_mtime_ns}".encode("utf-8"))
+        except OSError:
+            return None
+        h.update(repr(args).encode("utf-8"))
+        h.update(text.encode("utf-8"))
+        for name in sorted(set(re.findall(r'"([^"\n]{1,400}\.\w{2,5})"', text))):
+            try:
+                st = os.stat(name)
+                h.update(f"|{name}|{st.st_size}|{st.st_mtime_ns}".encode("utf-8"))
+            except (OSError, ValueError):
+                pass
+        return h.hexdigest()
+
+    def answers_dir(self):
+        return IMAGES["dir"].parent / "flatten_answers"
+
+    def recall(self, key):
+        if key is None:
+            return None
+        try:
+            return json.loads((self.answers_dir() / (key + ".json")).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+
+    def remember(self, key, line):
+        if key is None:
+            return
+        try:
+            folder = self.answers_dir()
+            folder.mkdir(parents=True, exist_ok=True)
+            part = folder / (key + ".part")
+            part.write_text(line, encoding="utf-8")
+            os.replace(part, folder / (key + ".json"))
+            if not getattr(self, "_pruned", False):  # (once a run: the oldest go when there are many)
+                self._pruned = True
+                files = sorted(folder.glob("*.json"), key=lambda f: f.stat().st_mtime)
+                for f in files[:max(0, len(files) - 20000)]:
+                    f.unlink()
+        except OSError:
+            pass
 
     def ask(self, expr, what):
         if OUT.depth > 0 or SCOPE.symbolic or not self.exe:
@@ -372,6 +542,9 @@ MAKERS = {"copy", "plot", "plot_line_graph", "plot_parametric_curve", "plot_impl
           "plot_antiderivative_graph", "plot_polar_graph", "plot_surface", "plot_vector_field", "generate_target"}
 NUMBER_ATTRS = {"width", "height", "depth", "length", "font_size", "radius", "stroke_width", "fill_opacity", "stroke_opacity",
                 "t_min", "t_max", "x_min", "x_max", "y_min", "y_max"}
+# what setting means something to Manim on any mobject (besides NUMBER_ATTRS and the parameters of its class)
+MOB_ATTRS = {"color", "fill_color", "stroke_color", "z_index", "points", "name", "dim", "background_stroke_color",
+             "background_stroke_width", "background_stroke_opacity", "sheen_factor", "sheen_direction", "joint_type", "cap_style"}
 POINT_METHOD = re.compile(r"get_(center|start|end|top|bottom|left|right|corner|edge_center|critical_point|boundary_point|"
                           r"center_of_mass|midpoint|vertices|anchors|points|all_points|start_and_end|x|y|z|coord|"
                           r"width|height|depth|angle|length|unit_vector|vector|value|arc_center|radius|color|fill_color|"
@@ -403,6 +576,12 @@ class Mob:
         d["_kwargs"] = dict(kwargs)
         d["_updaters"] = []
         cls = self._manim_name()
+        if cls == "ImageMobject":  # a computed picture: from a PNG file (see image_file)
+            if args and image_file(args[0]):
+                args = (image_file(args[0]),) + tuple(args[1:])
+            elif image_file(kwargs.get("filename_or_array")):
+                kwargs = dict(kwargs, filename_or_array=image_file(kwargs["filename_or_array"]))
+                d["_kwargs"] = dict(kwargs)
         params = [p["name"] for p in API["mobjects"].get(cls, {}).get("params", []) if not p.get("variadic")]
         for p, a in zip(params, args):
             d["_kwargs"].setdefault(p, a)
@@ -455,7 +634,7 @@ class Mob:
             raise AttributeError(name)
         d = self.__dict__
         if name == "animate":
-            return AnimBuilder(f"{d['_text']}.animate")
+            return AnimBuilder(f"{d['_text']}.animate", self)
         if name in ("submobjects", "submobjects_list") and d["_members"]:
             return list(d["_members"])
         if name in d["_kwargs"] and not isinstance(d["_kwargs"][name], Mob) and name not in NUMBER_ATTRS:
@@ -472,6 +651,8 @@ class Mob:
             self.__dict__[name] = value
             if isinstance(value, Mob) or callable(value):
                 return  # (a script's own bookkeeping: `self.rect = rect`)
+            if type(self).__module__ == "__flatten__" and name not in MOB_ATTRS and name not in NUMBER_ATTRS:
+                return  # (a class of the script, `class Plot(VGroup)`, keeping its own data: `self.xr = (0, 10)`)
             line = f"{self.__dict__['_text']}.{name} = {text_of(value)}"
             (SCOPE.recording if SCOPE.recording is not None else OUT.lines).append(line)
         else:
@@ -599,8 +780,19 @@ class Anim:
         return "Animation"
 
     def __init__(self, *args, **kwargs):
+        if self._manim_name() == "UpdateFromAlphaFunc":  # a function the engine cannot run: a table (bake_alpha)
+            fa = 1 if len(args) > 1 else None
+            f = args[1] if fa else kwargs.get("update_function")
+            mob = args[0] if args else kwargs.get("mobject")
+            baked_f = bake_alpha(mob, f, kwargs.get("run_time", 1.0)) if isinstance(mob, Mob) and callable(f) else None
+            if baked_f is not None:
+                if fa:
+                    args = (args[0], baked_f) + tuple(args[2:])
+                else:
+                    kwargs = dict(kwargs, update_function=baked_f)
         self._text = f"{self._manim_name()}({args_text(args, kwargs)})"
         self._args = args
+        self._kwargs = kwargs
 
     def __getattr__(self, name):
         if name.startswith("_"):
@@ -624,9 +816,10 @@ def anim_class(name):
 class AnimBuilder:
     """`m.animate.shift(UP).scale(2)`"""
 
-    def __init__(self, text):
+    def __init__(self, text, owner=None):
         self._text = text
         self._targets = []
+        self._owner = owner  # the mobject (for the scene's list of what is on screen)
 
     def __call__(self, **kwargs):
         self._text += f"({args_text((), kwargs)})"
@@ -714,6 +907,62 @@ NUMERIC = []  # (mobject, function, line of the placeholder): updaters that must
 BAKED = {}    # id -> {"keys": [...], "rows": [...]}: what those updaters do, for every value of their tracker
 
 
+def bake_alpha(mob, f, run_time):
+    """An UpdateFromAlphaFunc whose function the engine cannot run is run here instead, for alpha at every frame (60 a
+    second), and kept as a table: `lambda m, a: (baked(id, a))`, a row of statements per alpha. Two cases:
+    - a flip-book of pictures, `lambda m, a: m.show(a * 59)` where the script's own class swaps `pixel_array`: each
+      picture becomes a PNG (image_file) and its row puts it in place, `mob.become(ImageMobject(...), stretch=True,
+      match_center=True)` (the size and place the object has), besides what else the function did;
+    - a function that is not one plain lambda, such as one that calls another function of the script
+      (`lambda m, a: set_lam(m, 1 - a)` with `def set_lam(group, lam): group.become(cache[i])`): its row is what it did,
+      `mob.become(vgroup_57)`.
+    None when neither applies: the function is written as it is."""
+    try:
+        image = mob._manim_name() == "ImageMobject"
+        try:
+            plain = "(lambda" not in function_text(f)  # (another function of the script, written in place: not readable)
+        except TypeError:
+            plain = False
+        if not image and plain:
+            return None
+        before = mob.__dict__.get("pixel_array")
+        count = max(2, min(int(round(float(run_time) * 60)) + 1, 2000))
+        ref = mob.__dict__["_text"]
+        me = re.compile(r"(?<![\w.])" + re.escape(ref) + r"(?![\w])")
+        keys, rows, files, changed = [], [], {}, False
+        for k in range(count):
+            alpha = k / (count - 1)
+            calls = []
+            saved = (SCOPE.recording, SCOPE.symbolic, OUT.depth)
+            SCOPE.recording, SCOPE.symbolic = calls, False
+            OUT.depth += 1
+            try:
+                f(mob, alpha)
+            finally:
+                SCOPE.recording, SCOPE.symbolic, OUT.depth = saved
+            items = [me.sub("mob", c) for c in calls if "(" in c]
+            pixels = mob.__dict__.get("pixel_array")
+            if image and isinstance(pixels, np.ndarray) and (pixels is not before or changed):
+                changed = True
+                if id(pixels) not in files:  # (the script keeps the arrays it read: the same one is not written twice)
+                    files[id(pixels)] = (pixels, image_file(pixels))
+                path = files[id(pixels)][1]
+                if path is None:
+                    return None
+                items.append(f"mob.become(ImageMobject({json.dumps(path)}), stretch=True, match_center=True)")
+            keys.append(alpha)
+            rows.append("(" + ", ".join(items) + ")" if items else "None")
+        if image and not changed and plain:
+            return None
+        h = hashlib.sha1(("\n".join(rows) + repr(keys)).encode("utf-8")).hexdigest()[:20]
+        BAKED[h] = {"keys": keys, "rows": rows}
+        return Named(f"lambda m, a: (baked('{h}', a))")  # (in brackets: the engine reads it as statements)
+    except Exception as e:
+        note(f"what the update function of {mob.__dict__.get('_text')} does as the animation runs could not be worked "
+             f"out beforehand ({type(e).__name__}: {str(e)[:160]})")
+        return None
+
+
 def bake():
     """The updaters that compute (`mob.set_points_as_corners(ax.c2p(model(tracker.get_value())))`) are run here for every
     value their ValueTracker has at a frame, and what they did is kept as text per value: a table ManimCpp looks up."""
@@ -783,9 +1032,71 @@ class SceneBase:
         self.__dict__["renderer"] = self.camera
         self.__dict__["time"] = 0.0
 
+    # self.mobjects as Manim keeps it (scene.py): what is on the screen, at the top level, in the order it was added. A
+    # script reads it to clear the screen: `self.play(*[FadeOut(m) for m in self.mobjects])`.
+    def _family(self):
+        out, todo = [], list(self.mobjects)
+        while todo:
+            m = todo.pop()
+            out.append(m)
+            todo += [x for x in m.__dict__.get("_members", []) if isinstance(x, Mob)]
+        return out
+
+    def _drop(self, *mobs):
+        keep = [x for x in self.mobjects if not any(x is m for m in mobs)]
+        self.mobjects[:] = keep
+
+    def _put(self, *mobs, front=False):
+        mobs = [m for m in mobs if isinstance(m, Mob)]
+        self._drop(*mobs)  # (Scene.add: removed first, so that it is added on top)
+        self.mobjects[:] = (mobs + self.mobjects) if front else (self.mobjects + mobs)
+
+    # Scene.play: every animation's mobject is on the screen while it plays (add_mobjects_from_animations, introducers
+    # in _setup_scene); at the end a remover takes it away and a replacing transform puts the target in its place.
+    REMOVERS = {"FadeOut", "Uncreate", "Unwrite", "RemoveTextLetterByLetter", "UntypeWithCursor", "ShowPassingFlash",
+                "ShowPassingFlashWithThinningStrokeWidth", "Broadcast"}
+    REPLACERS = {"ReplacementTransform", "FadeTransform", "FadeTransformPieces", "TransformMatchingShapes", "TransformMatchingTex"}
+    GROUPS = {"AnimationGroup", "LaggedStart", "Succession"}
+
+    def _played(self, items, end):
+        for a in items:
+            if isinstance(a, AnimBuilder):
+                if not end and a._owner is not None and not any(a._owner is x for x in self._family()):
+                    self._put(a._owner)
+                continue
+            if not isinstance(a, Anim):
+                continue
+            name, kw = a._manim_name(), a._kwargs
+            if name in self.GROUPS:
+                self._played(flat(a._args), end)
+                continue
+            args = list(a._args)
+            if name == "LaggedStartMap" and len(args) >= 2:  # LaggedStartMap(FadeOut, group): the class, then the mobject
+                cls = args[0]
+                name = cls._manim_name() if isinstance(cls, type) and issubclass(cls, Anim) else name
+                args = args[1:]
+            mobs = [m for m in args if isinstance(m, Mob)]
+            if not mobs:
+                continue
+            replaces = name in self.REPLACERS or kw.get("replace_mobject_with_target_in_scene")
+            if not end:
+                sources = mobs[:1] if replaces or name.startswith("Transform") else mobs
+                for m in sources:
+                    if not any(m is x for x in self._family()):
+                        self._put(m)
+            elif replaces and len(mobs) >= 2:
+                self._drop(mobs[0])
+                self._put(mobs[1])
+            elif name == "TransformFromCopy" and len(mobs) >= 2:
+                self._put(mobs[1])
+            elif name in self.REMOVERS or kw.get("remover"):
+                self._drop(*mobs)
+
     def play(self, *anims, **kwargs):
         items = flat(anims)
         OUT.emit(f"self.play({args_text(items, kwargs)})")
+        self._played(items, False)
+        self._played(items, True)
         for a in items:
             if isinstance(a, AnimBuilder):  # a tracker that was animated has its new number afterwards
                 for owner in TRACKERS:
@@ -807,6 +1118,14 @@ class SceneBase:
 
         def method(*a, **k):
             OUT.emit(f"self.{name}({args_text(flat(a) if name in ('add', 'remove', 'bring_to_front', 'bring_to_back', 'add_foreground_mobjects') else a, k)})")
+            if name in ("add", "add_foreground_mobjects", "add_fixed_in_frame_mobjects", "add_fixed_orientation_mobjects", "bring_to_front"):
+                self._put(*flat(a))  # (ThreeDScene's add_fixed_* add them to the scene too)
+            elif name == "bring_to_back":
+                self._put(*flat(a), front=True)
+            elif name in ("remove", "remove_foreground_mobjects"):
+                self._drop(*flat(a))
+            elif name == "clear":
+                self.mobjects[:] = []
             return self
         return method
 
@@ -928,6 +1247,52 @@ def script_text(lines, scene="Flattened", base="Scene"):
 STOPPED = False  # a scene could not be run to its end
 
 
+class Progress:
+    """`progress: <fraction> <text>` lines on standard error while the scenes run, for the editor's import box (read by
+    import_script as they come). The furthest line of the script reached so far is the measure: a scene's parts are
+    mostly written in the order they play. Only frames of the script itself are traced (sys.settrace), and a line is
+    written at most ten times a second."""
+
+    def __init__(self, path, total):
+        self.file = str(path)
+        self.total = max(1, total)
+        self.scene, self.scenes, self.name = 0, 1, ""
+        self.furthest, self.last, self.shown = 0, 0.0, -1.0
+
+    def tracer(self, frame, event, arg):  # every call: only the script's own frames get the line tracer
+        return self.lines if frame.f_code.co_filename == self.file else None
+
+    def lines(self, frame, event, arg):
+        if event == "line" and frame.f_lineno > self.furthest:
+            self.furthest = frame.f_lineno
+            self.show()
+        return self.lines
+
+    def show(self, force=False):
+        import time
+        now = time.monotonic()
+        if not force and now - self.last < 0.1:
+            return
+        self.last = now
+        f = (self.scene + min(1.0, self.furthest / self.total)) / self.scenes
+        if not force and abs(f - self.shown) < 0.002:
+            return
+        self.shown = f
+        where = f"line {self.furthest} of {self.total}" if self.furthest else "starting"
+        if self.scenes > 1:
+            where += f", scene {self.scene + 1} of {self.scenes} ({self.name})"
+        sys.stderr.write(f"progress: {f:.4f} {where}\n")
+        sys.stderr.flush()
+
+    def start(self, k, n, name):
+        self.scene, self.scenes, self.name, self.furthest = k, n, name, 0
+        self.show(True)
+        sys.settrace(self.tracer)
+
+    def stop(self):
+        sys.settrace(None)
+
+
 def run(path, scene_name=None):
     fake = build_module()
     sys.modules["manim"] = fake
@@ -947,20 +1312,24 @@ def run(path, scene_name=None):
     if not scenes:
         sys.exit("flatten_manim: no scene class in " + str(path))
     parts = []
-    for cls in scenes:
+    progress = Progress(path, src.count("\n") + 1)
+    for k, cls in enumerate(scenes):
         OUT.lines, OUT.counts = [], {}
         NUMERIC.clear()
         TRACKERS.clear()
         base = next((c.__dict__["_manim"] for c in cls.__mro__ if c.__dict__.get("_manim")), "Scene")
         ENGINE.head, ENGINE.asked = (cls.__name__, base), {}
-        scene = cls()
+        progress.start(k, len(scenes), cls.__name__)
         try:
+            scene = cls()
             scene.setup()
             scene.construct()
         except NeedsEngine as e:
             global STOPPED
             STOPPED = True
             note(f"{cls.__name__}: stopped where the script needs a value only the drawing engine knows: {e}")
+        finally:
+            progress.stop()
         bake()
         parts.append(script_text(OUT.lines, cls.__name__, base))
     first, rest = parts[0], [p.split("\n\n\n", 1)[1] for p in parts[1:]]
@@ -975,7 +1344,10 @@ def main():
     ap.add_argument("--manimcpp", default="", help="the manimcpp program, asked for values only the engine knows")
     ap.add_argument("--path", default="", help="a folder the script's own imports are also looked for in")
     ap.add_argument("--baked", default="", help="where the tables of the updaters that compute are written (JSON)")
+    ap.add_argument("--images", default="", help="where the pictures the script computes are saved as PNG (default: media/images)")
     args = ap.parse_args()
+    if args.images:
+        IMAGES["dir"] = Path(args.images)
     ENGINE.exe = str(Path(args.manimcpp).resolve()) if args.manimcpp else None
     if args.path:
         sys.path.insert(0, str(Path(args.path).resolve()))

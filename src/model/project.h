@@ -36,6 +36,16 @@ struct AnimEntry {
     json params = json::object();
 };
 
+// While one lives on this thread, Project::from_python reports the furthest line of the script it has run so far, and
+// the number of lines (the editor's import box shows how far it is). Called from the importing thread.
+struct ImportProgress {
+    explicit ImportProgress(std::function<void(int line, int lines)> f);
+    ~ImportProgress();
+    ImportProgress(const ImportProgress&) = delete;
+    ImportProgress& operator=(const ImportProgress&) = delete;
+    std::function<void(int, int)> prev;
+};
+
 // One animation written as Python ("Create(sq, run_time=2)", "sq.animate.shift(UP)") -> entry. Used for the
 // animations inside AnimationGroup / LaggedStart / Succession.
 bool animation_from_python(const std::string& expr, AnimEntry& out, std::string* why = nullptr);

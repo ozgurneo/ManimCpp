@@ -143,7 +143,16 @@ bool pip_packages_valid(const std::string& packages);
 
 bool import_script(const std::string& path, Project& p, std::vector<std::string>* notes = nullptr, std::string* err = nullptr,
                    std::vector<std::string>* issues = nullptr, const std::string& scene = "", const Settings& s = Settings(),
-                   const std::function<void(const std::string&)>& stage = nullptr, const std::string& module_dir = "");
+                   const std::function<void(const std::string&)>& stage = nullptr, const std::string& module_dir = "",
+                   const std::function<void(double)>& progress = nullptr);
+// The folder an import of a script writes into, its own one next to it: "manimcpp_import/<script name>". It holds
+// images/ (the pictures the script computes, as PNG), flatten_answers/ (the engine's answers to tools/flatten_manim.py)
+// and the project file Save writes for the script. Absolute.
+std::string import_folder(const std::string& script);
+// "Fresh start": forgets the last Python run of a script (kept in memory) and deletes flatten_answers/ and images/ of its
+// import_folder (and of media/, where they were before 0.1.8); other scripts keep theirs, so the next import does everything from the beginning.
+// Returns how many files went. The LaTeX cache (media/Tex) stays: a formula's file is named by its own text.
+size_t clear_import_caches(const std::string& script);
 // The program itself (argv[0], absolute): tools/flatten_manim.py asks it for values only the engine knows.
 void set_program_path(const std::string& path);
 

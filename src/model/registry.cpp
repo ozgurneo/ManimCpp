@@ -6945,12 +6945,14 @@ static std::vector<AnimationDef> native_animations() {
         public:
             std::function<void(VMobject&, double)> update;
             double fps = 30;
+            bool last_only = false;  // each call sets the whole state (a baked flip-book): the frames before do not matter
             UpdateAnimation(MobPtr m, std::function<void(VMobject&, double)> f, double fps_) : Animation(std::move(m)), update(std::move(f)), fps(fps_) {}
             void interpolate(double alpha) override {
                 if (!starting) return;
                 // frame by frame on the live mobject (what other animations of the play did to it stays), one call per frame
                 if (stepped) { update(*mobject, rate_func(alpha)); return; }
                 mobject->become(*starting);
+                if (last_only) { update(*mobject, rate_func(alpha)); return; }
                 update(*mobject, rate_func(0));  // begin()
                 update(*mobject, rate_func(0));  // the first frame
                 long steps = std::lround(alpha * run_time * fps);
@@ -7002,7 +7004,23 @@ static std::vector<AnimationDef> native_animations() {
                                   if (chain[0] != '=') chain_function(with_value(0.5), c, self);  // report what cannot be read now, not at the first frame
                                   update = [with_value, chain_function, c2, self](VMobject& t, double a) mutable { chain_function(with_value(a), c2, self)(t); };
                               }
-                              return std::make_shared<UpdateAnimation>(m, update, c.fps);
+                              auto anim = std::make_shared<UpdateAnimation>(m, update, c.fps);
+                              // `lambda m, a: (baked('id', a))` whose rows are each one become (flatten_manim.py
+                              // bake_alpha: a picture or a prepared group put in place, mob.become(ImageMobject(...), ...),
+                              // mob.become(vgroup_57)): the row of this alpha is the whole state, so the calls of the
+                              // frames before are not made again
+                              if (with_alpha && names.size() >= 2 && chain.rfind("=(baked('", 0) == 0) {
+                                  size_t end = chain.find('\'', 9);
+                                  auto table = end == std::string::npos ? nullptr : baked_table(chain.substr(9, end - 9));
+                                  bool only = table && chain.compare(end, std::string::npos, "', " + names[1] + "))") == 0;
+                                  for (size_t k = 0; only && k < table->rows.size(); ++k) {
+                                      const std::string& row = table->rows[k];
+                                      only = row.rfind("(mob.become(", 0) == 0 && row.size() > 2 &&
+                                             top_level_split(row.substr(1, row.size() - 2)).size() == 1;
+                                  }
+                                  anim->last_only = only;
+                              }
+                              return anim;
                           }, with_alpha ? "Calls the function with the object and the progress (0 to 1) at every frame."
                                         : "Calls the function with the object at every frame."));
     }

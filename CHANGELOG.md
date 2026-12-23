@@ -3,6 +3,65 @@
 What is new in each version of ManimCpp, newest first. The macOS and Windows downloads on the
 [Releases](https://github.com/ozgurneo/ManimCpp/releases/latest) page are always the newest ones.
 
+## 0.1.8 (23 December 2026)
+
+- Scripts that compute big pictures open now. A script that loaded its data from a NumPy file next to it and showed it as
+  pictures (`ImageMobject(array)`, an OCT B-scan made of 40 strips, a 3D volume) made the editor close by itself, or
+  wait for many minutes. Each computed picture is now kept as a PNG file in `manimcpp_import/<script name>/images`, and the editor keeps
+  decoded pictures in memory instead of reading them again for every frame.
+- The editor closed by itself while opening a script with an `rf"..."` string whose braces hold a value the script
+  computes (a LaTeX formula with `{NFFT}` in it).
+- Pictures side by side meet without a thin dark line between them, as in Manim: an upright picture is placed on whole
+  pixels, and its edges are no longer faded.
+- `self.play(*[FadeOut(m) for m in self.mobjects])` in a script that computes fades out what is on the screen (it did
+  nothing). A class of the script built on `VGroup` that keeps its own numbers (`self.xr = (0, 10)`) no longer leaves
+  "kept as Python" notes.
+- A script that computes and passes a function of several lines to Manim (`UpdateFromAlphaFunc(cover, wipe)`, where
+  `wipe` sets a width and then moves the object) opens. Python stopped with "the function wipe has more than one
+  statement", and the editor showed the script half converted, with a long list of notes. Plain statements (names
+  set once, calls, a last `return`) are now written as one lambda. A picture file the script names through its own
+  folder (`Path(__file__).with_name("assets") / "a.png"`) is found also when the project is saved elsewhere.
+- A flip-book plays: an `ImageMobject` of the script's own class that shows numbered PNG frames one after another as an
+  `UpdateFromAlphaFunc` runs (a volume that grows B-scan by B-scan and then turns) stayed on its first frame. The frames
+  are now worked out once in Python, and each frame of the video shows the right one without replaying those before it.
+- A scene with an `UpdateFromAlphaFunc` that plays next to other animations no longer makes every later frame slow to
+  draw, when its function only changes its own object.
+- Timeline: calls in a row (what a script does to its objects between two animations, often dozens) are one narrow
+  block, "12 calls", with a Show button that lays them out to its right, which then says Hide. A call block that is open says
+  what it does (`text_5.to_edge(...)`).
+- Importing a script shows how far it is: what it is doing, the line of the script it has reached (also while Python
+  runs it), and a bar with the percentage.
+- A script that computes opens again much faster after a small change (here 49 s the first time, 7 s after changing a
+  text). The values only the drawing engine can work out (how wide a text is) are remembered in `manimcpp_import/<script name>/flatten_answers`,
+  exactly for the script as it was up to that point, so only what comes after a change is asked again. Only the scene
+  that is opened is run, not every scene of the script.
+- "Fresh start" (in the menu bar when a script is open, File menu, Ctrl+Shift+R) reads the script again from the beginning,
+  after deleting what earlier imports kept: the last Python run, the drawing engine's answers and the pictures the script
+  computed.
+- An `UpdateFromAlphaFunc` whose function calls another function of the script (`lambda m, a: set_lam(m, 1 - a)`, where
+  `set_lam` puts one of 51 prepared groups in place) plays; it gave a warning for every frame ("update function: cannot
+  read (lambda group, lam: ...)"). Such an animation no longer makes every later frame slow to draw.
+- Render (Fast) after a change late in the video: the percentage starts at 0 and climbs quickly through the part that was
+  kept, instead of standing at 81 % until the change is reached, and that part is passed faster (here 75 % of the video
+  in 1.5 s). A click on Render when every frame is rendered starts nothing and says so; for a script changed on disk,
+  Fresh start reads it again.
+- "Keep rendered" checkbox next to Render: when ticked, the preview is rendered again by itself after every edit, so the
+  video stays complete without clicking Render. The choice is remembered.
+- Scripts that compute pictures (flip-books of PNG frames) import about twice as fast: pictures that are already bytes
+  are not converted again (8.4 s -> 4.2 s for a 1400-step script after a small edit).
+- What importing a script makes is kept in its own folder next to it, `manimcpp_import/<script name>/`: the pictures it
+  computed, the remembered answers of the drawing engine, and the project file Save writes. Scripts in the same folder no
+  longer share these, and Fresh start clears only the files of the script that is open.
+- Explorer: every file of the folder is listed, not only scripts and projects. Data, images and helper scripts are shown
+  in grey with their size; a double click opens one with the system's program, and the right-click menu has "Show in
+  folder" (the Finder on macOS), "Open in VS Code" and "Copy path".
+- Windows: the editor closed by itself a few seconds after it opened when the user's folder has a letter such as "Ö"
+  or "ü" in its name (0.1.7). The Python finder asked each Python where it is, and Python answered in the system's
+  old code page, which the finder could not read. It now asks for the answer as UTF-8, reads an answer in the old code
+  page anyway, and nothing that goes wrong while looking for Python can close the editor any more.
+- Windows: the program and the installer have the ManimCpp icon (it was the blank one of a program without an icon),
+  and the file's Properties say its version.
+
 ## 0.1.7 (23 December 2026)
 
 - Python finder, Windows: Miniconda / Anaconda installed for all users (`C:\Users\Public\miniconda3`) and its

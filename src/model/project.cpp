@@ -1,6 +1,8 @@
 #include "project.h"
 
+#include <cctype>
 #include <cmath>
+#include <filesystem>
 #include <fstream>
 #include <limits>
 #include <map>
@@ -165,6 +167,11 @@ Project Project::from_json(const json& j) {
 }
 
 bool Project::save(const std::string& path, std::string* err) const {
+    {   // (an imported script's project goes into its manimcpp_import folder, made here when it is not there yet)
+        std::error_code ec;
+        std::filesystem::path dir = std::filesystem::path(path).parent_path();
+        if (!dir.empty()) std::filesystem::create_directories(dir, ec);
+    }
     std::ofstream f(path);
     if (!f) { if (err) *err = "cannot write " + path; return false; }
     json j = to_json();
@@ -480,11 +487,63 @@ Scene evaluate(const Project& p, double t, EvalInfo* info, const EvalOptions& op
         for (auto& c : o.methods) stepping |= c.name == "add_updater" || c.name == "start_animation";
     }
     for (auto& st : p.steps) stepping |= st.kind == StepKind::Call && (st.code.find("add_updater") != std::string::npos || st.code.find("start_animation") != std::string::npos);
-    // UpdateFromFunc next to other animations reads what those have done so far (a dot that follows a moving line)
-    for (auto& st : p.steps)
-        for (auto& an : st.anims)
-            stepping |= st.anims.size() > 1 && (an.type == "UpdateFromFunc" || an.type == "UpdateFromAlphaFunc" ||
-                                                 an.params.dump().find("UpdateFrom") != std::string::npos);
+    // UpdateFromFunc next to other animations reads what those have done so far (a dot that follows a moving line): then
+    // the project is evaluated frame by frame. Only then: a function (or its baked table) that names no object another
+    // animation of the same play moves (`lambda m, a: m.stretch_to_fit_width(5 * a)`, a flip-book of prepared groups
+    // `mob.become(vgroup_57)`) is the same either way, and evaluating every later frame of the project from the start
+    // would make it slow.
+    std::set<std::string> object_ids;
+    for (auto& o : p.objects) object_ids.insert(o.id);
+    auto objects_named = [&](const std::string& text, std::set<std::string>& out) {
+        std::string word;
+        bool after_dot = false;
+        for (size_t i = 0; i <= text.size(); ++i) {
+            char ch = i < text.size() ? text[i] : ' ';
+            if (std::isalnum((unsigned char)ch) || ch == '_') {
+                if (word.empty()) after_dot = i > 0 && text[i - 1] == '.';
+                word += ch;
+                continue;
+            }
+            if (!word.empty() && !after_dot && object_ids.count(word)) out.insert(word);
+            word.clear();
+            if (ch == '"' || ch == '\'') {  // strings: file names, ids of tables (an id in a string is a name: "mobject": "sq")
+                size_t end = text.find(ch, i + 1);
+                if (end == std::string::npos) break;
+                std::string inner = text.substr(i + 1, end - i - 1);
+                if (object_ids.count(inner)) out.insert(inner);
+                i = end;
+            }
+        }
+    };
+    auto function_reads = [&](const json& fn, std::set<std::string>& out) {  // false: cannot tell (step frame by frame)
+        if (!fn.is_string()) return false;
+        const std::string text = fn.get<std::string>();
+        objects_named(text, out);
+        for (size_t at = text.find("baked('"); at != std::string::npos; at = text.find("baked('", at + 1)) {
+            size_t end = text.find('\'', at + 7);
+            auto table = end == std::string::npos ? nullptr : baked_table(text.substr(at + 7, end - at - 7));
+            if (!table) return false;
+            for (auto& row : table->rows) objects_named(row, out);
+        }
+        return true;
+    };
+    for (auto& st : p.steps) {
+        if (st.anims.size() < 2) continue;
+        for (size_t k = 0; k < st.anims.size(); ++k) {
+            auto& an = st.anims[k];
+            if (an.type != "UpdateFromFunc" && an.type != "UpdateFromAlphaFunc") {
+                stepping |= an.params.dump().find("UpdateFrom") != std::string::npos;  // (inside a group: as before)
+                continue;
+            }
+            std::set<std::string> read, moved;
+            if (!function_reads(an.params.value("update_function", json()), read)) { stepping = true; continue; }
+            if (an.params.contains("mobject") && an.params["mobject"].is_string()) read.erase(an.params["mobject"].get<std::string>());
+            if (read.empty()) continue;
+            for (size_t o = 0; o < st.anims.size(); ++o)
+                if (o != k) objects_named(st.anims[o].params.dump(), moved);
+            for (auto& id : read) if (moved.count(id)) { stepping = true; break; }
+        }
+    }
     std::set<std::string> updater_errors;
     // has_time_based_updater: an updater with a parameter named dt (the text of the lambda, or an internal flowing updater)
     auto updater_takes_dt = [](const std::string& src) {

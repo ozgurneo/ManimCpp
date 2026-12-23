@@ -183,6 +183,27 @@ std::string read_file(const fs::path& p) {
     return out;
 }
 }  // namespace
+std::string import_folder(const std::string& script) {
+    std::error_code ec;
+    fs::path p = fs::absolute(fs::path(script), ec);
+    return (p.parent_path() / "manimcpp_import" / p.stem()).string();  // (one per script: its own files only)
+}
+size_t clear_import_caches(const std::string& script) {
+    { std::lock_guard<std::mutex> l(g_flat_mu); g_flat = Flattened(); }
+    size_t gone = 0;
+    std::error_code ec;
+    for (const fs::path& base : {fs::path(import_folder(script)), fs::absolute(fs::path("media"), ec)})
+        for (const char* sub : {"flatten_answers", "images"}) {
+            fs::path dir = base / sub;
+            if (!fs::is_directory(dir, ec)) continue;
+            for (auto it = fs::directory_iterator(dir, ec); !ec && it != fs::directory_iterator(); it.increment(ec)) ++gone;
+            fs::remove_all(dir, ec);
+        }
+    return gone;
+}
+namespace {
+
+}  // namespace
 
 void set_program_path(const std::string& path) { g_program = path; }
 
@@ -237,6 +258,36 @@ std::vector<std::string> script_packages(const std::string& text, bool pip = tru
         if (std::find(out.begin(), out.end(), package) == out.end()) out.push_back(package);
     }
     return out;
+}
+
+// A path from text that is usually UTF-8 but may not be: what a Python printed (on Windows it writes its own path in
+// the system's ANSI code page when its output goes to a pipe, so an "Ö" arrives as one byte that is not UTF-8), or
+// what conda wrote into its list. fs::u8path throws on such a byte, and that exception, on the finder's thread, took
+// the editor down at startup for everyone whose user folder has such a letter (0.1.7). Text that is not UTF-8 is
+// read as the system's ANSI code page on Windows, and as the bytes they are elsewhere; nothing throws.
+bool valid_utf8(const std::string& s) {
+    for (size_t i = 0; i < s.size();) {
+        unsigned char c = (unsigned char)s[i];
+        int n = c < 0x80 ? 0 : (c & 0xE0) == 0xC0 ? 1 : (c & 0xF0) == 0xE0 ? 2 : (c & 0xF8) == 0xF0 ? 3 : -1;
+        if (n < 0 || i + n >= s.size()) return false;
+        for (int k = 1; k <= n; ++k) if (((unsigned char)s[i + k] & 0xC0) != 0x80) return false;
+        i += n + 1;
+    }
+    return true;
+}
+fs::path path_from_text(const std::string& s) {
+    if (valid_utf8(s)) return fs::u8path(s);
+#ifdef _WIN32
+    DWORD cp = 0;  // (the process itself runs in UTF-8, so CP_ACP would be UTF-8 again: ask for the system's own page)
+    if (!GetLocaleInfoEx(LOCALE_NAME_SYSTEM_DEFAULT, LOCALE_IDEFAULTANSICODEPAGE | LOCALE_RETURN_NUMBER, (LPWSTR)&cp,
+                         sizeof cp / sizeof(wchar_t)) || cp == 0) cp = 1252;
+    int n = MultiByteToWideChar(cp, 0, s.data(), (int)s.size(), nullptr, 0);
+    std::wstring w((size_t)std::max(n, 0), L'\0');
+    if (n > 0) MultiByteToWideChar(cp, 0, s.data(), (int)s.size(), &w[0], n);
+    return fs::path(w);
+#else
+    return fs::path(s);
+#endif
 }
 
 #ifdef _WIN32
@@ -330,19 +381,19 @@ std::vector<std::string> python_candidates(const std::string& configured, const 
         std::ifstream f(fs::path(home) / ".conda" / "environments.txt");
         for (std::string line; std::getline(f, line);) {
             while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
-            if (!line.empty()) add_env(fs::u8path(line));
+            if (!line.empty()) add_env(path_from_text(line));
         }
     };
     // virtual environments next to the script: its folder and the three above it (a project's .venv)
     auto add_script_envs = [&] {
-        fs::path dir = script.empty() ? fs::path() : fs::absolute(fs::u8path(script), ec).parent_path();
+        fs::path dir = script.empty() ? fs::path() : fs::absolute(path_from_text(script), ec).parent_path();
         for (int up = 0; up < 4 && !dir.empty(); ++up, dir = dir.parent_path()) {
             for (const char* name : {".venv", "venv", "env", ".env"}) add_env(dir / name);
             if (dir == dir.root_path()) break;
         }
         // the folders the user chose: a Python in it, the folder as an environment, and every folder inside it as one
         for (auto& f : folders) {
-            fs::path dir = fs::u8path(f);
+            fs::path dir = path_from_text(f);
 #ifdef _WIN32
             add(dir / "python.exe");
 #else
@@ -531,13 +582,15 @@ std::vector<PythonChoice> list_pythons(const Settings& settings, const std::stri
     for (auto& m : modules) wanted += " " + m;
     // Each Python says what it is (sys.executable: `python` and `py` are commands, and a symlink is another name), its
     // version, and which of the modules it lacks; one line, tab-separated, the last line it prints (a launcher may
-    // print a notice of its own first). No quotes inside: the same text goes through cmd.exe and through sh.
-    std::string ask = "import importlib.util as u,sys;print(sys.executable,sys.version.split()[0],*[m for m in sys.argv[1:] "
-                      "if u.find_spec(m) is None],sep=chr(9))";
+    // print a notice of its own first). Written as UTF-8 bytes (.encode() without an argument), not with print: on
+    // Windows print would use the ANSI code page for a pipe, which path_from_text then has to guess. No quotes inside:
+    // the same text goes through cmd.exe and through sh.
+    std::string ask = "import importlib.util as u,sys;sys.stdout.buffer.write((chr(9).join([sys.executable,sys.version.split()[0]]"
+                      "+[m for m in sys.argv[1:] if u.find_spec(m) is None])+chr(10)).encode())";
     // the same Python under two names is one line: the file, as the system knows it
     std::error_code ec;
     auto identity = [&](const std::string& exe) {
-        fs::path p = fs::weakly_canonical(fs::u8path(exe), ec);
+        fs::path p = fs::weakly_canonical(path_from_text(exe), ec);
         std::string s = ec ? exe : p.u8string();
 #ifdef _WIN32
         for (auto& ch : s) ch = (char)std::tolower((unsigned char)ch);
@@ -555,7 +608,7 @@ std::vector<PythonChoice> list_pythons(const Settings& settings, const std::stri
             auto it = ready.find(python + "\n" + wanted);
             if (it != ready.end()) { c = it->second; known = true; }
         }
-        if (!known) {
+        if (!known) try {
             std::string cmd = shell_quote(python) + " -c " + shell_quote(ask), said;
             for (auto& m : modules) cmd += " " + m;
             int code = -1;
@@ -574,10 +627,14 @@ std::vector<PythonChoice> list_pythons(const Settings& settings, const std::stri
                     if (b == std::string::npos) b = line.size();
                     fields.push_back(line.substr(a, b - a));
                 }
-                if (fields.size() >= 2) { c.exe = fields[0]; c.version = fields[1]; }
+                if (fields.size() >= 2) { c.exe = path_from_text(fields[0]).u8string(); c.version = fields[1]; }
                 for (size_t i = 2; i < fields.size(); ++i) if (!fields[i].empty()) c.missing += (c.missing.empty() ? "" : " ") + fields[i];
             }
             if (c.starts && c.missing.empty()) { std::lock_guard<std::mutex> l(mu); ready[python + "\n" + wanted] = c; }
+        } catch (const std::exception& e) {  // (nothing of this may end the program: shown as one that does not start)
+            std::fprintf(stderr, "Python finder: %s: %s\n", python.c_str(), e.what());
+            c = PythonChoice();
+            c.path = python;
         }
         if (!c.exe.empty()) {
             auto it = seen.find(identity(c.exe));
@@ -636,9 +693,33 @@ bool python_problem(const std::vector<std::string>& notes, PythonProblem* out) {
 
 bool import_script(const std::string& path, Project& p, std::vector<std::string>* notes, std::string* err,
                    std::vector<std::string>* issues, const std::string& scene, const Settings& s,
-                   const std::function<void(const std::string&)>& stage, const std::string& module_dir) {
+                   const std::function<void(const std::string&)>& stage, const std::string& module_dir,
+                   const std::function<void(double)>& progress) {
+    // How far it is, for the editor's import box: reading the script 0-15 %, running it with Python 15-85 %, reading
+    // what Python made of it 85-100 % (a script that needs no Python is done after the first). Each part says which line
+    // it has reached; the box is told when the whole percent changes.
+    int shown = -1;
+    auto report = [&](double from, double to, double part) {  // true when the whole percent changed
+        if (!progress) return false;
+        double f = from + (to - from) * std::clamp(part, 0.0, 1.0);
+        if ((int)(f * 100) == shown) return false;
+        shown = (int)(f * 100);
+        progress(f);
+        return true;
+    };
+    auto lines_of = [&](const char* what, double from, double to) {
+        return [&, what, from, to](int line, int lines) {
+            if (report(from, to, lines > 0 ? (double)line / lines : 0) && stage)
+                stage(std::string(what) + ", line " + std::to_string(line) + " of " + std::to_string(lines));
+        };
+    };
     std::vector<std::string> n1, i1;
-    if (!p.load_python(path, &n1, err, &i1, scene)) return false;
+    {
+        if (stage) stage("reading the script");
+        report(0, 0.15, 0);
+        ImportProgress lines(progress ? std::function<void(int, int)>(lines_of("reading the script", 0, 0.15)) : nullptr);
+        if (!p.load_python(path, &n1, err, &i1, scene)) return false;
+    }
     auto give = [&](const std::vector<std::string>& n, const std::vector<std::string>& i) {
         if (notes) *notes = n;
         if (issues) *issues = i;
@@ -667,13 +748,37 @@ bool import_script(const std::string& path, Project& p, std::vector<std::string>
         const std::string python = find_python(s.python, script_packages(script_text, false, path), path, s.python_folders, s.python_auto);
         std::string cmd = shell_quote(python) + " " + shell_quote(tool.string()) + " " + shell_quote(path) + " -o " + shell_quote(out.string()) +
                           " --baked " + shell_quote(baked.string()) + " --manimcpp " + shell_quote(g_program);
-        if (!scene.empty()) cmd += " --scene " + shell_quote(scene);
+        // only the scene that is opened: a script with several (a whole video and its parts) is not run several times.
+        // With none asked for, the one the importer took (the first)
+        std::string run_scene = scene;
+        if (run_scene.empty()) {
+            auto scenes = python_scenes(script_text);
+            if (scenes.size() > 1 && std::find(scenes.begin(), scenes.end(), p.scene_name) != scenes.end()) run_scene = p.scene_name;
+        }
+        if (!run_scene.empty()) cmd += " --scene " + shell_quote(run_scene);
         if (!module_dir.empty()) cmd += " --path " + shell_quote(module_dir);
+        // the pictures the script computes (ImageMobject(array)) are kept as PNG files in the script's import folder; the
+        // engine's answers go next to them (flatten_manim.py: images/../flatten_answers)
+        cmd += " --images " + shell_quote((fs::path(import_folder(path)) / "images").string());
         std::string log;
         int code = -1;
         if (FILE* f = open_pipe(cmd + " 2>&1", "r")) {
             char buf[4096];
-            while (std::fgets(buf, sizeof buf, f)) log += buf;
+            report(0.15, 0.85, 0);
+            while (std::fgets(buf, sizeof buf, f)) {
+                // "progress: 0.4123 line 512 of 820, scene 1 of 4 (OCTVideo)" (flatten_manim.py Progress): not part of the log
+                if (std::strncmp(buf, "progress: ", 10) == 0) {
+                    char* rest = nullptr;
+                    double part = std::strtod(buf + 10, &rest);
+                    std::string where = rest ? rest : "";
+                    while (!where.empty() && (where.back() == '\n' || where.back() == '\r')) where.pop_back();
+                    if (!where.empty() && where[0] == ' ') where.erase(0, 1);
+                    report(0.15, 0.85, part);
+                    if (stage) stage("running the script with Python" + (where.empty() ? std::string() : ", " + where));
+                    continue;
+                }
+                log += buf;
+            }
             code = close_pipe(f);
         }
         if (std::getenv("MANIMCPP_IMPORT_LOG")) std::fprintf(stderr, "%s\n-> %d\n%s\n", cmd.c_str(), code, log.c_str());
@@ -707,10 +812,14 @@ bool import_script(const std::string& path, Project& p, std::vector<std::string>
     }
     if (!flat.ok) { n1.insert(n1.begin(), flat.notes.begin(), flat.notes.end()); return give(n1, i1); }  // (first: the one line that matters)
     if (stage) stage("reading what Python made of it");
+    report(0.85, 1, 0);
     Project p2;
     std::vector<std::string> n2, i2;
     std::string err2;
-    if (!Project::from_python(flat.text, p2, &n2, &err2, &i2)) return give(n1, i1);
+    {
+        ImportProgress lines(progress ? std::function<void(int, int)>(lines_of("reading what Python made of it", 0.85, 1)) : nullptr);
+        if (!Project::from_python(flat.text, p2, &n2, &err2, &i2)) return give(n1, i1);
+    }
     n2.insert(n2.end(), flat.notes.begin(), flat.notes.end());
     for (auto& i : i2)  // "line 7: ..." counts the lines of the flattened text
         if (i.rfind("line ", 0) == 0 && i.find(": ") != std::string::npos) i.erase(0, i.find(": ") + 2);

@@ -303,15 +303,35 @@ static void draw_image(cairo_t* cr, const VMobject& m) {
     cairo_surface_t* surf = cairo_image_surface_create_for_data(const_cast<unsigned char*>(im.pixels.data()), CAIRO_FORMAT_ARGB32, im.width,
                                                                 im.height, stride);
     cairo_save(cr);
-    cairo_matrix_t mat;
-    cairo_matrix_init(&mat, (ur.x - ul.x) / im.width, (ur.y - ul.y) / im.width, (dl.x - ul.x) / im.height, (dl.y - ul.y) / im.height, ul.x, ul.y);
-    cairo_transform(cr, &mat);
+    // Camera.display_image_mobject (camera.py): points_to_pixel_coords gives the corners in whole pixels (astype(int)),
+    // the picture is resized to that many pixels (PIL, edges clamped) and pasted with its upper left corner there. An
+    // upright picture is drawn exactly so, which matters when pictures lie side by side (a B-scan made of strips): they
+    // meet on the same whole pixel, with no seam. A turned or sheared one (in 3D) is drawn through its corners as they are.
+    double x0 = ul.x, y0 = ul.y, x1 = ur.x, y1 = ur.y, x2 = dl.x, y2 = dl.y;
+    cairo_user_to_device(cr, &x0, &y0);
+    cairo_user_to_device(cr, &x1, &y1);
+    cairo_user_to_device(cr, &x2, &y2);
+    const bool upright = std::abs(y1 - y0) < 1e-3 && std::abs(x2 - x0) < 1e-3 && x1 > x0 && y2 > y0 &&
+                         std::abs(x0) < 1e9 && std::abs(x1) < 1e9 && std::abs(y0) < 1e9 && std::abs(y2) < 1e9;
+    if (upright) {
+        const double X0 = std::trunc(x0), Y0 = std::trunc(y0);
+        const double W = std::max(std::trunc(x1) - X0, 1.0), H = std::max(std::trunc(y2) - Y0, 1.0);  // max(int(pdist), 1)
+        cairo_identity_matrix(cr);
+        cairo_translate(cr, X0, Y0);
+        cairo_scale(cr, W / im.width, H / im.height);
+    } else {
+        cairo_matrix_t mat;
+        cairo_matrix_init(&mat, (ur.x - ul.x) / im.width, (ur.y - ul.y) / im.width, (dl.x - ul.x) / im.height, (dl.y - ul.y) / im.height, ul.x, ul.y);
+        cairo_transform(cr, &mat);
+    }
     cairo_set_source_surface(cr, surf, 0, 0);
     {   // ImageMobject.resampling_algorithm (PIL Resampling): bicubic by default
         auto at = m.attrs.find("resampling_algorithm");
         int algo = at == m.attrs.end() ? 3 : (int)at->second;
         cairo_filter_t filter = algo == 0 ? CAIRO_FILTER_NEAREST : algo == 2 ? CAIRO_FILTER_BILINEAR : algo == 4 ? CAIRO_FILTER_GOOD : CAIRO_FILTER_BEST;
         cairo_pattern_set_filter(cairo_get_source(cr), filter);
+        // (PIL's resize takes the edge pixels for what lies beyond them; Cairo's default, transparent there, fades the edges)
+        cairo_pattern_set_extend(cairo_get_source(cr), CAIRO_EXTEND_PAD);
     }
     cairo_rectangle(cr, 0, 0, im.width, im.height);
     cairo_clip(cr);

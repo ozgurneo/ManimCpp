@@ -3,6 +3,8 @@
 // Every function has a branch for Windows and one for the other systems (macOS, Linux) that either does the same or
 // returns "not available", in which case gui.cpp uses its fallback. See "One source, three systems" in CLAUDE.md.
 #include <atomic>
+#include <cstdlib>
+#include <filesystem>
 #include <string>
 #include <thread>
 
@@ -297,6 +299,45 @@ void window_titlebar_layout(int height, int x0, int x1) {
     mac_titlebar_layout(height, x0, x1);
 #else
     (void)height; (void)x0; (void)x1;
+#endif
+}
+
+#ifndef _WIN32
+// (sh) 'it'\''s'
+static std::string sh_quote(const std::string& s) {
+    std::string o = "'";
+    for (char c : s) { if (c == '\'') o += "'\\''"; else o += c; }
+    return o + "'";
+}
+static void run_detached(const std::string& cmd) { std::thread([cmd] { (void)std::system((cmd + " >/dev/null 2>&1").c_str()); }).detach(); }
+#endif
+
+// A file with the program the system opens it with (a double click in Explorer / the Finder). False when that could not
+// be started.
+bool open_with_system(const std::string& path) {
+#ifdef _WIN32
+    std::wstring w = std::filesystem::u8path(path).wstring();
+    return (INT_PTR)ShellExecuteW(nullptr, L"open", w.c_str(), nullptr, nullptr, SW_SHOWNORMAL) > 32;
+#elif defined(__APPLE__)
+    run_detached("open " + sh_quote(path));
+    return true;
+#else
+    run_detached("xdg-open " + sh_quote(path));
+    return true;
+#endif
+}
+
+// The folder of a file in the system's file manager, with the file selected where it can (Linux: only the folder).
+bool show_in_folder(const std::string& path) {
+#ifdef _WIN32
+    std::wstring args = L"/select,\"" + std::filesystem::u8path(path).wstring() + L"\"";
+    return (INT_PTR)ShellExecuteW(nullptr, L"open", L"explorer.exe", args.c_str(), nullptr, SW_SHOWNORMAL) > 32;
+#elif defined(__APPLE__)
+    run_detached("open -R " + sh_quote(path));
+    return true;
+#else
+    run_detached("xdg-open " + sh_quote(std::filesystem::u8path(path).parent_path().u8string()));
+    return true;
 #endif
 }
 

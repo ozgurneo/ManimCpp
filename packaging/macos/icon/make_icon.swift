@@ -1,7 +1,8 @@
 // Draws the ManimCpp application icon (1024 x 1024 PNG with transparency): the manim++ mark, a serif M with ++, a
 // square, a circle and a triangle on a light plate.
 //   swiftc -O packaging/macos/icon/make_icon.swift -o /tmp/make_icon && /tmp/make_icon packaging/macos/icon/icon.png
-// packaging/macos/make_dmg.py turns icon.png into the .icns; run this only to change the drawing.
+// packaging/macos/make_dmg.py turns icon.png into the .icns, and packaging/windows/make_icon.py into the Windows .ico;
+// run this only to change the drawing.
 import AppKit
 
 let out = CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : "icon.png"

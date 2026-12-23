@@ -92,7 +92,14 @@ from its text. For these `import_script` (`src/app/tasks.cpp`; the editor, and e
 What only the engine knows stays an expression in the flattened text (`Sym`): `ax.c2p(1, 2)`, `line.get_end()`,
 `text.width`. When the script needs such a value as a number (`if formula.width > 4.3:`, `len(tex)`), the tool asks the
 program: `manimcpp value so_far.py probe__` evaluates the statements so far plus a `ValueTracker` that is given the
-expression (`Engine.ask`; each question starts the program once, about 0.2 s).
+expression (`Engine.ask`; each question starts the program once, which replays the scene so far: 0.2 s to about 1 s).
+The answers are kept on disk in `manimcpp_import/<script name>/flatten_answers` next to the script (beside `images/`; `import_folder` in tasks.cpp), one file each, named by a hash of the
+text handed to the program, the question, the program (path, size, date) and the size and date of every file the text
+names (a picture made again with other pixels has another size). Evaluation is stateless, so an answer depends on
+nothing else: after a small change to the script the questions before the change are answered from there and only the
+ones after it are asked again (the script still runs from the start; Python's own part is seconds). Over 20000 files, the
+oldest go. Only the scene that is opened is run (`--scene`; with none asked for, the one the importer took), not every
+scene of the script.
 
 Updaters. One that only calls methods with scene values is written as a lambda, as before. One that computes
 (`mob.set_points_as_corners(ax.c2p(model(tracker.get_value())))`) is run in Python for every value its `ValueTracker` has
@@ -104,6 +111,18 @@ every copy of the project (undo, the render threads); `Project::save` writes the
 `from_json` registers them. `mob.set_points_as_corners([ax.c2p(x, y), ...])`, which is what such a row usually is, is read
 directly (`apply_corners_of_coords`), the rest the general way. `m.update()` in the script writes what the updaters do at
 that moment as statements.
+
+Functions handed to animations (`UpdateFromAlphaFunc(m, f)`, a graph's function, a rate function) are written as a
+lambda: a one-line one as written, a `def` of plain statements (names set once, calls, a last `return`) with its local
+names written into the places that use them and its calls as a tuple (`statements_as_lambda`). An `UpdateFromAlphaFunc` whose function the engine cannot run is run in Python for alpha at 60 steps a second
+(`bake_alpha`) and becomes `lambda m, a: (baked('<id>', a))`, a row of statements per alpha. Two cases: a flip-book of
+pictures (an `ImageMobject` of the script's own class whose function swaps `pixel_array`: each picture becomes a PNG in
+`manimcpp_import/<script name>/images`, the row `mob.become(ImageMobject("..."), stretch=True, match_center=True)`), and a function that is not one
+plain lambda, for example one that calls another function of the script (`lambda m, a: set_lam(m, 1 - a)` with
+`def set_lam(group, lam): group.become(cache[i])`: the row is what it did, `mob.become(vgroup_57)`). When every row is one
+`become`, the engine applies the row of the current alpha alone (`UpdateAnimation::last_only`), not every frame before
+it. An `UpdateFrom...Func` that plays next to other animations makes the project evaluate frame by frame only when its
+function (or its table) names an object that another animation of the same play moves (`evaluate`, `function_reads`).
 
 Limits, each reported as a note: an updater that computes with `dt`, with two trackers or with none; `always_redraw` whose
 function computes; an engine value needed as a number inside an updater. The tables are made for the frame rate the

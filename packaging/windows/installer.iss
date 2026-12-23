@@ -36,6 +36,7 @@ OutputBaseFilename=ManimCpp-Windows-x64-Setup
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
+SetupIconFile=icon.ico
 UninstallDisplayIcon={app}\manimcpp.exe
 UninstallDisplayName=ManimCpp {#AppVersion}
 LicenseFile={#Stage}\LICENSE.txt

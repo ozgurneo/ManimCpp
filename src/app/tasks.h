@@ -155,6 +155,10 @@ std::string import_folder(const std::string& script);
 size_t clear_import_caches(const std::string& script);
 // The program itself (argv[0], absolute): tools/flatten_manim.py asks it for values only the engine knows.
 void set_program_path(const std::string& path);
+// The program's own file, absolute. On Windows the system's answer, not argv[0]: started by its name from PATH, or as
+// the Store package's alias ("manimcpp" in a terminal, a link in WindowsApps), argv[0] is not where the program and its
+// data/ and tools/ are.
+std::string program_file(const char* argv0);
 
 std::string shell_quote(const std::string& s);
 std::string tools_dir();  // folder containing sync_manim.py

@@ -27,7 +27,9 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
-#include <windows.h>  // (the registry: the Pythons installed on this computer, PEP 514. The only Windows API in this file.)
+#include <windows.h>  // (the registry: the Pythons installed on this computer, PEP 514; the Store package, Documents)
+#include <appmodel.h>
+#include <shlobj.h>
 #endif
 
 namespace fs = std::filesystem;
@@ -74,6 +76,28 @@ void prepare_environment(const std::string& executable_dir) {
     if (fs::exists(fs::path(executable_dir) / "ffmpeg.exe", ec)) {
         const char* path = std::getenv("PATH");
         _putenv_s("PATH", (executable_dir + ";" + (path ? path : "")).c_str());
+    }
+    // Installed from the Microsoft Store (an MSIX package, packaging/windows/make_msix.py): started from the Start menu
+    // it is in its own folder (or in Windows'), which cannot be written to. It works in Documents\ManimCpp then, as the
+    // installer's shortcut makes it (installer.iss), with a copy of the examples when there is none. Started from a
+    // terminal (the alias "manimcpp") it stays where it was started.
+    UINT32 name_length = 0;
+    if (GetCurrentPackageFullName(&name_length, nullptr) != APPMODEL_ERROR_NO_PACKAGE) {
+        fs::path here = fs::current_path(ec), exe = fs::path(executable_dir);
+        wchar_t windows[MAX_PATH] = {};
+        GetWindowsDirectoryW(windows, MAX_PATH);
+        auto inside = [&](const fs::path& dir) {
+            std::wstring h = here.lexically_normal().wstring(), d = dir.lexically_normal().wstring();
+            return !d.empty() && h.size() >= d.size() && _wcsnicmp(h.c_str(), d.c_str(), d.size()) == 0;
+        };
+        PWSTR docs = nullptr;
+        if ((inside(exe) || inside(fs::path(windows))) && SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Documents, 0, nullptr, &docs))) {
+            fs::path work = fs::path(docs) / "ManimCpp";
+            fs::create_directories(work, ec);
+            if (!fs::exists(work / "examples", ec)) fs::copy(exe / "examples", work / "examples", fs::copy_options::recursive, ec);
+            fs::current_path(work, ec);
+        }
+        if (docs) CoTaskMemFree(docs);
     }
 #else
     (void)executable_dir;
@@ -206,6 +230,15 @@ namespace {
 }  // namespace
 
 void set_program_path(const std::string& path) { g_program = path; }
+std::string program_file(const char* argv0) {
+#ifdef _WIN32
+    std::wstring self(32768, L'\0');
+    DWORD n = GetModuleFileNameW(nullptr, &self[0], (DWORD)self.size());
+    if (n > 0 && n < self.size()) return fs::path(self.substr(0, n)).string();
+#endif
+    std::error_code ec;
+    return fs::absolute(fs::path(argv0), ec).string();
+}
 
 // ---------------------------------------------------------------- why Python could not run a script
 namespace {

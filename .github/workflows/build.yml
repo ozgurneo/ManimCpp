@@ -141,10 +141,34 @@ jobs:
           ffmpeg=none
           if [ -f ffmpeg_dl/ffmpeg/bin/ffmpeg.exe ]; then ffmpeg=ffmpeg_dl/ffmpeg/bin/ffmpeg.exe; else echo "::warning::FFmpeg was not downloaded: the Windows downloads are made without it"; fi
           if ! ls "/c/Program Files (x86)/Inno Setup "*/ISCC.exe > /dev/null 2>&1 && ! command -v iscc > /dev/null; then choco install innosetup -y --no-progress || true; fi
-          python packaging/windows/make_zip.py --ffmpeg "$ffmpeg" --installer || {
+          python packaging/windows/make_zip.py --ffmpeg "$ffmpeg" --installer --keep-folder || {
             echo "::warning::The Windows installer was not made (Inno Setup); the .zip only"
-            python packaging/windows/make_zip.py --ffmpeg "$ffmpeg"
+            python packaging/windows/make_zip.py --ffmpeg "$ffmpeg" --keep-folder
           }
+      # The package for the Microsoft Store, from the same folder: not on the Releases page (it is not signed, so it
+      # installs only through the Store), but kept with this run for 30 days, to be uploaded in Partner Center. Its
+      # identity comes from the repository's variables MSIX_NAME, MSIX_PUBLISHER and MSIX_PUBLISHER_NAME (Settings >
+      # Secrets and variables > Actions > Variables; the values of Partner Center's "Product identity" page).
+      - name: Make the Microsoft Store package (.msix)
+        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && !github.event.repository.private }}
+        continue-on-error: true
+        shell: bash
+        env:
+          MSIX_NAME: ${{ vars.MSIX_NAME }}
+          MSIX_PUBLISHER: ${{ vars.MSIX_PUBLISHER }}
+          MSIX_PUBLISHER_NAME: ${{ vars.MSIX_PUBLISHER_NAME }}
+        run: |
+          if [ -z "$MSIX_NAME" ]; then echo "::warning::No MSIX_NAME variable: the Store package has a stand-in identity (Partner Center will not take it)"; fi
+          python packaging/windows/make_msix.py
+      - name: Keep the Store package with this run
+        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && !github.event.repository.private }}
+        continue-on-error: true
+        uses: actions/upload-artifact@v6
+        with:
+          name: windows-msix
+          path: dist/ManimCpp-Windows-x64.msix
+          if-no-files-found: warn
+          retention-days: 30
       - name: Hand them to the release job
         if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && !github.event.repository.private }}
         uses: actions/upload-artifact@v6
@@ -236,7 +260,7 @@ jobs:
               if [ -n "$setup" ]; then
                 echo "**Windows (64-bit):** download \`ManimCpp-Windows-x64-Setup.exe\` and start it: ManimCpp is then in the Start menu (no administrator rights needed; it works in Documents\\ManimCpp). To update, run a newer one."
                 echo
-                echo "Without installing: \`ManimCpp-Windows-x64.zip\` is the same program as a folder. Unpack it anywhere and start \`manimcpp.exe\`."
+                echo "Without installing: \`ManimCpp-Windows-x64.zip\` is the same program as a folder. Unpack it anywhere and start \`manimcpp-editor.exe\` (\`manimcpp.exe\` is the same with a console window, for the terminal)."
               else
                 echo "**Windows (64-bit):** download \`ManimCpp-Windows-x64.zip\`, unpack it anywhere and start \`manimcpp.exe\` in the folder ManimCpp. To update, replace the folder."
               fi

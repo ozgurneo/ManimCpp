@@ -3,6 +3,15 @@
 What is new in each version of ManimCpp, newest first. The macOS and Windows downloads on the
 [Releases](https://github.com/ozgurneo/ManimCpp/releases/latest) page are always the newest ones.
 
+## 0.1.9 (23 December 2026)
+
+- Windows: a package for the Microsoft Store (`packaging/windows/make_msix.py`, made by the GitHub workflow). Installed from
+  the Store, ManimCpp works in Documents\ManimCpp like the installed version, and `manimcpp` can be typed in a terminal.
+- Windows: started from the Start menu (installer or Store), the editor no longer opens an empty console window behind
+  it. The Start menu entry starts `manimcpp-editor.exe`; `manimcpp.exe` stays the program for the terminal.
+- Windows: `manimcpp` typed in a terminal when its folder is on PATH found neither its data nor its Python tool, and
+  scripts that compute were then imported without Python.
+
 ## 0.1.8 (23 December 2026)
 
 - Scripts that compute big pictures open now. A script that loaded its data from a NumPy file next to it and showed it as

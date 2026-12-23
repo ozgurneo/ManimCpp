@@ -53,8 +53,9 @@ Source: "{#Stage}\*"; DestDir: "{app}"; Flags: recursesubdirs ignoreversion
 Source: "{#Stage}\examples\*"; DestDir: "{userdocs}\ManimCpp\examples"; Flags: recursesubdirs onlyifdoesntexist uninsneveruninstall
 
 [Icons]
-Name: "{autoprograms}\ManimCpp"; Filename: "{app}\manimcpp.exe"; WorkingDir: "{userdocs}\ManimCpp"
-Name: "{autodesktop}\ManimCpp"; Filename: "{app}\manimcpp.exe"; WorkingDir: "{userdocs}\ManimCpp"; Tasks: desktopicon
+; manimcpp-editor.exe starts manimcpp.exe without a console window (src/app/launcher_win.cpp)
+Name: "{autoprograms}\ManimCpp"; Filename: "{app}\manimcpp-editor.exe"; WorkingDir: "{userdocs}\ManimCpp"
+Name: "{autodesktop}\ManimCpp"; Filename: "{app}\manimcpp-editor.exe"; WorkingDir: "{userdocs}\ManimCpp"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\manimcpp.exe"; WorkingDir: "{userdocs}\ManimCpp"; Description: "{cm:LaunchProgram,ManimCpp}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\manimcpp-editor.exe"; WorkingDir: "{userdocs}\ManimCpp"; Description: "{cm:LaunchProgram,ManimCpp}"; Flags: nowait postinstall skipifsilent

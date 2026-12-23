@@ -48,9 +48,10 @@ static bool load(const char* path, Project& p) {
 
 int main(int argc, char** argv) {
     startup_mark("main");
-    prepare_environment(fs::absolute(fs::path(argv[0])).parent_path().string());
-    set_executable_dir(fs::absolute(fs::path(argv[0])).parent_path().string());
-    set_program_path(fs::absolute(fs::path(argv[0])).string());
+    const fs::path program = fs::path(program_file(argv[0]));
+    prepare_environment(program.parent_path().string());
+    set_executable_dir(program.parent_path().string());
+    set_program_path(program.string());
     std::string api_path = find_data_file("manim_api.json");
     if (!manim_api().load(api_path)) std::fprintf(stderr, "note: Manim API not loaded (%s); run tools/sync_manim.py\n", manim_api().error.c_str());
     startup_mark("Manim API read (data/manim_api.json)");

@@ -27,6 +27,21 @@ Most features have a `--screenshot` test switch, listed with each.
   Inspector lists both under "Connections". "Guide": the point / direction parameter under the mouse in the Inspector (or the one
   clicked last; `param_editor` fills `g->guide_*`) is drawn into the preview with what it is measured from (ORIGIN and the scene's
   axes, the other object, a side of the object or of the frame); `--guide owner.parameter` shows it in a screenshot. `--screenshot out.png --select id --time t` shows the overlay without clicking.
+- **Python finder** (`python_finder_*` in gui.cpp; `list_pythons`, `find_python`, `python_candidates` in tasks.cpp).
+  `python_finder_tick` runs every frame: it starts a search on a thread whenever the open script, `Settings::python` or
+  `Settings::python_folders` changed, and takes the result. `python_finder_state` (looking / ready / packages missing /
+  not found) colours the word in the menu bar; `python_finder_ui` is the list, "Add a folder to search..." (the
+  system's folder dialog) and the field, used by View > Python finder and by the "This script needs Python" window.
+  A click on a line chooses that Python and no other (`Settings::python_auto` false); "Choose automatically" is the
+  first that can run the script. For the Python in use that lacks something, the finder first gives the command to run in a
+  terminal and "Refresh" (said to be the safest way), then `python_install_ui`: "Or try installing ... from here", a
+  question that is confirmed by typing "yes", then `pip install` as a `BackgroundJob` with its output shown. The
+  package names come from `pip_names()` in tasks.cpp (module -> package, well-known ones only); a module that is not
+  there is asked for, and what the user types is checked by `pip_packages_valid` before it goes into the command.
+  `--window python-install` / `python-install-run` with `MANIMCPP_TEST_PYTHON` show the two steps (the second really
+  installs: point it at a throwaway environment).
+  The choice and the folders are in `manimcpp_gui.ini` (`PythonAuto=`, `Python=`, `PythonFolder=`). `--window python-finder` with
+  `--screenshot` shows it (a screenshot waits for the search).
 - **Dropping files on the window** (`take_dropped`, GLFW's drop callback, every system): a folder becomes the Explorer's
   folder; a `.py` or `.json` is opened and the Explorer shows the folder it is in. Nothing is copied. `--drop path` with
   `--screenshot` does the same for testing.

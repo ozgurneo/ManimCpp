@@ -20,6 +20,7 @@
 #include <map>
 #include <memory>
 #include <set>
+#include <future>
 #include <sstream>
 
 #include "core/geometry.h"
@@ -200,6 +201,8 @@ struct App {
     bool py_fresh = false;     // the project was just replaced by the code: the window's text is written again at once
     double py_check_at = -1;   // when the typo check of the edited text runs (-1: nothing to check)
     std::vector<std::string> py_notes;
+    bool py_notes_open = false;      // the whole list of notes is shown (it can be thousands of lines: closed until asked for)
+    std::string py_problem_shown;    // the "Python could not run this script" note the window was last opened for
     std::vector<std::string> py_issues;  // typo check of the edited text ("did you mean ...")
     std::string py_error;
     // completion popup of the code window
@@ -646,6 +649,336 @@ static void reload_api() {
 // ======================================================================== helpers
 static ImU32 col(int r, int gg, int b, int a = 255) { return IM_COL32(r, gg, b, a); }
 static const ImVec4 kNativeColor{0.45f, 0.85f, 0.55f, 1}, kPythonColor{0.95f, 0.75f, 0.35f, 1};
+
+// ---------------------------------------------------------------- the Python finder
+// Which Pythons and environments this computer has, and whether one of them can run the open script. Looked up on a
+// thread (every Python is started once), again whenever the script, the chosen Python or the folders to search change.
+// Shown in View > Python finder, in the "This script needs Python" window, and as one word in the menu bar: red when
+// there is no Python that can be used.
+std::string pick_folder(const std::string& start);  // dialogs.cpp
+static bool reload_source();
+struct PythonFinder {
+    std::future<std::vector<PythonChoice>> looking;
+    std::vector<PythonChoice> list;
+    std::string key, list_key;
+    bool looked = false;
+};
+static PythonFinder finder;
+
+static std::string finder_script() { return fs::path(g->source_path).extension() == ".py" ? g->source_path : std::string(); }
+
+// Every frame: takes a finished search, starts one when what it depends on changed.
+static void python_finder_tick(bool wait = false) {
+    // (not the choice itself: it changes which line is used, not what the lines are; a typed Python is one more line)
+    std::string key = (g->settings.python_auto ? Settings().python : g->settings.python) + "\n" + finder_script();
+    for (auto& f : g->settings.python_folders) key += "\n" + f;
+    auto ready = [&] { return finder.looking.valid() && (wait || finder.looking.wait_for(std::chrono::seconds(0)) == std::future_status::ready); };
+    if (ready()) { finder.list = finder.looking.get(); finder.list_key = finder.key; finder.looked = true; }
+    if (key != finder.key && !finder.looking.valid()) {
+        finder.key = key;
+        finder.looked = false;
+        finder.looking = std::async(std::launch::async, [settings = g->settings, script = finder_script()] {
+            auto list = list_pythons(settings, script);
+            glfwPostEmptyEvent();
+            return list;
+        });
+        if (wait && ready()) { finder.list = finder.looking.get(); finder.list_key = finder.key; finder.looked = true; }
+    }
+}
+
+// 0: still looking, 1: a Python that can run the open script (or any Python, with no script open), 2: Pythons, but
+// none has what the script imports, 3: no Python at all.
+// The line of the list that runs the script: the chosen Python, or with "Choose automatically" the first that can.
+static const PythonChoice* python_finder_used() {
+    if (!finder.looked) return nullptr;
+    for (auto& c : finder.list) {
+        if (g->settings.python_auto ? c.starts && c.missing.empty() : c.path == g->settings.python) return &c;
+    }
+    return nullptr;
+}
+
+static int python_finder_state() {
+    if (!finder.looked) return 0;
+    if (const PythonChoice* used = python_finder_used()) return !used->starts ? 3 : used->missing.empty() ? 1 : 2;
+    if (!g->settings.python_auto) return 3;  // (a chosen Python that is not in the list: it was typed and is not there)
+    for (auto& c : finder.list) if (c.starts) return 2;
+    return 3;
+}
+
+// What a Python is called for the user: the environment's name (conda's envs/<name>, a virtual environment's folder),
+// else what the path says.
+static std::string python_env_name(const std::string& python) {
+    fs::path p = fs::u8path(python);
+    if (!p.has_parent_path()) return python;  // a command on PATH
+    fs::path dir = p.parent_path();
+    std::string leaf = dir.filename().string();
+    if (leaf == "bin" || leaf == "Scripts") dir = dir.parent_path();
+    if (dir == dir.root_path() || dir.filename().empty() || dir == "/usr" || dir == "/usr/local" || dir == "/opt/homebrew") return python;
+    return dir.filename().u8string();
+}
+
+// Installing what a Python lacks, asked for from the finder. Three steps in one window: the question (what goes where,
+// confirmed by typing "yes", so that a stray click installs nothing), pip's output while it runs, and the result.
+struct PythonInstall {
+    BackgroundJob job;
+    std::string python, missing, typed;
+    std::string packages, unknown;  // what pip is asked for (the user can change it), the modules whose package is not known
+    int stage = 0;  // 0 the question, 1 pip runs, 2 done
+    bool open = false;
+};
+static PythonInstall py_install;
+
+static void python_install_ui() {
+    PythonInstall& in = py_install;
+    if (in.open) { ImGui::OpenPopup("Install the missing libraries?"); in.open = false; }
+    ImGui::SetNextWindowSize(ImVec2(ImGui::GetFontSize() * 40, 0), ImGuiCond_Appearing);
+    if (!ImGui::BeginPopupModal("Install the missing libraries?", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) return;
+    const std::string name = python_env_name(in.python);
+    const std::string& packages = in.packages;
+    if (in.stage == 1 && !in.job.running()) in.stage = 2;
+    ImGui::PushTextWrapPos(ImGui::GetFontSize() * 38);
+    if (in.stage == 0) {
+        ImGui::TextDisabled("Installing them yourself in a terminal is the safest way: you see and decide every step. If you would "
+                            "rather have ManimCpp try it from here:");
+        ImGui::Spacing();
+        ImGui::TextUnformatted("Are you sure that you want to install");
+        // the names as pip knows them: filled in where ManimCpp knows them, typed by the user where it does not
+        ImGui::SetNextItemWidth(ImGui::GetFontSize() * 30);
+        ImGui::InputText("##packages", &in.packages);
+        if (!in.unknown.empty())
+            ImGui::TextColored({1, 0.72f, 0.35f, 1}, "The script also imports \"%s\", and ManimCpp does not know what its package is called (it is "
+                               "not always the import's name). Add the name pip knows it by above, as its documentation says, or install it "
+                               "yourself.", in.unknown.c_str());
+        const bool valid = pip_packages_valid(in.packages);
+        if (!valid && !in.packages.empty()) ImGui::TextColored({1, 0.45f, 0.4f, 1}, "Only package names, separated by spaces.");
+        ImGui::Text("into the environment \"%s\", which is installed in", name.c_str());
+        ImGui::TextColored({0.6f, 0.85f, 1, 1}, "    %s", in.python.c_str());
+        ImGui::Spacing();
+        ImGui::TextDisabled("They are downloaded from the Python Package Index (pypi.org) with this command, which changes that "
+                            "environment and nothing else:");
+        ImGui::TextDisabled("    %s", pip_install_command(in.python, valid ? in.packages : "...").c_str());
+        ImGui::Spacing();
+        ImGui::TextUnformatted("Type  yes  and press Enter to install.");
+        ImGui::PopTextWrapPos();
+        if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
+        ImGui::SetNextItemWidth(ImGui::GetFontSize() * 8);
+        bool entered = ImGui::InputText("##yes", &in.typed, ImGuiInputTextFlags_EnterReturnsTrue);
+        std::string typed = in.typed;
+        for (auto& ch : typed) ch = (char)std::tolower((unsigned char)ch);
+        while (!typed.empty() && typed.back() == ' ') typed.pop_back();
+        const bool yes = typed == "yes" && valid;
+        ImGui::SameLine();
+        ImGui::BeginDisabled(!yes);
+        bool go = ImGui::Button("Install", ImVec2(110, 0));
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel", ImVec2(110, 0))) ImGui::CloseCurrentPopup();
+        if (yes && (go || entered)) {
+            in.stage = 1;
+            in.job.start("Install " + packages, pip_install_command(in.python, in.packages), [](int) { glfwPostEmptyEvent(); });
+        }
+    } else {
+        const bool running = in.stage == 1, ok = in.job.exit_code() == 0;
+        if (running) ImGui::Text("Installing %s into \"%s\" ...", packages.c_str(), name.c_str());
+        else if (ok) ImGui::TextColored({0.45f, 0.85f, 0.5f, 1}, "Installed %s into \"%s\".", packages.c_str(), name.c_str());
+        else ImGui::TextColored({1, 0.45f, 0.4f, 1}, "pip could not install them (it ended with code %d). What it said is below.", in.job.exit_code());
+        ImGui::PopTextWrapPos();
+        // what pip prints, as it prints it
+        if (ImGui::BeginChild("##pip", ImVec2(ImGui::GetFontSize() * 38, ImGui::GetTextLineHeightWithSpacing() * 10), ImGuiChildFlags_Borders)) {
+            ImGui::TextUnformatted(in.job.log().c_str());
+            if (running) ImGui::SetScrollHereY(1.0f);
+        }
+        ImGui::EndChild();
+        if (running) {
+            ImGui::TextDisabled("This can take a minute.");
+            glfwPostEmptyEvent();  // (frames keep coming: the output grows)
+        } else {
+            static bool refreshed = false;
+            if (!refreshed) { finder.key.clear(); refreshed = true; }  // the list is looked up again: this Python has more now
+            if (ok && !finder_script().empty()) {
+                if (ImGui::Button("Run the script again", ImVec2(200, 0))) { refreshed = false; ImGui::CloseCurrentPopup(); g->py_problem_shown.clear(); reload_source(); }
+                ImGui::SameLine();
+            }
+            if (ImGui::Button("Close", ImVec2(110, 0))) { refreshed = false; ImGui::CloseCurrentPopup(); }
+            if (!ok) { ImGui::SameLine(); if (ImGui::Button("Copy what pip said")) ImGui::SetClipboardText(in.job.log().c_str()); }
+        }
+    }
+    ImGui::EndPopup();
+}
+
+// The list (a click chooses), the folders to search, and the field for a Python that is somewhere else.
+static void python_finder_ui() {
+    const int state = python_finder_state();
+    const std::string script = finder_script().empty() ? std::string() : fs::path(finder_script()).filename().string();
+    const bool automatic = g->settings.python_auto;
+    const PythonChoice* used = python_finder_used();
+    if (state == 0) ImGui::TextDisabled("Looking for Python on this computer ...");
+    else if (state == 1) ImGui::TextColored({0.45f, 0.85f, 0.5f, 1}, script.empty() ? "Python found." : "The Python marked \"in use\" can run %s.", script.c_str());
+    else if (state == 2 && automatic) ImGui::TextColored({1, 0.45f, 0.4f, 1}, "Python found, but none has what %s imports.", script.c_str());
+    else if (state == 2) ImGui::TextColored({1, 0.45f, 0.4f, 1}, "The chosen Python does not have what %s imports.", script.c_str());
+    else if (automatic) ImGui::TextColored({1, 0.45f, 0.4f, 1}, "No Python found on this computer.");
+    else ImGui::TextColored({1, 0.45f, 0.4f, 1}, "The chosen Python does not start.");
+    // Automatic: the first Python that has what the script needs. Off: the one that is clicked, and no other, also
+    // when it cannot run the script (which then fails and says what is missing).
+    bool auto_box = automatic;
+    if (ImGui::Checkbox("Choose automatically (the first Python that has what the script needs)", &auto_box)) {
+        g->settings.python_auto = auto_box;
+        if (auto_box) g->settings.python = Settings().python;
+        else if (used) g->settings.python = used->path;
+        ImGui::MarkIniSettingsDirty();
+    }
+    ImGui::SetItemTooltip("On: ManimCpp picks. Off, or after a click on a line: only that Python is used,\n"
+                          "and a script it cannot run is not run with another one.");
+    const float row = ImGui::GetTextLineHeightWithSpacing();
+    if (ImGui::BeginChild("##pythons", ImVec2(-FLT_MIN, row * std::clamp((float)finder.list.size() + 0.5f, 2.f, 7.5f)), ImGuiChildFlags_Borders)) {
+        const char* home = std::getenv(
+#ifdef _WIN32
+            "USERPROFILE"
+#else
+            "HOME"
+#endif
+        );
+        for (size_t k = 0; k < finder.list.size(); ++k) {
+            const PythonChoice& c = finder.list[k];
+            std::string shown = c.path;
+            if (home && *home && shown.rfind(home, 0) == 0) shown = "~" + shown.substr(std::strlen(home));
+            // what it lacks first (it must stay in sight), then the path, a long one cut at its start
+            const std::string status = !c.starts ? "does not start" : c.missing.empty() ? "ready" : "missing: " + c.missing;
+            const ImVec4 colour = !c.starts ? ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled)
+                                : c.missing.empty() ? ImVec4(0.45f, 0.85f, 0.5f, 1) : ImVec4(1, 0.6f, 0.45f, 1);
+            const size_t room = 50;
+            if (shown.size() > room) {
+                size_t from = shown.size() - room;
+                while (from < shown.size() && ((unsigned char)shown[from] & 0xC0) == 0x80) ++from;  // (a whole UTF-8 character)
+                shown = "..." + shown.substr(from);
+            }
+            ImGui::PushID((int)k);
+            if (ImGui::Selectable("##choose", &c == used, ImGuiSelectableFlags_NoAutoClosePopups)) {
+                g->settings.python = c.path;  // this one and no other
+                g->settings.python_auto = false;
+                ImGui::MarkIniSettingsDirty();
+            }
+            ImGui::SetItemTooltip("%s\nClick to use this one, and only this one.", c.path.c_str());
+            ImGui::SameLine(0, 0);
+            ImGui::TextColored(colour, "%s", status.c_str());
+            ImGui::SameLine(ImGui::GetFontSize() * 11);
+            ImGui::TextUnformatted(shown.c_str());
+            if (&c == used) { ImGui::SameLine(); ImGui::TextColored({0.6f, 0.85f, 1, 1}, automatic ? "  in use (automatic)" : "  in use (chosen)"); }
+            ImGui::PopID();
+        }
+    }
+    ImGui::EndChild();
+    // The Python in use lacks something. The safest way is said first: the user installs it in a terminal (the command is
+    // there to copy) and has the list looked up again. Installing from here is the second choice, and asked about first.
+    if (used && used->starts && !used->missing.empty()) {
+        std::string unknown;
+        const std::string packages = pip_packages(used->missing, &unknown), env = python_env_name(used->path);
+        ImGui::PushTextWrapPos(0);
+        ImGui::TextUnformatted("The safest way: install the missing libraries yourself in a terminal, then press Refresh.");
+        ImGui::PopTextWrapPos();
+        if (!packages.empty()) {
+            const std::string command = pip_install_command(used->path, packages);
+            if (ImGui::SmallButton("Copy##pip")) { ImGui::SetClipboardText(command.c_str()); set_status("Copied: paste it into the Terminal"); }
+            ImGui::SameLine();
+            ImGui::PushTextWrapPos(0);
+            ImGui::TextColored({0.6f, 0.85f, 1, 1}, "%s", command.c_str());
+            ImGui::PopTextWrapPos();
+        }
+        if (!unknown.empty()) {
+            ImGui::PushTextWrapPos(0);
+            ImGui::TextDisabled("(ManimCpp does not know what the package of \"%s\" is called: its documentation says how to install it.)", unknown.c_str());
+            ImGui::PopTextWrapPos();
+        }
+        if (ImGui::Button("Refresh")) finder.key.clear();
+        ImGui::SetItemTooltip("Looks at every Python again: press it after installing something.");
+        ImGui::SameLine();
+        if (ImGui::Button(("Or try installing into \"" + env + "\" from here...").c_str())) {
+            py_install.python = used->path;
+            py_install.missing = used->missing;
+            py_install.packages = packages;
+            py_install.unknown = unknown;
+            py_install.typed.clear();
+            py_install.stage = 0;
+            py_install.open = true;
+        }
+        ImGui::SetItemTooltip("ManimCpp runs the same command for you. Nothing is installed before you have confirmed it.");
+        ImGui::Separator();
+    } else if (automatic && state == 2) {
+        ImGui::TextDisabled("Click the Python the libraries should go into: how to install them appears here.");
+    }
+    python_install_ui();
+    // somewhere else: the system's folder window; that folder and the folders in it are searched, and remembered
+    if (!(used && used->starts && !used->missing.empty())) {  // (there is one above while something is missing)
+        if (ImGui::Button("Refresh")) finder.key.clear();
+        ImGui::SetItemTooltip("Looks at every Python again: press it after installing a Python or a library.");
+        ImGui::SameLine();
+    }
+    if (ImGui::Button("Add a folder to search...")) {
+        std::string dir = pick_folder(g->settings.python_folders.empty() ? std::string() : g->settings.python_folders.back());
+        if (!dir.empty() && std::find(g->settings.python_folders.begin(), g->settings.python_folders.end(), dir) == g->settings.python_folders.end()) {
+            g->settings.python_folders.push_back(dir);
+            ImGui::MarkIniSettingsDirty();
+        }
+    }
+    ImGui::SetItemTooltip("Python or a virtual environment that is not in the list: choose the folder it is in\n"
+                          "(the environment's own folder, or the folder that holds several).\n"
+                          "What is found there is added to the list, and the folder is searched from now on.");
+    for (size_t k = 0; k < g->settings.python_folders.size(); ++k) {
+        ImGui::SameLine();
+        ImGui::PushID((int)k + 1000);
+        std::string name = fs::u8path(g->settings.python_folders[k]).filename().u8string();
+        bool remove = ImGui::SmallButton((name + "  x").c_str());
+        ImGui::SetItemTooltip("%s\nClick to stop searching this folder.", g->settings.python_folders[k].c_str());
+        ImGui::PopID();
+        if (remove) { g->settings.python_folders.erase(g->settings.python_folders.begin() + k); ImGui::MarkIniSettingsDirty(); break; }
+    }
+    // a Python that is in no list: its command or full path, typed; it is then the chosen one
+    ImGui::BeginDisabled(automatic);
+    ImGui::SetNextItemWidth(ImGui::GetFontSize() * 24);
+    if (ImGui::InputText("Chosen Python", &g->settings.python)) ImGui::MarkIniSettingsDirty();
+    ImGui::EndDisabled();
+    ImGui::SetItemTooltip(automatic ? "Switch \"Choose automatically\" off (or click a line) to choose a Python yourself."
+                                    : "The command or the full path of the Python that is used. One that is not in the list can be typed here.");
+    if (g->settings.python.empty()) g->settings.python = Settings().python;
+}
+
+// The window of View > Python finder (and of a click on "Python" in the menu bar).
+static void python_finder_window() {
+    if (!g->show_settings) return;
+    ImGui::SetNextWindowSize(ImVec2(ImGui::GetFontSize() * 40, 0), ImGuiCond_FirstUseEver);
+    if (ImGui::Begin("Python finder", &g->show_settings, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::PushTextWrapPos(ImGui::GetFontSize() * 38);
+        ImGui::TextDisabled("Ordinary Manim scripts need no Python. A script that computes what it draws (NumPy, SciPy ...) is run once with "
+                            "one of these, which must have the packages the script imports.");
+        ImGui::PopTextWrapPos();
+        python_finder_ui();
+        if (!finder_script().empty() && ImGui::Button("Run the script again", ImVec2(200, 0))) { g->py_problem_shown.clear(); reload_source(); }
+    }
+    ImGui::End();
+}
+
+// Why Python could not run the script, for the user: the sentence, the commands that put it right (each with a button
+// that copies it), and what Python itself said.
+static void python_problem_text(const PythonProblem& p) {
+    ImGui::PushTextWrapPos(0);
+    ImGui::TextColored({1, 0.72f, 0.35f, 1}, "This script could not be run, so the preview is empty or incomplete.");
+    ImGui::TextUnformatted(p.what.c_str());
+    ImGui::PopTextWrapPos();
+    std::istringstream commands(p.command);
+    int k = 0;
+    for (std::string c; std::getline(commands, c); ++k) {
+        ImGui::PushID(k);
+        if (ImGui::SmallButton("Copy")) { ImGui::SetClipboardText(c.c_str()); set_status("Copied: paste it into the Terminal"); }
+        ImGui::SameLine();
+        ImGui::TextColored({0.6f, 0.85f, 1, 1}, "%s", c.c_str());
+        ImGui::PopID();
+    }
+    if (!p.detail.empty()) {
+        ImGui::PushTextWrapPos(0);
+        ImGui::TextDisabled("Python said: %s", p.detail.c_str());
+        ImGui::PopTextWrapPos();
+    }
+}
 
 // A line of text that a click copies to the clipboard: the warnings and notes, which one wants to paste into a search or a
 // message.
@@ -3799,7 +4132,8 @@ static void python_window() {
 
         bool has_notes = !g->py_notes.empty() || !g->py_error.empty() || !g->py_issues.empty();
         float notes_h = has_notes ? ImGui::GetTextLineHeightWithSpacing() *
-                                        (float)std::min<size_t>(9, g->py_notes.size() + g->py_issues.size() + 3) : 0;
+                                        (python_problem(g->py_notes) ? 9.f : g->py_notes_open ? 9.f :
+                                         (float)std::min<size_t>(9, g->py_notes.size() + g->py_issues.size() + 3)) : 0;
         if (g->py_refocus) { ImGui::SetKeyboardFocusHere(); g->py_refocus = false; }
         // While the list is open, Esc closes the list; without this the text box would take
         // Esc as "cancel editing" and restore the text from before it got the focus.
@@ -3834,31 +4168,50 @@ static void python_window() {
             apply = true;
         if (has_notes) {
             ImGui::BeginChild("##notes", ImVec2(-FLT_MIN, -FLT_MIN));
-            // every line is copied by a click on it, all of them by the button
-            if (ImGui::SmallButton("Copy all")) {
-                std::string all = g->py_error.empty() ? "" : "Cannot apply: " + g->py_error + "\n";
-                for (auto& n : g->py_issues) all += n + "\n";
-                for (auto& n : g->py_notes) all += n + "\n";
-                ImGui::SetClipboardText(all.c_str());
-                set_status("Copied to the clipboard");
+            // Python could not run the script: that is the reason for everything below it, so it is said first and in full
+            PythonProblem problem;
+            const bool blocked = python_problem(g->py_notes, &problem);
+            if (blocked) python_problem_text(problem);
+            // The notes themselves can be thousands of lines (a loop written out step by step): a count, and all of them
+            // only when asked for. Every line is copied by a click on it, all of them by the button.
+            const size_t first_note = blocked ? 1 : 0, n_notes = g->py_notes.size() - first_note;
+            const size_t n_lines = n_notes + g->py_issues.size() + (g->py_error.empty() ? 0 : 1);
+            const bool few = n_lines <= 6;
+            if (n_lines) {
+                if (!few) {
+                    if (ImGui::SmallButton(g->py_notes_open ? "Hide the details" : ("Show all " + std::to_string(n_lines) + " details").c_str()))
+                        g->py_notes_open = !g->py_notes_open;
+                    ImGui::SameLine();
+                }
+                if (ImGui::SmallButton("Copy all")) {
+                    std::string all = g->py_error.empty() ? "" : "Cannot apply: " + g->py_error + "\n";
+                    for (auto& n : g->py_issues) all += n + "\n";
+                    for (auto& n : g->py_notes) all += n + "\n";
+                    ImGui::SetClipboardText(all.c_str());
+                    set_status("Copied to the clipboard");
+                }
+                ImGui::SameLine();
+                if (few || g->py_notes_open) ImGui::TextDisabled("or click a line to copy it");
+                else ImGui::TextDisabled("%zu possible mistake(s), %zu line(s) the editor has no step for", g->py_issues.size(), n_notes);
             }
-            ImGui::SameLine();
-            ImGui::TextDisabled("or click a line to copy it");
             if (!g->py_error.empty()) copyable_text({1, 0.5f, 0.4f, 1}, "Cannot apply: " + g->py_error);
-            for (auto& n : g->py_issues) copyable_text({1, 0.6f, 0.45f, 1}, n);
-            if (!g->py_notes.empty())
-                ImGui::TextDisabled("Lines the editor has no step for (kept as Python code steps, rendered only by Python Manim):");
-            // (a note can hold a whole table of numbers, and there can be thousands: the start of each, the first 200)
-            size_t shown = 0;
-            for (auto& n : g->py_notes) {
-                if (++shown > 200) { ImGui::TextDisabled("... and %zu more (Copy all has them)", g->py_notes.size() - 200); break; }
-                size_t cut = std::min(n.find('\n'), (size_t)300);
-                while (cut < n.size() && ((unsigned char)n[cut] & 0xC0) == 0x80) --cut;  // (a whole UTF-8 character)
-                if (cut >= n.size()) { copyable_text(ImGui::GetStyleColorVec4(ImGuiCol_Text), n, true); continue; }
-                ImGui::Bullet();
-                ImGui::TextUnformatted((n.substr(0, cut) + " ...").c_str());
-                if (ImGui::IsItemHovered()) { ImGui::SetMouseCursor(ImGuiMouseCursor_Hand); ImGui::SetTooltip("Click to copy (all of it)"); }
-                if (ImGui::IsItemClicked()) { ImGui::SetClipboardText(n.c_str()); set_status("Copied to the clipboard"); }
+            if (few || g->py_notes_open) {
+                for (auto& n : g->py_issues) copyable_text({1, 0.6f, 0.45f, 1}, n);
+                if (n_notes)
+                    ImGui::TextDisabled("Lines the editor has no step for (kept as Python code steps, rendered only by Python Manim):");
+                // (a note can hold a whole table of numbers, and there can be thousands: the start of each, the first 200)
+                size_t shown = 0;
+                for (size_t k = first_note; k < g->py_notes.size(); ++k) {
+                    const std::string& n = g->py_notes[k];
+                    if (++shown > 200) { ImGui::TextDisabled("... and %zu more (Copy all has them)", n_notes - 200); break; }
+                    size_t cut = std::min(n.find('\n'), (size_t)300);
+                    while (cut < n.size() && ((unsigned char)n[cut] & 0xC0) == 0x80) --cut;  // (a whole UTF-8 character)
+                    if (cut >= n.size()) { copyable_text(ImGui::GetStyleColorVec4(ImGuiCol_Text), n, true); continue; }
+                    ImGui::Bullet();
+                    ImGui::TextUnformatted((n.substr(0, cut) + " ...").c_str());
+                    if (ImGui::IsItemHovered()) { ImGui::SetMouseCursor(ImGuiMouseCursor_Hand); ImGui::SetTooltip("Click to copy (all of it)"); }
+                    if (ImGui::IsItemClicked()) { ImGui::SetClipboardText(n.c_str()); set_status("Copied to the clipboard"); }
+                }
             }
             ImGui::EndChild();
         }
@@ -4696,6 +5049,31 @@ static void explorer_popups() {
         if (ImGui::Button("Cancel")) ImGui::CloseCurrentPopup();
         ImGui::EndPopup();
     }
+    {   // A script that Python could not run: said once, in a window of its own, when the script is opened
+        PythonProblem problem;
+        bool blocked = python_problem(g->py_notes, &problem);
+        const std::string key = blocked ? g->source_path + "\n" + g->py_notes[0] : "";
+        if (key != g->py_problem_shown) {
+            g->py_problem_shown = key;
+            if (blocked) ImGui::OpenPopup("This script needs Python");
+        }
+        ImGui::SetNextWindowSize(ImVec2(ImGui::GetFontSize() * 38, 0), ImGuiCond_Appearing);
+        if (ImGui::BeginPopupModal("This script needs Python", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+            if (blocked) python_problem_text(problem);
+            ImGui::Spacing();
+            ImGui::PushTextWrapPos(0);
+            ImGui::TextDisabled("Paste a command into the Terminal, or choose a Python below, then press \"Run the script again\". "
+                                "The full list of details is in View > Python code.");
+            ImGui::PopTextWrapPos();
+            ImGui::Separator();
+            python_finder_ui();
+            bool again = ImGui::Button("Run the script again", ImVec2(200, 0));
+            ImGui::SameLine();
+            if (ImGui::Button("Close", ImVec2(120, 0)) || again || !blocked) ImGui::CloseCurrentPopup();
+            if (again) { g->py_problem_shown.clear(); reload_source(); }
+            ImGui::EndPopup();
+        }
+    }
     if (g->ask_switch) { ImGui::OpenPopup("Unsaved changes"); g->ask_switch = false; }
     if (ImGui::BeginPopupModal("Unsaved changes", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
         std::string cur = g->path.empty() ? "The scene" : fs::path(g->path).filename().string();
@@ -4727,11 +5105,17 @@ static void state_line(ImGuiContext*, ImGuiSettingsHandler*, void*, const char* 
     else if (std::strncmp(line, "Trackers=", 9) == 0) g->show_trackers = std::atoi(line + 9) != 0;
     else if (std::strncmp(line, "Follow=", 7) == 0) g->follow = std::atoi(line + 7) != 0;
     else if (std::strncmp(line, "Fast=", 5) == 0) g->cache.fast = std::atoi(line + 5) != 0;
+    else if (std::strncmp(line, "Python=", 7) == 0 && line[7]) g->settings.python = line + 7;
+    else if (std::strncmp(line, "PythonFolder=", 13) == 0 && line[13]) g->settings.python_folders.push_back(line + 13);
+    else if (std::strncmp(line, "PythonAuto=", 11) == 0) g->settings.python_auto = std::atoi(line + 11) != 0;
 }
 static void state_write(ImGuiContext*, ImGuiSettingsHandler* h, ImGuiTextBuffer* buf) {
     if (!g) return;
-    buf->appendf("[%s][State]\nFolder=%s\nExplorer=%d\nLinks=%d\nTrackers=%d\nFollow=%d\nFast=%d\n\n", h->TypeName, g->folder.c_str(), g->show_explorer ? 1 : 0,
+    buf->appendf("[%s][State]\nFolder=%s\nExplorer=%d\nLinks=%d\nTrackers=%d\nFollow=%d\nFast=%d\n", h->TypeName, g->folder.c_str(), g->show_explorer ? 1 : 0,
                  g->show_links ? 1 : 0, g->show_trackers ? 1 : 0, g->follow ? 1 : 0, g->cache.fast ? 1 : 0);
+    if (!g->settings.python_auto) buf->appendf("PythonAuto=0\nPython=%s\n", g->settings.python.c_str());  // (only when one was chosen)
+    for (auto& f : g->settings.python_folders) buf->appendf("PythonFolder=%s\n", f.c_str());
+    buf->appendf("\n");
 }
 
 // One of the three window buttons of the own title bar (0 minimize, 1 maximize / restore, 2 close), drawn with lines.
@@ -4811,6 +5195,7 @@ static void menu_bar() {
             ImGui::MenuItem("Mini player", "F10", &g->player);
             ImGui::MenuItem("Full screen", "F11", &g->fullscreen);
             ImGui::MenuItem("Python code", nullptr, &g->show_python);
+            ImGui::MenuItem("Python finder", nullptr, &g->show_settings);
             ImGui::MenuItem("Job log", nullptr, &g->show_log);
             if (ImGui::MenuItem("Editor view (all objects)", nullptr, &g->editor_view)) g->dirty_render = true;
             ImGui::EndMenu();
@@ -4834,6 +5219,19 @@ static void menu_bar() {
         if (ImGui::MenuItem((follow + "###follow").c_str())) set_follow(!g->follow);
         ImGui::PopStyleColor();
         ImGui::SetItemTooltip("On: the scene is read again whenever its file is saved outside (in VS Code),\nand nothing can be changed here. Click to switch.");
+        {   // the Python finder in one word: red when no Python can be used; a click opens it
+            const int state = python_finder_state();
+            const char* word = state == 0 ? "Python: looking###python" : state == 1 ? "Python: ready###python"
+                             : state == 2 ? "Python: packages missing###python" : "Python: not found###python";
+            ImGui::PushStyleColor(ImGuiCol_Text, state == 1 ? ImVec4(0.45f, 0.85f, 0.5f, 1) : state == 0 ? ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled)
+                                                                                                          : ImVec4(1, 0.35f, 0.3f, 1));
+            if (ImGui::MenuItem(word)) g->show_settings = !g->show_settings;
+            ImGui::PopStyleColor();
+            ImGui::SetItemTooltip(state == 1 ? "A Python that can run scripts which compute was found. Click for the Python finder."
+                                : state == 0 ? "Looking for Python on this computer ..."
+                                : state == 2 ? "No Python on this computer has the packages the open script imports.\nClick for the Python finder: it lists them and what each is missing."
+                                             : "No Python was found. Ordinary Manim scripts open without it; a script that computes does not.\nClick for the Python finder.");
+        }
         if (!g->watch_error.empty()) ImGui::TextColored(ImVec4(1, 0.45f, 0.4f, 1), "file not read: %s", g->watch_error.c_str());
         else if (g->watch_changed && !g->follow) ImGui::TextColored(ImVec4(1, 0.8f, 0.3f, 1), "file changed on disk (Ctrl+R)");
         // status on the right
@@ -5047,6 +5445,13 @@ int run_gui(const GuiOptions& opt) {
     app.show_python = opt.window == "python" || opt.window == "apply";
     app.show_sync = opt.window == "sync";
     app.show_render = opt.window == "render";
+    app.show_settings = opt.window.rfind("python-", 0) == 0;
+    // (testing) "python-install": the Python named by MANIMCPP_TEST_PYTHON is the chosen one and the question about
+    // installing what it lacks is open; "python-install-run": it is answered with yes, and the screenshot waits for pip.
+    if (opt.window.rfind("python-install", 0) == 0 && std::getenv("MANIMCPP_TEST_PYTHON")) {
+        app.settings.python = std::getenv("MANIMCPP_TEST_PYTHON");
+        app.settings.python_auto = false;
+    }
     if (opt.window == "trackers") app.show_trackers = true;
 
     int frame_no = 0, frame_count = 0;
@@ -5175,6 +5580,7 @@ int run_gui(const GuiOptions& opt) {
         watch_tick();
         if (vscode_failed.exchange(0)) set_status("Could not start VS Code: is 'code' on PATH? (VS Code: \"Shell Command: Install 'code' command in PATH\")");
         shortcuts();
+        python_finder_tick(!opt.screenshot_path.empty());  // (a screenshot waits for the list)
         take_dropped();
         if (!app.fullscreen && !app.player) menu_bar();
         else window_titlebar_layout(0, 0, 0);
@@ -5249,6 +5655,7 @@ int run_gui(const GuiOptions& opt) {
         }
 
         python_window();
+        python_finder_window();
         sync_window();
         render_window();
         log_window();
@@ -5299,6 +5706,26 @@ int run_gui(const GuiOptions& opt) {
         ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
 
         if (!opt.screenshot_path.empty()) ++frame_no;
+        if (!opt.screenshot_path.empty() && opt.window.rfind("python-install", 0) == 0 && frame_no >= 3 && ImGui::GetTime() < 240) {
+            static int step = 0;
+            const PythonChoice* used = python_finder_used();
+            if (step == 0 && used && !used->missing.empty()) {
+                py_install.python = used->path; py_install.missing = used->missing; py_install.stage = 0; py_install.open = true;
+                py_install.packages = pip_packages(used->missing, &py_install.unknown);
+                py_install.typed = opt.window == "python-install-run" ? "yes" : "";
+                step = 1;
+                frame_no = 3;
+            } else if (step >= 1 && step < 12 && opt.window == "python-install-type") {  // the keys y, e, s as the keyboard sends them
+                if (step == 5) io.AddInputCharacter('y');
+                if (step == 7) io.AddInputCharacter('e');
+                if (step == 9) io.AddInputCharacter('s');
+                ++step;
+                frame_no = 3;
+            } else if (step == 1 && opt.window == "python-install-run") {
+                if (py_install.stage == 0) { py_install.stage = 1; py_install.job.start("Install", pip_install_command(py_install.python, py_install.packages)); }
+                if (py_install.stage != 2) frame_no = 3; else step = 2;
+            }
+        }
         if (!opt.render_cache.empty() && frame_no == 3 && !app.cache.used) { app.cache.fast = opt.render_cache == "fast"; cache_start(); }
         if (!opt.render_cache.empty() && frame_no >= 3 && cache_running()) frame_no = 3;  // wait for the render, then three more frames
         if (!opt.screenshot_path.empty() && app.show_trackers && frame_no >= 3 && app.tr_job) frame_no = 3;  // wait for the curves

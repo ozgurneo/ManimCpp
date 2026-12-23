@@ -112,6 +112,10 @@ For a Mac with Apple Silicon (M1 or newer) there is a ready application, rebuilt
    System Settings > Privacy & Security, scroll down and click **Open Anyway** (or run
    `xattr -dr com.apple.quarantine /Applications/ManimCpp.app` in the Terminal).
 
+Ordinary Manim scripts open with nothing else installed. A script that computes what it draws (NumPy, SciPy ...) is
+run once with Python, so it needs Python with the packages it imports: on a new Mac, `xcode-select --install`, then
+`python3 -m pip install numpy scipy` (the editor shows the exact commands when something is missing).
+
 FFmpeg is inside the application, so video export works as it is. Formulas (`MathTex`, `Tex`) need LaTeX on the Mac
 (MacTeX), "Render with Python Manim" needs Python with Manim. Started from the Finder, ManimCpp works in the folder
 `ManimCpp` in your home folder: videos go to `ManimCpp/media`, the example scenes are in `ManimCpp/examples`.

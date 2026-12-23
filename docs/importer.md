@@ -80,6 +80,12 @@ from its text. For these `import_script` (`src/app/tasks.cpp`; the editor, and e
    script. `manim` is a stand-in module there (classes made from `data/manim_api.json`): nothing is drawn, every
    constructor, method call and `self.play` is written down as one plain statement with its values worked out. Manim is
    not needed, only what the script imports besides it.
+   Which Python: `find_python` (tasks.cpp) tries the configured command and then the usual places (Homebrew,
+   python.org, Anaconda / Miniconda, pyenv, the system's; `python_candidates`) and takes the first that imports what
+   the script imports. On macOS `/usr/bin/python3` is not started while Apple's developer tools are missing (it would
+   only open Apple's install window). When the run fails, the first note is `python_failed_note`'s: Python missing, a
+   package missing, or an error in the script, with the commands that put it right; the editor shows that note in a
+   window of its own (`python_problem`), with a field for another Python and "Try again". A failed run is not cached.
 3. The flattened text is imported; it is straight-line code, which the importer reads without loss.
 
 What only the engine knows stays an expression in the flattened text (`Sym`): `ax.c2p(1, 2)`, `line.get_end()`,

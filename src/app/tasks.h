@@ -23,6 +23,11 @@ struct Settings {
 #else
     std::string python = "python3";   // used for Manim and tools/sync_manim.py
 #endif
+    // Which Python runs a script that computes. true: the first one found that has what the script imports (`python`
+    // is tried first). false: `python` and no other; the user chose it, and a script it cannot run fails and says so.
+    bool python_auto = true;
+    // Folders the user pointed at to look for more Pythons and environments in (each one, and the folders inside it)
+    std::vector<std::string> python_folders;
     std::string ffmpeg = "ffmpeg";
     // H.264 encoder for the C++ render: "auto" uses the GPU's hardware encoder when ffmpeg has a
     // working one (NVIDIA nvenc, Intel qsv, AMD amf, Apple videotoolbox) and libx264 otherwise.
@@ -107,6 +112,30 @@ private:
 // imports (NumPy, SciPy ...), not Manim. Without Python, or when that run fails, the first result stays (a note says why).
 // `stage` is told what is being done (shown while the editor waits). Safe to call on a background thread.
 // `module_dir`: a folder the script's own imports are also looked for in (the script is a copy of text from elsewhere).
+// When Python could not run the script, the FIRST note import_script gives says so, in a form the editor shows on its
+// own instead of among thousands of others. python_problem reads it back: `what` is the sentence for the user (Python is
+// not installed / a package the script imports is missing / Python stopped with an error), `command` what to type in a
+// terminal to put it right (empty when there is no such command), `detail` what Python itself said.
+struct PythonProblem { std::string what, command, detail; };
+bool python_problem(const std::vector<std::string>& notes, PythonProblem* out = nullptr);
+
+// Every Python found on this computer, for choosing one: the configured command, the usual installations (Homebrew,
+// python.org, Anaconda / Miniconda, pyenv, the system's), conda's and pyenv's environments, and virtual environments in
+// the usual folders and next to `script` (.venv, venv, env in its folder and the three above it). `starts`: it runs;
+// `missing`: the modules the script imports that it does not have (empty: it can run the script).
+// Starts each of them once, so it takes a moment: call it on a thread.
+struct PythonChoice { std::string path, missing; bool starts = false; };
+std::vector<PythonChoice> list_pythons(const Settings& settings, const std::string& script);
+// For installing what a Python lacks. A module is not always called what its package is called (cv2 is in
+// opencv-python), so only modules from a list of well-known packages are translated:
+// pip_packages gives the package names of the modules in `missing` (as PythonChoice::missing has them) that are known,
+// and puts the others into `unknown`; nothing is guessed for those, the user is asked.
+// pip_install_command: "<python>" -m pip install <packages>, for package names as pip knows them.
+// pip_packages_valid: the text is package names and nothing else (it goes into a command line).
+std::string pip_packages(const std::string& missing, std::string* unknown = nullptr);
+std::string pip_install_command(const std::string& python, const std::string& packages);
+bool pip_packages_valid(const std::string& packages);
+
 bool import_script(const std::string& path, Project& p, std::vector<std::string>* notes = nullptr, std::string* err = nullptr,
                    std::vector<std::string>* issues = nullptr, const std::string& scene = "", const Settings& s = Settings(),
                    const std::function<void(const std::string&)>& stage = nullptr, const std::string& module_dir = "");

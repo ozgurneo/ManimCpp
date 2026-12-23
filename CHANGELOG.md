@@ -3,6 +3,34 @@
 What is new in each version of ManimCpp, newest first. The macOS and Windows downloads on the
 [Releases](https://github.com/ozgurneo/ManimCpp/releases/latest) page are always the newest ones.
 
+## 0.1.6 (23 December 2026)
+
+- A script that computes what it draws needs Python with the packages it imports, and a new Mac or PC has neither.
+  When that is why a script stays empty, the editor now says so in a window of its own: whether Python itself is
+  missing or one of the script's packages, and the command that installs it, with a button to copy it.
+- Python is looked for in the places it is usually installed in (Homebrew, python.org, Anaconda / Miniconda, pyenv,
+  the system's), and the one that has the script's packages is used. Until now only the command `python3` (`python`
+  on Windows) was tried, which a program started from the Finder or the Start menu often does not find, or which is a
+  Python without the packages.
+- **Python finder** (View > Python finder, or a click on "Python" in the menu bar): every Python and environment found
+  (conda environments, pyenv versions, virtual environments in the usual folders and a `.venv` next to the script),
+  each with whether it has what the open script needs or what it is missing, and which one is in use. With "Choose
+  automatically" (the default) the first one that can run the script is used. A click on a line chooses that Python
+  and no other: a script it cannot run then fails and says what is missing, instead of being run with another one.
+  "Add a folder to search..." opens the system's folder window for a Python or environments kept somewhere else.
+  All of it is remembered.
+- When the Python in use lacks something, the finder says the safest way first: the command to run yourself in a
+  terminal (with a button to copy it), then "Refresh". For those who prefer it, "Or try installing ... from here"
+  does it from the editor: a window says what would be installed, into which environment and where that is, and asks
+  to type "yes"; pip's output is shown while it runs, and "Run the script again" follows. Only libraries whose package name is known are filled in (a
+  module is not always called what its package is called); for the others the name is asked, not guessed.
+- The menu bar says "Python: ready" in green, or in red "Python: not found" / "Python: packages missing", so it can be
+  checked before a script fails. The window that opens when a script could not be run has the same finder in it, and
+  "Run the script again".
+- macOS, built from source and started from a terminal (`build/manimcpp`): nothing could be typed into any field, and
+  the program had no Dock icon. (The downloaded application was not affected.)
+- The list of details under the code is closed until asked for ("Show all ... details"); it could be thousands of lines.
+
 ## 0.1.5 (22 December 2026)
 
 - macOS: the application wrote its files (the formula cache, `media/`, its settings) into itself instead of into the

@@ -1,6 +1,7 @@
 #include "tasks.h"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -11,6 +12,7 @@
 #include <filesystem>
 #include <map>
 #include <sstream>
+#include <set>
 #include <vector>
 
 #include "model/manim_api.h"
@@ -176,6 +178,342 @@ std::string read_file(const fs::path& p) {
 
 void set_program_path(const std::string& path) { g_program = path; }
 
+// ---------------------------------------------------------------- why Python could not run a script
+namespace {
+const char* const kPythonFailed = "Python could not run this script, so everything the script computes is missing.";
+
+// The packages ManimCpp knows the name of on the Python Package Index: module -> package. A module that is not here is
+// not installed on a guess (a wrong name installs somebody else's package): the user is asked for the name.
+const std::map<std::string, std::string>& pip_names() {
+    static const std::map<std::string, std::string> names = {
+        // the name differs
+        {"cv2", "opencv-python"}, {"PIL", "pillow"}, {"sklearn", "scikit-learn"}, {"skimage", "scikit-image"}, {"yaml", "pyyaml"},
+        {"bs4", "beautifulsoup4"}, {"mpl_toolkits", "matplotlib"}, {"dateutil", "python-dateutil"}, {"attr", "attrs"},
+        // the name is the same
+        {"numpy", "numpy"}, {"scipy", "scipy"}, {"matplotlib", "matplotlib"}, {"pandas", "pandas"}, {"sympy", "sympy"},
+        {"mpmath", "mpmath"}, {"networkx", "networkx"}, {"numba", "numba"}, {"seaborn", "seaborn"}, {"plotly", "plotly"},
+        {"statsmodels", "statsmodels"}, {"xarray", "xarray"}, {"h5py", "h5py"}, {"astropy", "astropy"}, {"lmfit", "lmfit"},
+        {"uncertainties", "uncertainties"}, {"pint", "pint"}, {"shapely", "shapely"}, {"trimesh", "trimesh"}, {"imageio", "imageio"},
+        {"tqdm", "tqdm"}, {"requests", "requests"}, {"pygments", "pygments"}, {"colour", "colour"}, {"svgelements", "svgelements"},
+        {"noise", "noise"}, {"torch", "torch"}, {"jax", "jax"}, {"tensorflow", "tensorflow"}, {"pyvista", "pyvista"},
+        {"joblib", "joblib"}, {"numexpr", "numexpr"}, {"openpyxl", "openpyxl"}, {"tifffile", "tifffile"}};
+    return names;
+}
+
+// What a script imports that does not come with Python: the module names, or (pip = true) the names pip knows them by.
+// A module that is a file or a folder next to the script (`script`: its path) is the script's own and is left out.
+std::vector<std::string> script_packages(const std::string& text, bool pip = true, const std::string& script = "") {
+    std::error_code ec;
+    const fs::path dir = script.empty() ? fs::path() : fs::absolute(fs::u8path(script), ec).parent_path();
+    static const std::set<std::string> standard = {
+        "__future__", "abc", "argparse", "array", "bisect", "cmath", "collections", "colorsys", "copy", "csv", "dataclasses",
+        "datetime", "decimal", "enum", "fractions", "functools", "glob", "heapq", "inspect", "io", "itertools", "json", "logging",
+        "math", "numbers", "operator", "os", "pathlib", "pickle", "random", "re", "shutil", "statistics", "string", "struct",
+        "subprocess", "sys", "tempfile", "textwrap", "time", "types", "typing", "warnings", "manim", "manimlib"};
+    const std::map<std::string, std::string>& pip_name = pip_names();
+    std::vector<std::string> out;
+    std::istringstream lines(text);
+    for (std::string line; std::getline(lines, line);) {
+        size_t i = line.find_first_not_of(" \t");
+        if (i == std::string::npos) continue;
+        size_t skip = line.compare(i, 7, "import ") == 0 ? 7 : line.compare(i, 5, "from ") == 0 ? 5 : 0;
+        if (!skip) continue;
+        size_t a = line.find_first_not_of(' ', i + skip), b = a;
+        while (b < line.size() && (std::isalnum((unsigned char)line[b]) || line[b] == '_')) ++b;
+        if (a == std::string::npos || b == a) continue;
+        std::string module = line.substr(a, b - a);
+        if (standard.count(module)) continue;
+        if (!dir.empty() && (fs::exists(dir / (module + ".py"), ec) || fs::is_directory(dir / module, ec))) continue;
+        auto named = pip_name.find(module);
+        std::string package = !pip || named == pip_name.end() ? module : named->second;  // (pip: python_failed_note sorts out the unknown)
+        if (std::find(out.begin(), out.end(), package) == out.end()) out.push_back(package);
+    }
+    return out;
+}
+
+// Every place a Python is usually installed in, the configured one first. A program started from the Finder or the Start
+// menu does not have the terminal's PATH, and a computer often has several Pythons of which only one has the packages
+// (Homebrew's, python.org's, Anaconda's, the system's), so `python3` alone finds the wrong one or none.
+std::vector<std::string> python_candidates(const std::string& configured, const std::string& script = "",
+                                           const std::vector<std::string>& folders = {}) {
+    std::vector<std::string> out;
+    std::error_code ec;
+    auto add = [&](const fs::path& p) {
+        std::string s = p.string();
+        if (!s.empty() && fs::exists(p, ec) && std::find(out.begin(), out.end(), s) == out.end()) out.push_back(s);
+    };
+    auto newest_first = [&](const fs::path& dir, const std::string& prefix, const fs::path& rest) {
+        std::vector<fs::path> found;
+        if (fs::is_directory(dir, ec))
+            for (auto& e : fs::directory_iterator(dir, ec))
+                if (e.path().filename().string().rfind(prefix, 0) == 0) found.push_back(e.path() / rest);
+        std::sort(found.rbegin(), found.rend());
+        for (auto& p : found) add(p);
+    };
+    // a Python inside an environment folder: bin/python3 (macOS, Linux), Scripts\python.exe or python.exe (Windows)
+    auto add_env = [&](const fs::path& env) {  // (one entry per environment)
+#ifdef _WIN32
+        if (fs::exists(env / "Scripts" / "python.exe", ec)) add(env / "Scripts" / "python.exe");
+        else add(env / "python.exe");
+#else
+        if (fs::exists(env / "bin" / "python3", ec)) add(env / "bin" / "python3");
+        else add(env / "bin" / "python");
+#endif
+    };
+    auto add_envs_in = [&](const fs::path& dir) {  // every environment that is a folder of `dir`, by name
+        std::vector<fs::path> found;
+        if (fs::is_directory(dir, ec))
+            for (auto& e : fs::directory_iterator(dir, ec))
+                if (e.is_directory(ec)) found.push_back(e.path());
+        std::sort(found.begin(), found.end());
+        for (auto& p : found) add_env(p);
+    };
+    // virtual environments next to the script: its folder and the three above it (a project's .venv)
+    auto add_script_envs = [&] {
+        fs::path dir = script.empty() ? fs::path() : fs::absolute(fs::u8path(script), ec).parent_path();
+        for (int up = 0; up < 4 && !dir.empty(); ++up, dir = dir.parent_path()) {
+            for (const char* name : {".venv", "venv", "env", ".env"}) add_env(dir / name);
+            if (dir == dir.root_path()) break;
+        }
+        // the folders the user chose: a Python in it, the folder as an environment, and every folder inside it as one
+        for (auto& f : folders) {
+            fs::path dir = fs::u8path(f);
+#ifdef _WIN32
+            add(dir / "python.exe");
+#else
+            add(dir / "python3");
+#endif
+            add_env(dir);
+            add_envs_in(dir);
+            add_envs_in(dir / "envs");
+        }
+    };
+#ifdef _WIN32
+    out.push_back(configured);  // (a command on PATH)
+    add_script_envs();
+    if (configured != "py") out.push_back("py");  // the launcher python.org installs
+    const char* local = std::getenv("LOCALAPPDATA");
+    const char* home = std::getenv("USERPROFILE");
+    if (local) newest_first(fs::path(local) / "Programs" / "Python", "Python3", "python.exe");
+    std::vector<fs::path> conda;
+    for (const char* name : {"miniconda3", "anaconda3", "miniforge3", "mambaforge"}) {
+        if (home) conda.push_back(fs::path(home) / name);
+        conda.push_back(fs::path("C:/ProgramData") / name);
+    }
+    for (auto& root : conda) add(root / "python.exe");
+    for (auto& root : conda) add_envs_in(root / "envs");
+    if (home) {
+        add_envs_in(fs::path(home) / ".conda" / "envs");
+        add_envs_in(fs::path(home) / ".virtualenvs");
+        add_envs_in(fs::path(home) / "Envs");
+        add_envs_in(fs::path(home) / ".pyenv" / "pyenv-win" / "versions");
+    }
+#else
+    bool use_configured = true;
+#ifdef __APPLE__
+    // macOS' own /usr/bin/python3 is only a stand-in until Apple's developer tools are installed: starting it then opens
+    // Apple's "install the tools?" window and runs nothing. It is not tried in that case.
+    const bool apple_python = fs::exists("/Library/Developer/CommandLineTools/usr/bin/python3", ec) || fs::exists("/Applications/Xcode.app", ec);
+    if (configured == "python3" && !apple_python) {
+        std::istringstream dirs(std::getenv("PATH") ? std::getenv("PATH") : "");
+        for (std::string d; std::getline(dirs, d, ':');)
+            if (fs::exists(fs::path(d) / "python3", ec)) { use_configured = d != "/usr/bin"; break; }
+    }
+#endif
+    if (use_configured) out.push_back(configured);
+    add_script_envs();
+    const char* home = std::getenv("HOME");
+    add("/opt/homebrew/bin/python3");
+    add("/usr/local/bin/python3");
+    newest_first("/Library/Frameworks/Python.framework/Versions", "3", fs::path("bin") / "python3");  // python.org
+    for (const char* name : {"miniconda3", "anaconda3", "miniforge3", "mambaforge", "opt/anaconda3", "opt/miniconda3", "opt/miniforge3"})
+        if (home) add(fs::path(home) / name / "bin" / "python3");
+    for (const char* dir : {"/opt/anaconda3", "/opt/miniconda3", "/opt/miniforge3", "/opt/homebrew/anaconda3",
+                            "/opt/homebrew/Caskroom/miniconda/base", "/opt/homebrew/Caskroom/miniforge/base"})
+        add(fs::path(dir) / "bin" / "python3");
+    if (home) add(fs::path(home) / ".pyenv" / "shims" / "python3");
+    // environments: conda's (every installation's envs/ and ~/.conda/envs), pyenv's versions, virtualenvwrapper's
+    std::vector<fs::path> conda = {"/opt/anaconda3", "/opt/miniconda3", "/opt/miniforge3", "/opt/homebrew/anaconda3",
+                                   "/opt/homebrew/Caskroom/miniconda/base", "/opt/homebrew/Caskroom/miniforge/base"};
+    if (home)
+        for (const char* name : {"miniconda3", "anaconda3", "miniforge3", "mambaforge", "opt/anaconda3", "opt/miniconda3", "opt/miniforge3"})
+            conda.push_back(fs::path(home) / name);
+    for (auto& root : conda) add_envs_in(root / "envs");
+    if (home) {
+        add_envs_in(fs::path(home) / ".conda" / "envs");
+        add_envs_in(fs::path(home) / ".pyenv" / "versions");
+        add_envs_in(fs::path(home) / ".virtualenvs");
+        add_envs_in(fs::path(home) / ".venvs");
+    }
+#ifdef __APPLE__
+    if (apple_python) add("/usr/bin/python3");
+#else
+    add("/usr/bin/python3");
+#endif
+#endif
+    return out;
+}
+
+// The Python to run a script with: the first of the candidates that has every module the script imports. Without one,
+// the first that starts at all (the note then names what it lacks), and the configured one when none starts.
+std::string find_python(const std::string& configured, const std::vector<std::string>& modules, const std::string& script,
+                        const std::vector<std::string>& folders, bool automatic) {
+    if (!automatic) return configured;  // the user chose this one: no other is used in its place
+    static std::mutex mu;
+    static std::map<std::string, std::string> found;  // (what worked is remembered; what did not is tried again)
+    std::string key = configured + "\n" + script, imports = "import sys";
+    for (auto& f : folders) key += "\n" + f;
+    for (auto& m : modules) { key += " " + m; imports += ", " + m; }
+    {
+        std::lock_guard<std::mutex> l(mu);
+        auto it = found.find(key);
+        if (it != found.end()) return it->second;
+    }
+    std::string starts;
+    for (auto& python : python_candidates(configured, script, folders)) {
+        if (run_quiet(shell_quote(python) + " -c " + shell_quote(imports)) == 0) {
+            std::lock_guard<std::mutex> l(mu);
+            return found[key] = python;
+        }
+        if (starts.empty() && !modules.empty() && run_quiet(shell_quote(python) + " -c " + shell_quote("import sys")) == 0) starts = python;
+    }
+    return starts.empty() ? configured : starts;
+}
+
+// The note for the three cases, from the last line Python (or the shell) printed.
+std::string python_failed_note(const std::string& last, const std::string& python_path, const std::string& script_text,
+                               const std::string& script, const std::vector<std::string>& folders, bool automatic) {
+    auto has = [&](const char* part) { return last.find(part) != std::string::npos; };
+    const std::string python = python_path.find(' ') == std::string::npos ? python_path : shell_quote(python_path);
+    std::string modules, unknown;
+    for (auto& m : script_packages(script_text, false, script)) modules += " " + m;
+    std::string packages = pip_packages(modules, &unknown);
+    if (!packages.empty()) packages = " " + packages;
+    // (a module whose package ManimCpp does not know is named, not guessed)
+    const std::string ask = unknown.empty() ? "" : " ManimCpp does not know what the package of \"" + unknown + "\" is called: install it as its "
+                                                   "documentation says.";
+    std::string what, command;
+    const std::string missing = "No module named '";
+    size_t at = last.find(missing);
+    if (last.empty() || has("command not found") || has("not recognized") || has("No such file") || has("Python was not found") ||
+        has("xcode-select") || has("developer tools") || has("developer path")) {
+        what = "Python is not installed on this computer. ManimCpp opens ordinary Manim scripts without it, but this script "
+               "computes what it draws, and for that it is run once with Python.";
+#if defined(__APPLE__)
+        what += " Install it with the first command below (a window from Apple asks to install the \"command line developer tools\")" +
+                std::string(packages.empty() ? "." : ", then install what the script uses with the second.");
+        command = "xcode-select --install";
+        if (!packages.empty()) command += "\n" + python + " -m pip install" + packages;
+#elif defined(_WIN32)
+        what += " Install Python from https://www.python.org/downloads/ (tick \"Add python.exe to PATH\")" +
+                std::string(packages.empty() ? "." : ", then install what the script uses with the command below.");
+        if (!packages.empty()) command = python + " -m pip install" + packages;
+#else
+        what += " Install Python 3 and pip with your system's package manager" +
+                std::string(packages.empty() ? "." : ", then install what the script uses with the command below.");
+        if (!packages.empty()) command = python + " -m pip install" + packages;
+#endif
+    } else if (at != std::string::npos) {
+        std::string module = last.substr(at + missing.size());
+        module = module.substr(0, module.find_first_of("'."));
+        if (automatic)
+            what = "The script uses the Python package \"" + module + "\", and none of the " +
+                   std::to_string(python_candidates(python_path, script, folders).size()) + " Pythons found on this computer has it. Install what the "
+                   "script uses with the command below, or add the folder of another Python, then try again.";
+        else
+            what = "The script uses the Python package \"" + module + "\", and the Python that is chosen (" + python_path + ") does not have it. "
+                   "Install what the script uses into it with the command below, or choose another Python or \"Choose automatically\" in the "
+                   "list, then try again.";
+        if (!packages.empty()) command = python + " -m pip install" + packages;
+    } else {
+        what = "Python stopped with an error while it ran the script. The same error would stop the script in Python Manim; "
+               "the details say where.";
+    }
+    if (!command.empty() || has("No module named")) what += ask;
+    std::string note = std::string(kPythonFailed) + "\n" + what + "\n";
+    std::istringstream commands(command);
+    for (std::string c; std::getline(commands, c);) note += "  $ " + c + "\n";
+    return note + "(" + (last.empty() ? "'" + python + "' did not start" : last) + ")";
+}
+}  // namespace
+
+std::vector<PythonChoice> list_pythons(const Settings& settings, const std::string& script) {
+    const std::string& configured = settings.python;
+    std::vector<std::string> modules;
+    if (!script.empty()) modules = script_packages(read_file(fs::u8path(script)), false, script);
+    // A Python that was found ready stays ready for this run of the program (packages are not taken away meanwhile);
+    // one that lacked something is asked again, since that is what the user is about to change.
+    static std::mutex mu;
+    static std::set<std::string> ready;
+    std::string wanted;
+    for (auto& m : modules) wanted += " " + m;
+    // (no quotes inside: the same text goes through cmd.exe and through sh)
+    std::string ask = "import importlib.util as u,sys;print(*[m for m in sys.argv[1:] if u.find_spec(m) is None])";
+    std::vector<PythonChoice> out;
+    for (auto& python : python_candidates(configured, script, settings.python_folders)) {
+        PythonChoice c;
+        c.path = python;
+        {
+            std::lock_guard<std::mutex> l(mu);
+            if (ready.count(python + "\n" + wanted)) { c.starts = true; out.push_back(c); continue; }
+        }
+        std::string cmd = shell_quote(python) + " -c " + shell_quote(ask), said;
+        for (auto& m : modules) cmd += " " + m;
+        int code = -1;
+        if (FILE* f = open_pipe(cmd + " 2>&1", "r")) {
+            char buf[1024];
+            while (std::fgets(buf, sizeof buf, f)) said += buf;
+            code = close_pipe(f);
+        }
+        while (!said.empty() && (said.back() == '\n' || said.back() == '\r' || said.back() == ' ')) said.pop_back();
+        c.starts = code == 0;
+        if (c.starts) c.missing = said;
+        if (c.starts && c.missing.empty()) { std::lock_guard<std::mutex> l(mu); ready.insert(python + "\n" + wanted); }
+        out.push_back(c);
+    }
+    return out;
+}
+
+std::string pip_packages(const std::string& missing, std::string* unknown) {
+    std::istringstream modules(missing);
+    std::string out;
+    if (unknown) unknown->clear();
+    for (std::string m; modules >> m;) {
+        auto named = pip_names().find(m);
+        if (named != pip_names().end()) { if ((" " + out + " ").find(" " + named->second + " ") == std::string::npos) out += (out.empty() ? "" : " ") + named->second; }
+        else if (unknown) *unknown += (unknown->empty() ? "" : " ") + m;
+    }
+    return out;
+}
+
+bool pip_packages_valid(const std::string& packages) {
+    bool any = false;
+    for (unsigned char c : packages) {
+        if (std::isalnum(c)) any = true;
+        else if (!std::strchr(" ._-[],=<>!~", c)) return false;  // (nothing a shell would read as more than a name)
+    }
+    return any && packages.find_first_not_of(' ') != std::string::npos && packages[packages.find_first_not_of(' ')] != '-';
+}
+
+std::string pip_install_command(const std::string& python, const std::string& packages) {
+    return shell_quote(python) + " -m pip install " + packages;
+}
+
+bool python_problem(const std::vector<std::string>& notes, PythonProblem* out) {
+    if (notes.empty() || notes[0].rfind(kPythonFailed, 0) != 0) return false;
+    if (!out) return true;
+    *out = PythonProblem();
+    std::istringstream lines(notes[0]);
+    std::string line;
+    std::getline(lines, line);  // the sentence itself
+    while (std::getline(lines, line)) {
+        if (line.rfind("  $ ", 0) == 0) out->command += (out->command.empty() ? "" : "\n") + line.substr(4);
+        else if (line.size() >= 2 && line.front() == '(' && line.back() == ')') out->detail = line.substr(1, line.size() - 2);
+        else out->what += (out->what.empty() ? "" : " ") + line;
+    }
+    return true;
+}
+
 bool import_script(const std::string& path, Project& p, std::vector<std::string>* notes, std::string* err,
                    std::vector<std::string>* issues, const std::string& scene, const Settings& s,
                    const std::function<void(const std::string&)>& stage, const std::string& module_dir) {
@@ -192,7 +530,8 @@ bool import_script(const std::string& path, Project& p, std::vector<std::string>
     if (n1.empty() || (off && *off && *off != '0') || g_program.empty() || !fs::exists(tool, ec)) return give(n1, i1);
 
     Flattened flat;
-    const std::string key = path + "\n" + scene + "\n" + read_file(path);
+    std::string key = s.python + (s.python_auto ? "\nauto\n" : "\nchosen\n") + path + "\n" + scene + "\n" + read_file(path);
+    for (auto& f : s.python_folders) key += "\n" + f;
     {
         std::lock_guard<std::mutex> l(g_flat_mu);
         if (g_flat.key == key) flat = g_flat;
@@ -204,7 +543,9 @@ bool import_script(const std::string& path, Project& p, std::vector<std::string>
                                                       "_" + std::to_string(counter++));
         fs::create_directories(dir, ec);
         fs::path out = dir / "flat.py", baked = dir / "baked.json";
-        std::string cmd = shell_quote(s.python) + " " + shell_quote(tool.string()) + " " + shell_quote(path) + " -o " + shell_quote(out.string()) +
+        const std::string script_text = read_file(path);
+        const std::string python = find_python(s.python, script_packages(script_text, false, path), path, s.python_folders, s.python_auto);
+        std::string cmd = shell_quote(python) + " " + shell_quote(tool.string()) + " " + shell_quote(path) + " -o " + shell_quote(out.string()) +
                           " --baked " + shell_quote(baked.string()) + " --manimcpp " + shell_quote(g_program);
         if (!scene.empty()) cmd += " --scene " + shell_quote(scene);
         if (!module_dir.empty()) cmd += " --path " + shell_quote(module_dir);
@@ -238,21 +579,11 @@ bool import_script(const std::string& path, Project& p, std::vector<std::string>
             } catch (std::exception&) {}  // (no table: the script has no updater that computes)
         } else {
             flat.notes.clear();
-            std::string why = last.empty() ? "'" + s.python + "' did not start" : last, how;
-            // a package the script imports is not installed: say how to get it
-            const std::string missing = "No module named '";
-            size_t at = why.find(missing);
-            if (at != std::string::npos) {
-                std::string module = why.substr(at + missing.size());
-                module = module.substr(0, module.find_first_of("'."));
-                if (!module.empty()) how = " Install it with:  " + s.python + " -m pip install " + module;
-            }
-            flat.notes.push_back("Python could not run this script, so the parts that compute are missing (" + why + ")." + how +
-                                 " Python is set in Settings; it needs what the script imports (NumPy ...), not Manim.");
+            flat.notes.push_back(python_failed_note(last, python, script_text, path, s.python_folders, s.python_auto));
         }
         fs::remove_all(dir, ec);
-        std::lock_guard<std::mutex> l(g_flat_mu);
-        g_flat = flat;
+        // (a run that failed is not kept: the next try may be after the missing package was installed)
+        if (flat.ok) { std::lock_guard<std::mutex> l(g_flat_mu); g_flat = flat; }
     }
     if (!flat.ok) { n1.insert(n1.begin(), flat.notes.begin(), flat.notes.end()); return give(n1, i1); }  // (first: the one line that matters)
     if (stage) stage("reading what Python made of it");

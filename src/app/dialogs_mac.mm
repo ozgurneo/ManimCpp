@@ -97,6 +97,10 @@ int mac_titlebar_left(GLFWwindow* window) {
 // GLFW's costs about 70 ms of the start (at the first poll of events); this one costs 7. Quit goes to GLFW's application
 // delegate, which asks the window to close, exactly as with GLFW's menu.
 void mac_app_menu() {
+    // With GLFW's menu bar switched off, GLFW also leaves out the line that makes a program that is not an application
+    // bundle (build/manimcpp started from a terminal) a regular application. Without it macOS never makes it the active
+    // application: no Dock icon, no menu, and no key that is typed reaches its windows.
+    [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
     NSString* name = @"ManimCpp";
     NSMenu* bar = [[NSMenu alloc] init];
     NSMenu* app = [[NSMenu alloc] init];

@@ -89,6 +89,12 @@ passed on with `performWindowDragWithEvent:`, a double click there zooms or mini
 drops that style when the frame is switched off and on (mini player, full screen): `window_titlebar_restore` puts it
 back. A screenshot made with `--screenshot` does not show the three buttons (it reads the editor's own pixels).
 
+`mac_app_menu` must also call `setActivationPolicy:NSApplicationActivationPolicyRegular`: GLFW does that only inside
+its own menu bar code, and without it a program that is not a bundle (`build/manimcpp` from a terminal) is never the
+active application, so no typed key reaches it. That was missing from 0.1.0 to 0.1.5, and the start-up times below
+were measured on a program in that state. As a regular application it is 350-400 ms to the first frame, about what it
+was before the menu bar change; the font thread is the part of the saving that is real.
+
 Start-up (M1, `MANIMCPP_STARTUP=1`, `examples/intro.py`): the first frame is on screen about 220-280 ms after `main`,
 down from 350-390 ms. Most of what is left is the system's (`glfwInit` 40-50 ms, the window 60-80 ms). Two things made the
 difference: the application menu is built in `dialogs_mac.mm` (`mac_app_menu`) instead of by GLFW, whose own costs about

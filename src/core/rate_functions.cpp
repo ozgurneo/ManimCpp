@@ -16,20 +16,22 @@ static double clip(double t) { return std::clamp(t, 0.0, 1.0); }
 double linear(double t) { return clip(t); }
 double smooth(double t, double inflection) {
     t = clip(t);
+    if (t >= 1) return 1;  // (exactly, as numpy's exp gives it: the last frame of an animation is its end state to the last bit)
     double err = sigmoid(-inflection / 2);
     return std::clamp((sigmoid(inflection * (t - 0.5)) - err) / (1 - 2 * err), 0.0, 1.0);
 }
-static double rush_into(double t) { return 2 * smooth(clip(t) / 2.0); }
-static double rush_from(double t) { return 2 * smooth(clip(t) / 2.0 + 0.5) - 1; }
+static double rush_into(double t, double inflection = 10) { return t > 1 ? 1 : 2 * smooth(clip(t) / 2.0, inflection); }
+static double rush_from(double t, double inflection = 10) { return t < 0 ? 0 : 2 * smooth(clip(t) / 2.0 + 0.5, inflection) - 1; }
 static double slow_into(double t) { t = clip(t); return std::sqrt(1 - (1 - t) * (1 - t)); }
 static double double_smooth(double t) {
     t = clip(t);
     return t < 0.5 ? 0.5 * smooth(2 * t) : 0.5 * (1 + smooth(2 * t - 1));
 }
-double there_and_back(double t) {
+static double there_and_back(double t, double inflection) {
     t = clip(t);
-    return smooth(t < 0.5 ? 2 * t : 2 * (1 - t));
+    return smooth(t < 0.5 ? 2 * t : 2 * (1 - t), inflection);
 }
+double there_and_back(double t) { return there_and_back(t, 10.0); }
 static double there_and_back_with_pause(double t, double pause_ratio = 1.0 / 3) {
     t = clip(t);
     double a = 2.0 / (1.0 - pause_ratio);  // rate_functions.py:223
@@ -47,7 +49,7 @@ static double running_start(double t, double pull = -0.5) {
 }
 static double wiggle(double t, double wiggles = 2) { t = clip(t); return there_and_back(t) * std::sin(wiggles * PI * t); }
 static double lingering(double t) { t = clip(t); return t < 0.8 ? t / 0.8 : 1.0; }
-static double exponential_decay(double t, double half_life = 0.1) { return 1 - std::exp(-clip(t) / half_life); }
+static double exponential_decay(double t, double half_life = 0.1) { return t > 1 ? 1 : 1 - std::exp(-clip(t) / half_life); }
 static double smoothstep(double t) { t = clip(t); return 3 * t * t - 2 * t * t * t; }
 static double smootherstep(double t) { t = clip(t); return t * t * t * (10 - 15 * t + 6 * t * t); }
 static double smoothererstep(double t) {
@@ -127,11 +129,11 @@ static const std::map<std::string, RateFunc>& table() {
     static const std::map<std::string, RateFunc> t = {
         {"linear", linear},
         {"smooth", [](double x) { return smooth(x); }},
-        {"rush_into", rush_into},
-        {"rush_from", rush_from},
+        {"rush_into", [](double x) { return rush_into(x); }},
+        {"rush_from", [](double x) { return rush_from(x); }},
         {"slow_into", slow_into},
         {"double_smooth", double_smooth},
-        {"there_and_back", there_and_back},
+        {"there_and_back", [](double x) { return there_and_back(x); }},
         {"there_and_back_with_pause", [](double x) { return there_and_back_with_pause(x); }},
         {"running_start", [](double x) { return running_start(x); }},
         {"wiggle", [](double x) { return wiggle(x); }},
@@ -174,10 +176,17 @@ bool rate_function_call(std::string name, const std::vector<double>& a, double& 
     double t = a[0];
     bool two = a.size() == 2;
     if (name == "smooth") out = smooth(t, two ? a[1] : 10.0);
+    else if (two && name == "rush_into") out = rush_into(t, a[1]);
+    else if (two && name == "rush_from") out = rush_from(t, a[1]);
+    else if (two && name == "there_and_back") out = there_and_back(t, a[1]);
     else if (name == "there_and_back_with_pause") out = there_and_back_with_pause(t, two ? a[1] : 1.0 / 3);
+    else if (two && name == "there_and_back") out = t < 0 || t > 1 ? 0 : smooth(t < 0.5 ? 2 * t : 2 * (1 - t), a[1]);
+    else if (two && name == "rush_into") out = t < 0 ? 0 : t > 1 ? 1 : 2 * smooth(t / 2.0, a[1]);
+    else if (two && name == "rush_from") out = t < 0 ? 0 : t > 1 ? 1 : 2 * smooth(t / 2.0 + 0.5, a[1]) - 1;
     else if (name == "running_start") out = running_start(t, two ? a[1] : -0.5);
     else if (name == "wiggle") out = wiggle(t, two ? a[1] : 2.0);
     else if (name == "exponential_decay") out = exponential_decay(t, two ? a[1] : 0.1);
+    else if (!two && name == "sigmoid") out = sigmoid(t);
     else if (!two && table().count(name)) out = table().at(name)(t);
     else return false;
     return true;

@@ -72,15 +72,21 @@ The first one changes results (the preview's frame memory is `clamp(physical_mem
 in `gui.cpp`) and is done. The others are comfort; ask the user before spending time on them.
 
 Already handled for macOS in `gui.cpp`: an OpenGL 3.2 core context with `#version 150`, no extra UI scaling (macOS scales
-the framebuffer), the system font `/System/Library/Fonts/SFNS.ttf` for the interface. The video encoder setting "auto"
-picks `h264_videotoolbox` when ffmpeg has it (`src/app/tasks.cpp`).
+the framebuffer), the system font `/System/Library/Fonts/SFNS.ttf` for the interface. On macOS the video encoder setting "auto" is
+libx264 (`pick_video_encoder` in `src/app/tasks.cpp`); Apple's hardware encoder is chosen by name.
 
-Measured on an M1 (8 GB, ffmpeg 9.1, December 2026), 11-second scenes: `h264_videotoolbox` encodes 4K at about 50
-frames a second whatever its speed options are, and its files are about 2.4 times the size of libx264's at these
-settings. With `--fast` the drawing is quicker than that, so `--encoder cpu` finishes sooner (4K: 4.6 s against 6.3 s;
-1080p: 1.1 s against 2.0 s, the hardware encoder also takes most of a second to start). Without `--fast`, on a scene
-that keeps every core drawing, the hardware encoder is a little ahead (6.5 s against 7.3 s). "auto" still picks the
-hardware encoder; it is the "Encoder" choice in the Render window.
+Why: measured on an M1 (8 GB, ffmpeg 9.1, 25 December 2026), `--encoder cpu` against `--encoder h264_videotoolbox`:
+
+| Scene | exact, hardware | exact, libx264 | `--fast`, hardware | `--fast`, libx264 |
+|---|---|---|---|---|
+| `examples/intro.py`, 1080p, 11 s | 2.3 s | 1.1 s | 1.9 s | 1.0 s |
+| `examples/peak_fitting.py`, 1080p, 29 s | 5.1 s | 3.4 s | 4.7 s | 2.9 s |
+| the same at 4K | 16.4 s | 10.3 s | 15.9 s | 9.7 s |
+
+The hardware encoder's files were about three times the size (4K: 11.1 MB against 3.7 MB). It encodes 4K at about 50
+frames a second whatever its speed options are and takes most of a second to start; the frames are drawn faster than
+that. (Before the exact render played a scene once, the hardware encoder was a little ahead on a heavy exact render;
+it no longer is.)
 
 The title bar on macOS: the window keeps the system's title bar, made transparent and without a title, and the content
 reaches under it (`NSWindowStyleMaskFullSizeContentView`). Clicks there then go to the editor, so the menus work, and the

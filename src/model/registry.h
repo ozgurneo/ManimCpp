@@ -5,6 +5,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -37,11 +38,12 @@ struct ParamDef {
     bool raw = false;         // list items are Python expressions, exported verbatim
     bool post = false;        // applied as a method call after construction (move_to, rotate...)
     bool or_object = false;   // a String parameter that also takes an object: stored as "@id" (Label(label=Text(...)))
-    bool or_none = false;     // a Float parameter whose explicit None is stored as 0 (SVGMobject height=None: no scaling; null stays Manim's default)
+    bool or_none = false;     // a Float parameter whose explicit None is stored as 0 (SVGMobject height=None: no scaling; null stays Manim's default); a Color's as "none" (Indicate)
     bool or_strings = false;  // a String parameter that also takes a list of strings (BraceLabel's text): stored as an array
     bool or_list = false;     // a Float parameter that also takes a list of numbers (buff=(x, y), radius=[0.1, 0.2]): stored as an array
     bool or_complex = false;  // a Float parameter that also takes a complex number (-2+1j): stored as [re, im]
     bool or_point = false;    // a Mobject parameter that also takes a point: [x, y, z] instead of an object id
+    bool keep_int = false;    // a Float parameter whose int form is kept (3 is stored as 3, not 3.0): PolarPlane's radius_max goes into a NumPy array, and str() of its step differs
     std::vector<std::string> options;  // for Enum
 };
 
@@ -71,16 +73,27 @@ private:
     static json null_;
 };
 
+// Where the updaters whose calls were worked out one by one (baked_calls) are in one evaluation: the time, and how many calls were done
+struct FrameClock { double now = 0; std::map<std::string, size_t> done; };
 struct BuildCtx {
+    std::shared_ptr<FrameClock> clock = std::make_shared<FrameClock>();
     std::function<MobPtr(const std::string& id)> lookup;
     Scene* scene = nullptr;
     double fps = 30;
     std::vector<std::string>* warnings = nullptr;  // what a builder has to tell the user (shown with the evaluation warnings)
+    bool self_parts = false;  // `lookup` knows the argument of the lambda as well (m[0], m.tracker): with_self
 };
+
+// The truth of an expression that reads the scene ("dot.get_x() > 2"); false when it cannot be read.
+bool live_truth(const std::string& expr, BuildCtx& ctx, bool& yes);
+// self.add_updater(lambda dt: dot.shift(dt * RIGHT)): the function, which finds its mobjects with ctx.lookup
+std::function<void(double dt)> scene_updater(const std::string& lambda, const BuildCtx& ctx);
 
 // A parameter value that is read from the scene when the object is built: {"py": "ax.c2p(1, 2)"}, {"py": "dot.get_center() + UP"}.
 // (A list may hold such items.) ParamReader evaluates them with the context of the innermost LiveScope.
 bool is_live_value(const json& v);
+// c.get_center(), line.get_start(), sq.width: a value the engine reads from an object (not a method that changes it)
+bool is_live_member(const std::string& member);
 struct LiveScope {
     explicit LiveScope(BuildCtx* ctx);
     ~LiveScope();
@@ -131,6 +144,8 @@ void apply_method_chain(VMobject& m, const std::string& chain, BuildCtx& ctx, co
 void apply_statements(VMobject& m, const std::string& body, BuildCtx& ctx, const std::string& self_name);
 // The point an expression gives ("d.get_center() + UP", "np.array([tr.get_value(), 1, 0])"), values read through ctx.lookup.
 bool eval_point_expression(const std::string& expr, BuildCtx& ctx, Vec3& out);
+// A condition ("sq.get_x() > 2 and tr.get_value() < 1") as a number, 0 when it does not hold. False: it cannot be evaluated.
+bool eval_condition(const std::string& expr, BuildCtx& ctx, double& out);
 // What an updater does, worked out by Python beforehand (tools/flatten_manim.py) for every value its ValueTracker takes:
 // `lambda mob: (baked('ID', tracker.get_value()))` applies the row whose key is nearest to the value. A row is statements
 // on `mob` and on other objects, as apply_statements reads them. The tables are constants: one id always names the same
@@ -138,6 +153,23 @@ bool eval_point_expression(const std::string& expr, BuildCtx& ctx, Vec3& out);
 struct BakedTable { std::vector<double> keys; std::vector<std::string> rows; };  // keys ascending
 void add_baked_table(const std::string& id, BakedTable table);
 std::shared_ptr<const BakedTable> baked_table(const std::string& id);
+std::vector<std::pair<std::string, std::set<std::string>>> default_bases(const std::string& cls);
+// The numbers of an expression as the scene is now: one, or the three of a point
+bool live_numbers(const std::string& expr, BuildCtx& ctx, std::vector<double>& out);
+// A function of one number that cannot be written as an expression (loops, attributes of objects): baked_value('ID', x) in a lambda.
+// Rows are "1.5" or "[1, 2, 0]"; between two keys the values are interpolated. While a script is run the tables grow: what the
+// engine asks for that is not in them yet is noted in `missed`, and the evaluation is done again with it (Runner::engine).
+struct LiveTables {
+    std::map<std::string, BakedTable> tables;
+    std::map<std::string, std::set<double>> missed;
+    bool points = false;  // one was called with a point
+    // baked_calls('ID'): what an updater did at each of its calls, in order (keys: the time of the call). It is worked out in one
+    // evaluation that goes from frame to frame: at a call that is not in the table yet `record` runs the function of the script,
+    // which reads the objects as they are then and changes them.
+    std::map<std::string, BakedTable> calls;
+    std::function<void(const std::string& id, VMobject& m, BuildCtx& ctx, double dt)> record;
+};
+extern thread_local LiveTables* t_live_tables;
 // Builds a project object (constructor and method calls) outside a project.
 MobPtr build_object(const struct ObjectEntry& entry, BuildCtx& ctx);
 

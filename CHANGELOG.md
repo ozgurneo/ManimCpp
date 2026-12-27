@@ -3,6 +3,58 @@
 What is new in each version of ManimCpp, newest first. The macOS and Windows downloads on the
 [Releases](https://github.com/ozgurneo/ManimCpp/releases/latest) page are always the newest ones.
 
+## 1.0.0 (27 December 2026)
+
+- Compared with Manim again, all of it: every object, animation, camera, layout and scene method of Manim 0.22.1 was drawn
+  with both programs, and the points and pixels compared. Several hundred differences are gone, most of them in rarer
+  options: images and point clouds, tables and matrices, vector fields, 3D shapes and their shading, arrow tips, gradients,
+  text with markup, `TransformMatching...`, `Indicate` and its relatives, the timing of nested groups and of updaters.
+- `VectorScene` and `LinearTransformationScene` scripts now show in the preview and render without Python Manim.
+- Many more scripts open as they are: more of Python, NumPy and Manim's own helper functions
+  (`manim.utils`) is understood when a script computes its objects, among them `tracker += 1`, `@override_animate` and
+  colours with arithmetic.
+- Videos are rendered much faster. "Render" (the exact one) used to play a scene with updaters from the start for every
+  frame; it now plays it once and gives the same pictures: 5 seconds instead of 59 for one scene, 15 instead of 112 for
+  another. Waits in which nothing moves are drawn once, and a `TracedPath` no longer gets slower with every frame. The
+  fast render no longer plays the scene twice.
+- The first opening of a scene with many formulas is faster: LaTeX works on up to eight at the same time (16 new
+  formulas: 5 seconds instead of 18 on Windows, 2.4 instead of 9.6 on a Mac).
+- Scripts that compute open faster: 3.5 seconds instead of 6 on Windows, 2 instead of 5 to 7 on a Mac. NumPy and SciPy
+  are loaded once instead of twice, and the importer remembers texts that are not formulas.
+- An object of a later step that arranges earlier ones (`VGroup(a, b).arrange(DOWN)`) moved them from the first frame of
+  the video and in the preview. They now move when the script says so.
+- 3D scenes: the camera no longer jumps for one frame where an ambient rotation ends.
+- Windows: scripts that compute no longer fail without a message when the Python found is one of Conda.
+- Scripts that compute with Python and NumPy (helper functions, loops, updaters that redraw a curve) open without Python:
+  ManimCpp runs them itself. Python is only started for other libraries, data files and rarer parts of the language. An
+  edited manimized scene therefore opens without Python too.
+- A script with a function that calls itself (`return n * fact(n - 1)`) no longer closes the program; ManimCpp runs it. One
+  that never ends is reported.
+- Mini player: the time slider is back, below the buttons and as wide as the window. A script that is read again after it was
+  saved shows a small "Updating" in the corner instead of a box over the scene, and is read about twice as fast when several
+  updaters compute.
+- Manimizer (File > Manimize, or `manimcpp manimize scene.py`): for a script that computes with other libraries (SciPy,
+  pandas, a data file). It runs the script once and writes `scene_manimized.py`, the same script with the results written
+  in. That file needs only Manim, and ManimCpp opens it without Python. Next to it comes `scene_value_updater.py` with the
+  computations: change them there and run it, and only the numbers in the scene change, not your colours, texts or timing.
+- `FadeIn`, `Create` and other animations of an `always_redraw` object now play as in Manim. It used to be there in full
+  from the first frame.
+- A group that is filled step by step and then animated part by part (`LaggedStart(*[FadeIn(m) for m in group])`) made the
+  scene look shorter than it is, with "index is out of range" warnings, while the time stood before it. Such scripts also
+  open faster when they have updaters.
+- "Keep centered", above the timeline: with it on, the red line stays in the middle while a scene plays and the steps move
+  under it, so it does not run out of sight.
+- "Keep rendered", next to Render: with it on, the preview renders again by itself after every edit.
+- Dragging the time over rendered frames is smooth also in slow scenes: the scene is worked out once, when the mouse
+  button is let go.
+- The encoder choice "Auto" uses the graphics card only above 1080p. Up to there it was not faster, and looking for
+  it cost most of a second.
+- macOS: the encoder choice "Auto" is libx264. Apple's hardware encoder took 1.5 to 2 times as long for these videos
+  and made files three times the size; it can still be chosen by name.
+- The row of controls under the preview no longer cuts off its last buttons: when it does not fit, "Keep rendered",
+  "Editor view" and "Labels & links" are shortened to "Keep", "Editor" and "Links", and when that is not enough the
+  controls take two rows.
+
 ## 0.1.9 (23 December 2026)
 
 - Windows: a package for the Microsoft Store (`packaging/windows/make_msix.py`, made by the GitHub workflow). Installed from

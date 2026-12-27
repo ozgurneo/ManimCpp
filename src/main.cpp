@@ -1,10 +1,16 @@
 // ManimCpp entry point: GUI by default, plus a command line for batch work.
+#include <cmath>
+#include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <filesystem>
 #include <fstream>
 #include <map>
 #include <set>
+#include <functional>
+#include <sstream>
 #include <algorithm>
 #include <string>
 #include <thread>
@@ -16,6 +22,7 @@
 #include "app/tasks.h"
 #include "model/manim_api.h"
 #include "model/project.h"
+#include "model/py_run.h"
 #include "model/registry.h"
 
 using namespace mc;
@@ -32,6 +39,8 @@ static void usage() {
         "  manimcpp frame   project.json t out.png [--all]   render one frame at time t\n"
         "  manimcpp python  project.json [out.py]     export Manim Python code\n"
         "  manimcpp import  scene.py [out.json]       rebuild a project from Manim Python code\n"
+        "  manimcpp manimize scene.py [--force]       scene_manimized.py: the script with the results of its computations\n"
+        "                                             written in (needs only Manim), and scene_value_updater.py\n"
         "  manimcpp info    project.json              timeline, warnings, coverage\n"
         "  manimcpp classes                           list every Manim class and its status\n"
         "  manimcpp coverage                          what the C++ engine covers of the synced Manim API\n"
@@ -43,10 +52,12 @@ static bool load(const char* path, Project& p) {
     std::string err;
     bool python = fs::path(path).extension() == ".py";
     if (!(python ? import_script(path, p, nullptr, &err) : p.load(path, &err))) { std::fprintf(stderr, "error: %s\n", err.c_str()); return false; }
+    prepare_formulas(p);
     return true;
 }
 
 int main(int argc, char** argv) {
+    struct Flush { ~Flush() { std::fflush(stdout); } } flush;  // before the libraries shut down: what is printed was lost there now and then
     startup_mark("main");
     const fs::path program = fs::path(program_file(argv[0]));
     prepare_environment(program.parent_path().string());
@@ -71,7 +82,7 @@ int main(int argc, char** argv) {
             else if (std::strcmp(argv[i], "--encoder") == 0) s.encoder = argv[++i];
             else if (std::strcmp(argv[i], "--threads") == 0) s.threads = std::atoi(argv[++i]);
         }
-        std::printf("encoder: %s, frame threads: %d\n", pick_video_encoder(s).c_str(),
+        std::printf("encoder: %s, frame threads: %d\n", pick_video_encoder(s, p.pixel_width, p.pixel_height).c_str(),
                     s.threads > 0 ? s.threads : (int)std::max(1u, std::thread::hardware_concurrency()));
         std::string err;
         int last = -1;
@@ -92,6 +103,110 @@ int main(int argc, char** argv) {
         o.show_all = argc > 5 && std::strcmp(argv[5], "--all") == 0;
         return export_frame_png(p, std::atof(argv[3]), argv[4], -1, -1, o) ? 0 : 1;
     }
+    // For tools/compare_scene.py: `frames p.json folder t t ...` writes folder/0.png, 1.png ...; `points p.json t` prints
+    // every object at that time (points, colours, widths, submobjects) as JSON.
+    if (cmd == "frames" && argc >= 5) {
+        Project p;
+        if (!load(argv[2], p)) return 1;
+        for (int i = 4; i < argc; ++i)
+            if (!export_frame_png(p, std::atof(argv[i]), (fs::path(argv[3]) / (std::to_string(i - 4) + ".png")).string(), -1, -1, EvalOptions())) return 1;
+        return 0;
+    }
+    if (cmd == "points" && argc >= 4) {
+        Project p;
+        if (!load(argv[2], p)) return 1;
+        EvalInfo info;
+        evaluate(p, std::atof(argv[3]), &info);
+        std::function<json(const VMobject&)> dump = [&](const VMobject& m) {
+            auto colour = [](const Color& c, double opacity) { return json::array({c.r, c.g, c.b, opacity}); };
+            json o{{"type", m.type_name}, {"fill", colour(m.fill_color, m.fill_opacity)}, {"stroke", colour(m.stroke_color, m.stroke_opacity)},
+                   {"width", m.stroke_width}, {"z", m.z_index}, {"gradient", !m.fill_gradient.empty() || !m.stroke_gradient.empty() || m.sheen_factor != 0 || !m.stroke_opacities.empty()}};
+            json pts = json::array(), sub = json::array();
+            for (auto& q : m.points) pts.push_back({q.x, q.y, q.z});
+            for (auto& c : m.submobjects) sub.push_back(dump(*c));
+            o["points"] = pts;
+            o["sub"] = sub;
+            return o;
+        };
+        json out{{"total", info.total}, {"visible", info.visible}, {"warnings", info.warnings}, {"python_only", info.python_only_objects + info.python_only_animations},
+                 {"step_start", info.step_start}, {"step_frames", info.step_frames}};
+        for (auto& [id, m] : info.objects) if (m) out["objects"][id] = dump(*m);
+        std::printf("%s\n", out.dump(-1, ' ', false, json::error_handler_t::replace).c_str());
+        return 0;
+    }
+    // `fastcheck p.json [folder]`: the fast render against the exact one, frame by frame and without a video in between. Every
+    // picture of the one pass (each_picture, drawn in layers as export_video does) is compared with evaluate(p, its time), and
+    // the frames with the list the exact export makes. Prints JSON; with a folder, the pictures of the frames that differ.
+    if (cmd == "fastcheck" && argc >= 3) {
+        Project p;
+        if (!load(argv[2], p)) return 1;
+        EvalInfo info;
+        evaluate(p, 1e18, &info);
+        std::vector<double> shots;  // (export_video_with: the times of the exact render)
+        const double total = std::max(info.total, 1.0 / p.fps);
+        for (size_t k = 0; k < info.step_frames.size(); ++k)
+            for (int j = 0; j < info.step_frames[k]; ++j)
+                shots.push_back(std::min(total, info.step_start[k] + (info.step_frozen[k] ? 0 : j) / (double)p.fps));
+        auto cam = p.camera();
+        Frame fast(cam.pixel_width, cam.pixel_height), exact(cam.pixel_width, cam.pixel_height);
+        LayerPlanner planner;
+        LayerStore store;
+        EvalOptions one, single;
+        single.only_picture = true;
+        json differ = json::array(), times = json::array();
+        size_t frame = 0, wrong_time = 0;
+        std::vector<std::vector<uint8_t>> drawn;  // the exact pictures, to compare with those of another order below
+        std::vector<double> drawn_at;
+        one.each_picture = [&](double when, Scene& s, int repeat, const EvalInfo&) {
+            wrong_time += frame + repeat > shots.size() || std::abs(shots[frame] - when) > 1e-9;
+            CameraConfig view = cam;
+            view.view = s.camera;
+            store.draw(fast, s.mobjects, view, planner.plan(s.mobjects, view));
+            for (int k = 0; k < repeat; ++k, ++frame) {  // (a picture that stands for several frames: each of them)
+                if (k > 0 && (frame >= shots.size() || shots[frame] == shots[frame - 1])) continue;
+                const double time = frame < shots.size() ? shots[frame] : when;
+                Scene e = evaluate(p, time, nullptr, single);
+                view.view = e.camera;
+                render_mobjects(exact, e.mobjects, view);
+                if (drawn.size() * exact.stride() * exact.height() < 1500000000ull) {
+                    drawn.emplace_back(exact.data(), exact.data() + (size_t)exact.stride() * exact.height());
+                    drawn_at.push_back(time);
+                }
+                int worst = 0;
+                long long pixels = 0;
+                const uint8_t *a = fast.data(), *b = exact.data();
+                for (int y = 0; y < fast.height(); ++y)
+                    for (int x = 0; x < fast.width(); ++x) {
+                        int d = 0;
+                        for (int c = 0; c < 4; ++c) d = std::max(d, std::abs(a[y * fast.stride() + 4 * x + c] - b[y * exact.stride() + 4 * x + c]));
+                        worst = std::max(worst, d);
+                        pixels += d > 0;
+                    }
+                if (worst == 0) continue;
+                differ.push_back({{"frame", frame}, {"time", time}, {"repeat", repeat}, {"max", worst}, {"pixels", pixels}});
+                if (argc >= 4 && differ.size() <= 12) {
+                    fs::create_directories(argv[3]);
+                    fast.write_png((fs::path(argv[3]) / (std::to_string(frame) + "_fast.png")).string());
+                    exact.write_png((fs::path(argv[3]) / (std::to_string(frame) + "_exact.png")).string());
+                }
+            }
+        };
+        EvalInfo scratch;
+        evaluate(p, 1e18, &scratch, one);
+        // a frame does not depend on the frames asked before: the same ones from the last to the first
+        json order = json::array();
+        for (size_t k = drawn.size(); k-- > 0;) {
+            Scene e = evaluate(p, drawn_at[k], nullptr, single);
+            CameraConfig view = cam;
+            view.view = e.camera;
+            render_mobjects(exact, e.mobjects, view);
+            if (!std::equal(drawn[k].begin(), drawn[k].end(), exact.data())) order.push_back(drawn_at[k]);
+        }
+        json out{{"frames", frame}, {"frames_exact", shots.size()}, {"wrong_time", wrong_time}, {"one_pass", info.one_pass}, {"order", order},
+                 {"total", info.total}, {"warnings", info.warnings}, {"differ", differ}};
+        std::printf("%s\n", out.dump(-1, ' ', false, json::error_handler_t::replace).c_str());
+        return differ.empty() && order.empty() && frame == shots.size() && !wrong_time ? 0 : 2;
+    }
     if (cmd == "python" && argc >= 3) {
         Project p;
         if (!load(argv[2], p)) return 1;
@@ -104,13 +219,18 @@ int main(int argc, char** argv) {
         Project p;
         std::vector<std::string> notes, issues;
         std::string err;
-        if (!import_script(argv[2], p, &notes, &err, &issues)) { std::fprintf(stderr, "error: %s\n", err.c_str()); return 1; }
+        if (!import_script(argv[2], p, &notes, &err, &issues, argc >= 5 ? argv[4] : "")) { std::fprintf(stderr, "error: %s\n", err.c_str()); return 1; }
         std::string out = argc >= 4 ? argv[3] : fs::path(argv[2]).replace_extension(".json").string();
         if (!p.save(out, &err)) { std::fprintf(stderr, "error: %s\n", err.c_str()); return 1; }
         std::printf("%zu objects, %zu steps -> %s\n", p.objects.size(), p.steps.size(), out.c_str());
         for (auto& n : issues) std::printf("  %s\n", n.c_str());
         for (auto& n : notes) std::printf("  %s\n", n.c_str());
         return 0;
+    }
+    if (cmd == "manimize" && argc >= 3) {
+        bool force = argc >= 4 && std::strcmp(argv[3], "--force") == 0;
+        auto r = manimize_script(argv[2], force, Settings(), [](const std::string& line) { std::printf("%s\n", line.c_str()); std::fflush(stdout); });
+        return r == Manimized::Done || r == Manimized::Nothing ? 0 : 1;
     }
     if (cmd == "info" && argc >= 3) {
         Project p;
@@ -132,23 +252,54 @@ int main(int argc, char** argv) {
         if (!load(argv[2], p)) return 1;
         EvalInfo info;
         evaluate(p, 1e18, &info);
-        auto whole = [&](const std::string& id) -> MobPtr { auto it = info.objects.find(id); return it == info.objects.end() ? nullptr : it->second; };
         json out = json::array();
+        std::vector<std::string> lines;
+        { std::ifstream in(argv[2], std::ios::binary); for (std::string l; std::getline(in, l);) lines.push_back(l); }
         for (int i = 3; i < argc; ++i) {
             std::string a = argv[i];
-            bool len = a.rfind("len:", 0) == 0;
+            bool len = a.rfind("len:", 0) == 0, family = a.rfind("family:", 0) == 0;
             if (len) a.erase(0, 4);
-            MobPtr m = whole(a);
-            if (!m && a.find_first_of("[.") != std::string::npos) m = object_part(whole, a);
+            if (family) { a.erase(0, 7); len = true; }
+            const bool points = a.rfind("points:", 0) == 0;  // points:name: how many points it has itself
+            if (points) { a.erase(0, 7); len = true; }
+            const bool tex = a.rfind("tex:", 0) == 0;  // tex:name: the tex_string of a formula or a part of one
+            if (tex) { a.erase(0, 4); len = true; }
+            MobPtr m = named_object(p, info, a);
+            if (const std::string part = m || !len ? a : part_behind_name(lines, a); part != a) m = named_object(p, info, part);
             if (!m || (!len && m->points.empty())) {
                 std::fprintf(stderr, "error: no value for '%s'\n", a.c_str());
                 for (auto& w : info.warnings) std::fprintf(stderr, "  %s\n", w.c_str());
                 return 1;
             }
-            if (len) out.push_back(m->submobjects.size());
+            if (tex) out.push_back(m->tex_string);
+            else if (points) out.push_back(m->points.size());
+            else if (family) {  // get_family(): [indices that lead to the member, whether it has points], for each
+                json list = json::array();
+                std::function<void(const VMobject&, const std::string&)> walk = [&](const VMobject& x, const std::string& path) {
+                    list.push_back(json::array({path, x.has_points()}));
+                    for (size_t k = 0; k < x.submobjects.size(); ++k) walk(*x.submobjects[k], path + "[" + std::to_string(k + (x.has_points() ? 1 : 0)) + "]");
+                };
+                walk(*m, "");
+                out.push_back(list);
+            }
+            // Mobject.__len__: the submobjects, and the mobject itself when it has points (split())
+            else if (len) out.push_back(m->submobjects.size() + (m->has_points() && !m->graph_info && m->type_name != "VDict" ? 1 : 0));
             else out.push_back(m->points[0].x);
         }
         std::printf("%s\n", out.dump().c_str());
+        return 0;
+    }
+    // `flatten script.py [--scene Name]`: what the runner (py_run.cpp) makes of a script, as JSON (tools/compare_flatten.py)
+    if (cmd == "flatten" && argc >= 3) {
+        std::ifstream in(argv[2], std::ios::binary);
+        std::stringstream text;
+        text << in.rdbuf();
+        FlatScript flat;
+        std::string why;
+        if (!run_script(text.str(), argv[2], argc > 4 ? argv[4] : "", flat, why)) { std::fprintf(stderr, "error: %s\n", why.c_str()); return 1; }
+        json tables = json::object();
+        for (auto& [id, t] : flat.tables) tables[id] = {{"keys", t.keys}, {"rows", t.rows}};
+        std::printf("%s\n", json{{"code", flat.code}, {"tables", tables}, {"notes", flat.notes}}.dump().c_str());
         return 0;
     }
     // `trackers script.py`: every value each ValueTracker has at a frame of the timeline (ascending, each once).
@@ -157,6 +308,8 @@ int main(int argc, char** argv) {
         if (!load(argv[2], p)) return 1;
         std::map<std::string, std::set<double>> values;
         EvalOptions o;
+        o.no_traces = true;  // (evaluate draws the traces last, from the finished timeline: no tracker depends on them, and
+                             // each one costs an evaluation per frame it has traced)
         o.each_frame = [&](double, const std::map<std::string, MobPtr>& objects) {
             for (auto& [id, m] : objects)
                 if (m && m->type_name == "ValueTracker" && !m->points.empty()) values[id].insert(m->points[0].x);
@@ -224,6 +377,10 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--time") == 0 && i + 1 < argc) opt.time = std::atof(argv[++i]);
         else if (std::strcmp(argv[i], "--select") == 0 && i + 1 < argc) opt.select = argv[++i];
         else if (std::strcmp(argv[i], "--window") == 0 && i + 1 < argc) opt.window = argv[++i];
+        else if (std::strcmp(argv[i], "--size") == 0 && i + 1 < argc) {  // WxH: the window (screenshots for the Store)
+            int w = 0, h = 0;
+            if (std::sscanf(argv[++i], "%dx%d", &w, &h) == 2 && w >= 640 && h >= 480) { opt.width = w; opt.height = h; }
+        }
         else if (std::strcmp(argv[i], "--guide") == 0 && i + 1 < argc) opt.guide = argv[++i];
         else if (std::strcmp(argv[i], "--render-cache") == 0 && i + 1 < argc) opt.render_cache = argv[++i];
         else if (std::strcmp(argv[i], "--links") == 0) opt.links = true;

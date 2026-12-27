@@ -3,22 +3,29 @@
 #include "rate_functions.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cmath>
 #include <complex>
+#include <cstring>
+#include <functional>
 #include <map>
 #include <stdexcept>
+#include <unordered_map>
 
 namespace mc {
 
 static thread_local ExprExternal t_external = nullptr;
 void set_expr_external(ExprExternal f) { t_external = f; }
+static std::atomic<ExprTable> g_table{nullptr};
+void set_expr_table(ExprTable f) { g_table = f; }
 
 struct Lambda::Node {
-    enum Kind { Num, Var, Vec, Unary, Binary, Call, Index, Cond } kind = Num;
+    enum Kind { Num, Var, Vec, Unary, Binary, Call, Index, Cond, Fold, Table } kind = Num;
     ExprValue value;                 // Num
-    int var = 0;                     // Var
-    std::string op;                  // Unary / Binary / Call
+    int var = 0;                     // Var; Fold: where the names of its `for` start
+    int names = 0;                   // Fold: how many there are
+    std::string op;                  // Unary / Binary / Call / Fold (sum, max, min, prod)
     std::vector<std::shared_ptr<const Node>> kids;
 };
 
@@ -79,6 +86,18 @@ double fn1(const std::string& f, double x, bool& ok) {
     if (f == "degrees") return x / DEGREES;
     if (f == "radians") return x * DEGREES;
     if (f == "float" || f == "int") return f == "int" ? std::trunc(x) : x;
+    if (f == "trunc" || f == "fix") return std::trunc(x);
+    if (f == "factorial") return x < 0 ? std::nan("") : std::nearbyint(std::tgamma(std::floor(x) + 1));
+    if (f == "gamma") return std::tgamma(x);
+    if (f == "erf") return std::erf(x);
+    if (f == "erfc") return std::erfc(x);
+    if (f == "square") return x * x;
+    if (f == "exp2") return std::exp2(x);
+    if (f == "expm1") return std::expm1(x);
+    if (f == "log1p") return std::log1p(x);
+    if (f == "arcsinh" || f == "asinh") return std::asinh(x);
+    if (f == "arccosh" || f == "acosh") return std::acosh(x);
+    if (f == "arctanh" || f == "atanh") return std::atanh(x);
     ok = false;
     return 0;
 }
@@ -120,11 +139,92 @@ ExprValue binary(const std::string& op, const ExprValue& l, const ExprValue& r) 
     throw std::runtime_error("operator " + op);
 }
 
+ExprValue eval(const Node& n, const std::vector<ExprValue>& a);
+
+// What a `for` in a lambda goes through: range(), a list, zip(), enumerate(), np.linspace(), np.arange(). One row per turn.
+std::vector<std::vector<ExprValue>> turns(const Node& n, const std::vector<ExprValue>& a) {
+    std::vector<std::vector<ExprValue>> rows;
+    auto full = [&] { if (rows.size() > 100000) throw std::runtime_error("too many items in a `for`"); };
+    if (n.kind == Node::Vec) {
+        for (auto& k : n.kids) {
+            rows.emplace_back();
+            if (k->kind == Node::Vec) for (auto& x : k->kids) rows.back().push_back(eval(*x, a));
+            else rows.back().push_back(eval(*k, a));
+        }
+        return rows;
+    }
+    if (n.kind == Node::Call && n.op == "zip") {
+        std::vector<std::vector<std::vector<ExprValue>>> all;
+        size_t count = std::string::npos;
+        for (auto& k : n.kids) { all.push_back(turns(*k, a)); count = std::min(count, all.back().size()); }
+        for (size_t r = 0; !all.empty() && r < count; ++r) {
+            rows.emplace_back();
+            for (auto& l : all) { if (l[r].size() != 1) throw std::runtime_error("zip() of lists of points"); rows.back().push_back(l[r][0]); }
+        }
+        return rows;
+    }
+    if (n.kind == Node::Call && n.op == "enumerate" && (n.kids.size() == 1 || n.kids.size() == 2)) {
+        double k = n.kids.size() == 2 ? eval(*n.kids[1], a).v.x : 0;
+        rows = turns(*n.kids[0], a);
+        for (auto& r : rows) { if (r.size() != 1) throw std::runtime_error("enumerate() of points"); r.insert(r.begin(), num(k++)); }
+        return rows;
+    }
+    std::vector<double> v;
+    if (n.kind == Node::Call) for (auto& k : n.kids) v.push_back(eval(*k, a).v.x);
+    if (n.kind == Node::Call && (n.op == "range" || n.op == "arange") && !v.empty() && v.size() < 4) {
+        const double from = v.size() > 1 ? v[0] : 0, to = v.size() > 1 ? v[1] : v[0], step = v.size() > 2 ? v[2] : 1;
+        if (step == 0) throw std::runtime_error("range() arg 3 must not be zero");
+        const double count = std::ceil((to - from) / step);
+        for (double k = 0; k < count; ++k) { full(); rows.push_back({num(from + k * step)}); }
+        return rows;
+    }
+    if (n.kind == Node::Call && n.op == "linspace" && (v.size() == 2 || v.size() == 3)) {
+        const double count = v.size() == 3 ? v[2] : 50;
+        for (double k = 0; k < count; ++k) { full(); rows.push_back({num(count > 1 ? v[0] + k * ((v[1] - v[0]) / (count - 1)) : v[0])}); }
+        return rows;
+    }
+    throw std::runtime_error("a `for` over this is not supported");
+}
+
+// bezier([p0, p1, ...])(t): the control points, then t (bezier.py:60-130, whose formulas for up to 4 points are these)
+ExprValue bezier_at(const std::vector<ExprValue>& v) {
+    const size_t n = v.size() - 2;
+    const double t = v.back().v.x;
+    Vec3 sum{0, 0, 0};
+    double choose = 1;
+    for (size_t k = 0; k <= n; ++k) {
+        sum = sum + v[k].v * (choose * std::pow(1 - t, (double)(n - k)) * std::pow(t, (double)k));
+        choose = choose * (double)(n - k) / (double)(k + 1);
+    }
+    return v[0].is_vec ? vec(sum) : num(sum.x);
+}
+
 ExprValue eval(const Node& n, const std::vector<ExprValue>& a) {
     switch (n.kind) {
+        case Node::Fold: {  // sum(f(k) for k in range(n) if ...): kids are the item, the list, and the condition
+            std::vector<ExprValue> b(a);
+            ExprValue r = num(n.op == "prod" ? 1 : 0);
+            bool any = false;
+            for (auto& row : turns(*n.kids[1], a)) {
+                std::vector<ExprValue> given = row;
+                if (given.size() == 1 && n.names > 1 && given[0].is_vec) given = {num(row[0].v.x), num(row[0].v.y), num(row[0].v.z)};
+                if (given.size() != (size_t)n.names && n.names > 1) throw std::runtime_error("the names of a `for` do not fit its items");
+                if (n.names == 1 && row.size() > 1) given = {vec({row[0].v.x, row[1].v.x, row.size() > 2 ? row[2].v.x : 0})};
+                b.resize((size_t)n.var);
+                b.insert(b.end(), given.begin(), given.end());
+                if (n.kids.size() > 2 && eval(*n.kids[2], b).v.x == 0) continue;
+                const ExprValue x = eval(*n.kids[0], b);
+                if (n.op == "sum" || n.op == "prod") r = !any && n.op == "sum" ? x : binary(n.op == "sum" ? "+" : "*", r, x);
+                else if (!any || (n.op == "max" ? x.v.x > r.v.x : x.v.x < r.v.x)) r = x;
+                any = true;
+            }
+            if (!any && (n.op == "max" || n.op == "min")) throw std::runtime_error(n.op + "() of an empty sequence");
+            return r;
+        }
         case Node::Num: return n.value;
         case Node::Var: return a[(size_t)n.var];
         case Node::Vec: {
+            if (n.kids.size() > 3) throw std::runtime_error("a list of more than 3 numbers");
             Vec3 v{0, 0, 0};
             if (n.kids.size() > 0) v.x = eval(*n.kids[0], a).v.x;
             if (n.kids.size() > 1) v.y = eval(*n.kids[1], a).v.x;
@@ -136,6 +236,11 @@ ExprValue eval(const Node& n, const std::vector<ExprValue>& a) {
             if (n.op == "not") return num(x.v.x == 0);
             if (n.op == "-") { x.v = x.v * -1.0; }
             return x;
+        }
+        case Node::Table: {
+            const ExprTable table = g_table;
+            if (!table) throw std::runtime_error("baked_value() has no tables here");
+            return table(n.op, eval(*n.kids[0], a));
         }
         case Node::Binary: return binary(n.op, eval(*n.kids[0], a), eval(*n.kids[1], a));
         case Node::Cond: return eval(*n.kids[0], a).v.x != 0 ? eval(*n.kids[1], a) : eval(*n.kids[2], a);
@@ -149,7 +254,26 @@ ExprValue eval(const Node& n, const std::vector<ExprValue>& a) {
             std::vector<ExprValue> v;
             for (auto& k : n.kids) v.push_back(eval(*k, a));
             const std::string& f = n.op;
+            if (f == "vector @ rows") {  // np.dot(p, M): the rows of M, each times a number of p
+                Vec3 sum = v[1].v * v[0].v.x;
+                if (v.size() > 2) sum = sum + v[2].v * v[0].v.y;
+                if (v.size() > 3) sum = sum + v[3].v * v[0].v.z;
+                return vec(sum);
+            }
+            if (f == "rows @ vector") return vec({v[1].v.dot(v[0].v), v.size() > 2 ? v[2].v.dot(v[0].v) : 0, v.size() > 3 ? v[3].v.dot(v[0].v) : 0});
             if (f == "array" || f == "asarray") return v.at(0);
+            if (f == "slice") {  // p[:2], p[1:]: what is cut off is 0 (its length, the sum with another one like it)
+                Vec3 out;
+                int from = (int)v.at(1).v.x, to = std::min(3, (int)v.at(2).v.x);
+                if (from < 0) from = std::max(0, from + 3);
+                if (to < 0) to += 3;
+                const Vec3& p = v.at(0).v;
+                const double at[3] = {p.x, p.y, p.z};
+                double* put[3] = {&out.x, &out.y, &out.z};
+                for (int k = from; k < to; ++k) *put[k - from] = at[k];
+                return vec(out);
+            }
+            if ((f == "zeros" || f == "ones") && v.size() == 1 && !v[0].is_vec && v[0].v.x == 3) return f[0] == 'z' ? vec({0, 0, 0}) : vec({1, 1, 1});
             if (v.size() == 2) {
                 if (f == "pow" || f == "power") return binary("**", v[0], v[1]);
                 if (f == "arctan2" || f == "atan2") return num(std::atan2(v[0].v.x, v[1].v.x));
@@ -159,8 +283,18 @@ ExprValue eval(const Node& n, const std::vector<ExprValue>& a) {
                 if (f == "dot") return num(v[0].v.dot(v[1].v));
                 if (f == "cross") return vec(v[0].v.cross(v[1].v));
                 if (f == "log") return num(std::log(v[0].v.x) / std::log(v[1].v.x));
+                if (f == "mod" || f == "remainder") return binary("%", v[0], v[1]);
+                if (f == "fmod") return num(std::fmod(v[0].v.x, v[1].v.x));
+                if (f == "heaviside") return num(v[0].v.x < 0 ? 0 : v[0].v.x > 0 ? 1 : v[1].v.x);
+                if ((f == "round" || f == "around") && !v[0].is_vec) { const double m = std::pow(10.0, v[1].v.x); return num(std::nearbyint(v[0].v.x * m) / m); }
+                if (f == "comb" || f == "binom") {
+                    double r = v[1].v.x < 0 || v[1].v.x > v[0].v.x ? 0 : 1;
+                    for (double k = 1; k <= v[1].v.x && r > 0; ++k) r = r * (v[0].v.x - v[1].v.x + k) / k;
+                    return num(std::nearbyint(r));
+                }
             }
             if (v.size() == 3 && f == "clip") return num(std::min(std::max(v[0].v.x, v[1].v.x), v[2].v.x));
+            if (v.size() == 3 && f == "where" && !v[0].is_vec) return v[0].v.x != 0 ? v[1] : v[2];  // np.where(x > 0, a, b) of one number
             if (v.size() == 2 && f == "complex") return cplx(cd(v[0].v.x, v[1].v.x));
             if (v.size() == 1 && (v[0].is_complex || f == "complex" || f == "real" || f == "imag" || f == "conj" || f == "angle")) {
                 ExprValue out;
@@ -209,6 +343,25 @@ ExprValue eval(const Node& n, const std::vector<ExprValue>& a) {
                 double r;
                 if (numeric && rate_function_call(f, xs, r)) return num(r);
             }
+            if (v.size() >= 2 && f == "bezier()") return bezier_at(v);
+            if (!v.empty() && f == "center_of_mass()") {
+                Vec3 sum{0, 0, 0};
+                for (auto& e : v) sum = sum + e.v;
+                return vec(sum * (1.0 / (double)v.size()));
+            }
+            if (v.size() == 4 && f == "line_intersection()") {  // space_ops.py:680, through homogeneous coordinates
+                auto H = [&](size_t i) { return Vec3{v[i].v.x, v[i].v.y, 1}; };
+                for (auto& e : v) if (e.v.z != 0) throw std::runtime_error("Coords must be in the xy-plane.");
+                const Vec3 p = H(0).cross(H(1)).cross(H(2).cross(H(3)));
+                if (p.z == 0) throw std::runtime_error("The lines are parallel, there is no unique intersection point.");
+                return vec({p.x / p.z, p.y / p.z, 0});
+            }
+            if (v.size() == 2 && f == "mid") return binary("/", binary("+", v[0], v[1]), num(2));
+            if (v.size() == 3 && f == "inverse_interpolate") return binary("/", binary("-", v[2], v[0]), binary("-", v[1], v[0]));
+            if (v.size() == 5 && f == "match_interpolate") {
+                const ExprValue t = binary("/", binary("-", v[4], v[2]), binary("-", v[3], v[2]));
+                return binary("+", binary("*", binary("-", num(1), t), v[0]), binary("*", t, v[1]));
+            }
             ExprValue ext;
             if (t_external && t_external(f, v, ext)) return ext;
             throw std::runtime_error("function " + f + "() with " + std::to_string(v.size()) + " argument(s) is not supported");
@@ -217,10 +370,72 @@ ExprValue eval(const Node& n, const std::vector<ExprValue>& a) {
     return num(0);
 }
 
+// One level of brackets, signs or powers. The readers call themselves for each (up to 3.3 KB of stack), and a thread's
+// stack is small (512 KB on macOS): 100 levels at most. (Python stops at 200.)
+struct Nested {
+    static int& depth() { static thread_local int d = 0; return d; }
+    Nested() { ++depth(); }
+    ~Nested() { --depth(); }
+    Nested(const Nested&) = delete;
+    Nested& operator=(const Nested&) = delete;
+    static bool too_deep() { return depth() > 100 || stack_used() > kStackForNesting; }
+};
+
 struct Parser {
     const std::string& s;
     const std::vector<std::string>& args;
     size_t i = 0;
+    std::vector<std::string> locals = {};  // the names of the `for`s around this place (numbered after args)
+    std::map<std::string, NodePtr> bound = {};  // the parameters of a lambda that is called where it is written
+
+    // The names of `for a, b in` when the bracket that was just opened holds ITEM for NAMES in ...
+    bool generator(std::vector<std::string>& names) const {
+        int depth = 0;
+        char quote = 0;
+        for (size_t k = i; k < s.size() && depth >= 0; ++k) {
+            const char c = s[k];
+            if (quote) { if (c == quote) quote = 0; continue; }
+            if (c == '"' || c == '\'') quote = c;
+            else if (c == '(' || c == '[' || c == '{') ++depth;
+            else if (c == ')' || c == ']' || c == '}') --depth;
+            else if (depth == 0 && c == ',') return false;
+            else if (depth == 0 && s.compare(k, 5, " for ") == 0) {
+                const size_t in = s.find(" in ", k + 4);
+                if (in == std::string::npos) return false;
+                std::string name;
+                for (size_t q = k + 5; q <= in; ++q) {
+                    if (std::isalnum((unsigned char)s[q]) || s[q] == '_') name += s[q];
+                    else if (!name.empty()) { names.push_back(name); name.clear(); }
+                }
+                return !names.empty();
+            }
+        }
+        return false;
+    }
+    NodePtr fold(const std::string& name, const std::vector<std::string>& names, const char* close) {
+        auto n = std::make_shared<Node>();
+        n->kind = Node::Fold;
+        n->op = name;
+        n->var = (int)(args.size() + locals.size());
+        n->names = (int)names.size();
+        locals.insert(locals.end(), names.begin(), names.end());
+        NodePtr item = ternary(), cond;
+        ws();
+        i = s.find(" in ", i) + 4;
+        NodePtr list;
+        {
+            const std::vector<std::string> inner = locals;
+            locals.resize((size_t)n->var - args.size());  // (the list is worked out outside)
+            list = or_();
+            locals = inner;
+        }
+        if (eat("if")) cond = or_();
+        locals.resize((size_t)n->var - args.size());
+        if (!eat(close)) fail(std::string("expected ") + close);
+        n->kids = {item, list};
+        if (cond) n->kids.push_back(cond);
+        return n;
+    }
 
     [[noreturn]] void fail(const std::string& why) const { throw std::runtime_error("cannot evaluate `" + s + "`: " + why); }
     void ws() { while (i < s.size() && std::isspace((unsigned char)s[i])) ++i; }
@@ -253,10 +468,19 @@ struct Parser {
     NodePtr and_() { NodePtr l = not_(); while (eat("and")) l = make(Node::Binary, "and", {l, not_()}); return l; }
     NodePtr not_() { return eat("not") ? make(Node::Unary, "not", {not_()}) : compare(); }
     NodePtr compare() {
-        NodePtr l = sum();
-        for (const char* op : {"<=", ">=", "==", "!=", "<", ">"})
-            if (eat(op)) return make(Node::Binary, op, {l, sum()});
-        return l;
+        NodePtr l = sum(), all;
+        for (bool more = true; more;) {  // -1 < x < 1: both must hold
+            more = false;
+            for (const char* op : {"<=", ">=", "==", "!=", "<", ">"})
+                if (eat(op)) {
+                    NodePtr r = sum(), one = make(Node::Binary, op, {l, r});
+                    all = all ? make(Node::Binary, "and", {all, one}) : one;
+                    l = r;
+                    more = true;
+                    break;
+                }
+        }
+        return all ? all : l;
     }
     NodePtr sum() {
         NodePtr l = product();
@@ -275,11 +499,32 @@ struct Parser {
             else if (eat("*")) l = make(Node::Binary, "*", {l, unary()});
             else if (eat("/")) l = make(Node::Binary, "/", {l, unary()});
             else if (eat("%")) l = make(Node::Binary, "%", {l, unary()});
-            else if (eat("@")) l = make(Node::Call, "dot", {l, unary()});
+            else if (eat("@")) l = dot(l, unary());
             else return l;
         }
     }
+    // A matrix written out, [[a, b, c], [d, e, f], [g, h, i]], also in np.array(...), .T, np.transpose(...): its rows
+    static bool rows_of(const NodePtr& n, std::vector<NodePtr>& rows, bool& turned) {
+        if (n->kind == Node::Call && n->kids.size() == 1 && (n->op == "array" || n->op == "asarray" || n->op == "transpose")) {
+            if (n->op == "transpose") turned = !turned;
+            return rows_of(n->kids[0], rows, turned);
+        }
+        if (n->kind != Node::Vec || n->kids.empty() || n->kids.size() > 3) return false;
+        for (auto& k : n->kids) if (k->kind != Node::Vec) return false;
+        rows = n->kids;
+        return true;
+    }
+    static NodePtr dot(const NodePtr& a, const NodePtr& b) {  // np.dot, @: of two vectors, or of a vector and a matrix
+        std::vector<NodePtr> rows;
+        bool turned = false;
+        const bool left = rows_of(a, rows, turned);
+        if (!left) { turned = false; if (!rows_of(b, rows, turned)) return make(Node::Call, "dot", {a, b}); }
+        rows.insert(rows.begin(), left ? b : a);
+        return make(Node::Call, left != turned ? "rows @ vector" : "vector @ rows", rows);
+    }
     NodePtr unary() {
+        const Nested level;
+        if (Nested::too_deep()) fail("too many nested brackets");
         if (eat("-")) return make(Node::Unary, "-", {unary()});
         if (eat("+")) return unary();
         return power();
@@ -293,24 +538,127 @@ struct Parser {
         NodePtr n = atom();
         for (;;) {
             if (eat("[")) {
-                NodePtr idx = ternary();
+                NodePtr idx = eat(":") ? nullptr : ternary();
+                if (!idx || eat(":")) {
+                    ws();
+                    NodePtr to = i < s.size() && s[i] == ']' ? constant(num(3)) : ternary();
+                    if (!eat("]")) fail("expected ]");
+                    n = make(Node::Call, "slice", {n, idx ? idx : constant(num(0)), to});
+                    continue;
+                }
                 if (!eat("]")) fail("expected ]");
                 n = make(Node::Index, "", {n, idx});
-            } else if (eat(".real")) n = make(Node::Call, "real", {n});
+            } else if (eat(".T")) n = make(Node::Call, "transpose", {n});
+            else if (eat(".real")) n = make(Node::Call, "real", {n});
             else if (eat(".imag")) n = make(Node::Call, "imag", {n});
             else if (eat(".conjugate()")) n = make(Node::Call, "conj", {n});
             else return n;
         }
     }
-    std::vector<NodePtr> list(const char* close) {
+    // axes.c2p(*f(u, v)): the coordinates one by one
+    static void unpack(NodePtr x, std::vector<NodePtr>& items) {
+        while (x->kind == Node::Call && x->kids.size() == 1 && (x->op == "array" || x->op == "asarray")) x = x->kids[0];
+        if (x->kind == Node::Vec) items.insert(items.end(), x->kids.begin(), x->kids.end());
+        else for (int k = 0; k < 3; ++k) items.push_back(make(Node::Index, "", {x, constant(num(k))}));
+    }
+    std::vector<NodePtr> list(const char* close, bool call = false) {
         std::vector<NodePtr> items;
         if (eat(close)) return items;
         for (;;) {
-            items.push_back(ternary());
+            if (call && eat("*")) unpack(ternary(), items);
+            else items.push_back(ternary());
             if (eat(",")) { if (eat(close)) return items; continue; }
             if (!eat(close)) fail(std::string("expected ") + close);
             return items;
         }
+    }
+    static std::string without_module(const std::string& name) {
+        for (const char* prefix : {"np.linalg.", "numpy.linalg.", "np.", "numpy.", "math.", "manim.utils.space_ops.", "utils.space_ops.", "space_ops.", "manim.utils.bezier.", "utils.bezier.", "bezier."})
+            if (name.rfind(prefix, 0) == 0) return name.substr(std::char_traits<char>::length(prefix));
+        return name;
+    }
+    // The arguments of a call, its keywords at their places: smooth(t, inflection=6)
+    std::vector<NodePtr> arguments(const std::string& name) {
+        static const std::map<std::string, std::vector<std::string>> places = {
+            {"smooth", {"t", "inflection"}}, {"there_and_back", {"t", "inflection"}}, {"rush_into", {"t", "inflection"}}, {"rush_from", {"t", "inflection"}},
+            {"there_and_back_with_pause", {"t", "pause_ratio"}}, {"running_start", {"t", "pull_factor"}}, {"wiggle", {"t", "wiggles"}},
+            {"exponential_decay", {"t", "half_life"}}, {"interpolate", {"start", "end", "alpha"}}, {"inverse_interpolate", {"start", "end", "value"}},
+            {"match_interpolate", {"new_start", "new_end", "old_start", "old_end", "old_value"}}, {"rotate_vector", {"vector", "angle", "axis"}},
+            {"midpoint", {"point1", "point2"}}, {"angle_between_vectors", {"v1", "v2"}}, {"clip", {"a", "min_a", "max_a"}},
+            {"func", {"func", "a", "b"}}, {"bezier", {"points"}}, {"center_of_mass", {"points"}}, {"line_intersection", {"line1", "line2"}}};
+        auto of = places.find(name.substr(name.rfind('.') == std::string::npos ? 0 : name.rfind('.') + 1));
+        std::vector<NodePtr> items;
+        if (eat(")")) return items;
+        for (;;) {
+            ws();
+            size_t q = i, at = items.size();
+            while (q < s.size() && (std::isalnum((unsigned char)s[q]) || s[q] == '_')) ++q;
+            size_t eq = q;
+            while (eq < s.size() && s[eq] == ' ') ++eq;
+            if (of != places.end() && q > i && eq < s.size() && s[eq] == '=' && (eq + 1 >= s.size() || s[eq + 1] != '=')) {
+                auto& names = of->second;
+                at = (size_t)(std::find(names.begin(), names.end(), s.substr(i, q - i)) - names.begin());
+                if (at == names.size()) fail(name + "() has no argument `" + s.substr(i, q - i) + "`");
+                i = eq + 1;
+            }
+            if (at == items.size() && eat("*")) unpack(ternary(), items);
+            else {
+                if (items.size() <= at) items.resize(at + 1);
+                items[at] = ternary();
+            }
+            const bool more = eat(",");
+            if (eat(")")) break;
+            if (!more) fail("expected )");
+        }
+        for (auto& k : items) if (!k) fail(name + "(): an argument is missing");
+        return items;
+    }
+    // [p, q, r], np.array([p, q, r]): the values in it, each a node
+    std::vector<NodePtr> listed(NodePtr n) {
+        while (n->kind == Node::Call && (n->op == "array" || n->op == "asarray") && n->kids.size() == 1) n = n->kids[0];
+        if (n->kind != Node::Vec) fail("expected a list");
+        return n->kids;
+    }
+    // A function that is made by one: bezier(points), squish_rate_func(smooth, 0.2, 0.7), not_quite_there(linear), smooth.
+    // What it gives is made for the argument that follows.
+    using Applied = std::function<NodePtr(const NodePtr&)>;
+    static bool makes_function(const std::string& name) {
+        const std::string last = name.substr(name.rfind('.') == std::string::npos ? 0 : name.rfind('.') + 1);
+        return last == "bezier" || last == "squish_rate_func" || last == "not_quite_there";
+    }
+    Applied function(std::string name) {
+        name = name.substr(name.rfind('.') == std::string::npos ? 0 : name.rfind('.') + 1);
+        if (!makes_function(name)) return [name](const NodePtr& t) { return make(Node::Call, name, {t}); };
+        if (!eat("(")) fail("expected ( after " + name);
+        if (name == "bezier") {
+            auto a = arguments(name);
+            if (a.size() != 1) fail("bezier() takes one list of points");
+            auto points = listed(a[0]);
+            if (points.empty()) fail("bezier() without points");
+            return [points](const NodePtr& t) { auto k = points; k.push_back(t); return make(Node::Call, "bezier()", k); };
+        }
+        ws();
+        if (s.compare(i, 5, "func=") == 0) i += 5;
+        std::string inner;
+        while (i < s.size() && (std::isalnum((unsigned char)s[i]) || s[i] == '_' || s[i] == '.')) inner += s[i++];
+        Applied f = inner.empty() ? function("smooth") : function(inner);
+        const bool squish = name == "squish_rate_func";
+        NodePtr a = constant(num(squish ? 0.4 : 0.7)), b = constant(num(0.6));
+        for (int k = 0; !eat(")"); ++k) {
+            if ((!inner.empty() || k > 0) && !eat(",")) fail("expected )");
+            ws();
+            if (s.compare(i, 2, "b=") == 0) { i += 2; k = 1; }
+            else if (s.compare(i, 2, "a=") == 0) { i += 2; k = 0; }
+            else if (s.compare(i, 11, "proportion=") == 0) i += 11;
+            (k == 0 ? a : b) = ternary();
+        }
+        if (!squish) return [a, f](const NodePtr& t) { return make(Node::Binary, "*", {a, f(t)}); };
+        return [a, b, f](const NodePtr& t) {
+            auto less = [](const NodePtr& x, const NodePtr& y) { return make(Node::Binary, "<", {x, y}); };
+            auto part = make(Node::Binary, "/", {make(Node::Binary, "-", {t, a}), make(Node::Binary, "-", {b, a})});
+            auto inside = make(Node::Cond, "", {less(t, a), f(constant(num(0))), make(Node::Cond, "", {less(b, t), f(constant(num(1))), f(part)})});
+            return make(Node::Cond, "", {make(Node::Binary, "==", {a, b}), a, inside});
+        };
     }
     NodePtr atom() {
         ws();
@@ -325,6 +673,32 @@ struct Parser {
         }
         if (c == '(') {
             ++i;
+            if (eat("lambda")) {  // (lambda u, v: u + v)(a, b): the arguments in the place of the names
+                std::vector<std::string> names;
+                while (!eat(":")) {
+                    ws();
+                    std::string name;
+                    while (i < s.size() && (std::isalnum((unsigned char)s[i]) || s[i] == '_')) name += s[i++];
+                    if (name.empty()) fail("the parameters of the inner lambda");
+                    names.push_back(name);
+                    eat(",");
+                }
+                const size_t body = i;
+                int depth = 1;
+                for (; i < s.size() && depth; ++i) depth += std::strchr("([{", s[i]) ? 1 : std::strchr(")]}", s[i]) ? -1 : 0;
+                if (depth || !eat("(")) fail("a lambda that is not called");
+                const auto given = list(")", true);
+                if (given.size() != names.size()) fail("the inner lambda takes " + std::to_string(names.size()) + " arguments");
+                const size_t end = i;
+                const auto outer = bound;
+                for (size_t k = 0; k < names.size(); ++k) bound[names[k]] = given[k];
+                i = body;
+                NodePtr n = ternary();
+                if (!eat(")")) fail("expected )");
+                bound = outer;
+                i = end;
+                return n;
+            }
             auto items = list(")");
             if (items.size() == 1) return items[0];
             return make(Node::Vec, "", items);
@@ -336,13 +710,62 @@ struct Parser {
         // z.real / z.imag on an argument: leave the attribute to postfix()
         for (const char* attr : {".real", ".imag", ".conjugate"}) {
             size_t n = std::char_traits<char>::length(attr);
-            if (name.size() > n && name.compare(name.size() - n, n, attr) == 0) { name.erase(name.size() - n); i -= n; break; }
+            if (name.size() > n && name.compare(name.size() - n, n, attr) == 0 && name.compare(0, name.size() - n, "np") != 0 && name.compare(0, name.size() - n, "numpy") != 0) {
+                name.erase(name.size() - n); i -= n; break;  // (np.real(z) is a function)
+            }
         }
+        for (size_t k = locals.size(); k-- > 0;)
+            if (locals[k] == name) { auto n = std::make_shared<Node>(); n->kind = Node::Var; n->var = (int)(args.size() + k); return n; }
+        if (auto b = bound.find(name); b != bound.end()) return b->second;
         for (size_t k = 0; k < args.size(); ++k)
             if (args[k] == name) { auto n = std::make_shared<Node>(); n->kind = Node::Var; n->var = (int)k; return n; }
-        for (const char* prefix : {"np.linalg.", "numpy.linalg.", "np.", "numpy.", "math.", "manim.utils.space_ops.", "utils.space_ops.", "space_ops.", "manim.utils.bezier.", "utils.bezier.", "bezier."})
-            if (name.rfind(prefix, 0) == 0) { name = name.substr(std::char_traits<char>::length(prefix)); break; }
-        if (eat("(")) return make(Node::Call, name, list(")"));
+        name = without_module(name);
+        if (makes_function(name)) {
+            Applied f = function(name);
+            if (!eat("(")) fail("expected ( after " + name + "(...)");
+            auto t = list(")");
+            if (t.size() != 1) fail(name + "(...) is a function of one number");
+            return f(t[0]);
+        }
+        if (eat("(")) {
+            if (name == "baked_value") {  // baked_value('ID', x)
+                ws();
+                const char q = i < s.size() ? s[i] : ' ';
+                const size_t end = q == '\'' || q == '"' ? s.find(q, i + 1) : std::string::npos;
+                if (end == std::string::npos) fail("baked_value() needs the name of a table");
+                const std::string id = s.substr(i + 1, end - i - 1);
+                i = end + 1;
+                if (!eat(",")) fail("expected ,");
+                auto rest = list(")");
+                if (rest.size() != 1) fail("baked_value() takes one value");
+                return make(Node::Table, id, rest);
+            }
+            if (name == "sum" || name == "max" || name == "min" || name == "prod") {
+                const size_t start = i;
+                std::vector<std::string> names;
+                if (generator(names)) return fold(name, names, ")");
+                if (eat("[")) {
+                    names.clear();
+                    if (generator(names)) { NodePtr n = fold(name, names, "]"); if (eat(")")) return n; fail("expected )"); }
+                    auto items = list("]");  // sum([a, b, c, d])
+                    if (eat(")") && !items.empty()) {
+                        NodePtr n = items[0];
+                        for (size_t k = 1; k < items.size(); ++k) n = name == "sum" || name == "prod" ? make(Node::Binary, name == "sum" ? "+" : "*", {n, items[k]}) : make(Node::Call, name, {n, items[k]});
+                        return n;
+                    }
+                }
+                i = start;
+            }
+            auto a = arguments(name);
+            if ((name == "dot" || name == "matmul") && a.size() == 2) return dot(a[0], a[1]);
+            if (name == "center_of_mass" && a.size() == 1) return make(Node::Call, "center_of_mass()", listed(a[0]));
+            if (name == "line_intersection" && a.size() == 2) {
+                auto k = listed(a[0]), l = listed(a[1]);
+                k.insert(k.end(), l.begin(), l.end());
+                return make(Node::Call, "line_intersection()", k);
+            }
+            return make(Node::Call, name, a);
+        }
         if (name == "j" || name == "1j") return constant(cplx(cd(0, 1)));
         static const std::map<std::string, double> nums = {{"pi", PI}, {"PI", PI}, {"TAU", TAU}, {"tau", TAU}, {"e", 2.718281828459045},
                                                            {"DEGREES", DEGREES}, {"True", 1}, {"False", 0}, {"inf", HUGE_VAL},
@@ -444,6 +867,8 @@ struct ArrayParser {
         }
     }
     Arr unary() {
+        const Nested level;
+        if (Nested::too_deep()) fail("too many nested brackets");
         if (eat("-")) return map(unary(), [](double x) { return -x; });
         if (eat("+")) return unary();
         if (eat("~")) { Arr a = map(unary(), [](double x) { return double(x == 0); }); a.mask = true; return a; }
@@ -668,6 +1093,14 @@ struct ArrayParser {
 }  // namespace
 
 bool array_value(const std::string& text, std::vector<double>& out, std::string* why) {
+    // A text that is not an array is remembered with the reason (the answer depends on the text alone, and the importer
+    // asks about the same texts again and again; see formula_of in python_import.cpp for why that matters).
+    static thread_local std::unordered_map<std::string, std::string> not_an_array;
+    const bool keep = text.size() <= 512;
+    if (keep) {
+        auto known = not_an_array.find(text);
+        if (known != not_an_array.end()) { if (why) *why = known->second; return false; }
+    }
     try {
         ArrayParser p{text};
         Arr a = p.ternary();
@@ -678,30 +1111,97 @@ bool array_value(const std::string& text, std::vector<double>& out, std::string*
         return true;
     } catch (std::exception& e) {
         if (why) *why = e.what();
+        if (keep) {
+            if (not_an_array.size() > 200000) not_an_array.clear();
+            not_an_array.emplace(text, e.what());
+        }
         return false;
     }
 }
 
-Lambda::Lambda(const std::string& source) {
+static LambdaRunner s_lambda_runner = nullptr;
+void set_lambda_runner(LambdaRunner f) { s_lambda_runner = f; }
+
+Lambda::Lambda(const std::string& given) {
     size_t i = 0;
-    while (i < source.size() && std::isspace((unsigned char)source[i])) ++i;
-    if (source.compare(i, 6, "lambda") != 0) throw std::runtime_error("expected a lambda, e.g. lambda x: np.sin(x) (got `" + source + "`)");
-    size_t colon = source.find(':', i);
-    if (colon == std::string::npos) throw std::runtime_error("lambda without `:`");
+    while (i < given.size() && std::isspace((unsigned char)given[i])) ++i;
+    std::string source = given;
+    if (given.compare(i, 6, "lambda") != 0) {
+        // a function by its name, ax.plot(np.sin): the same as lambda x: np.sin(x)
+        size_t e = given.find_last_not_of(" \t\r\n");
+        std::string name = e == std::string::npos ? std::string() : given.substr(i, e - i + 1);
+        if (name.size() > 2 && name[0] == '(' && name.back() == ')') {  // (lambda x: x): an item of a tuple of functions
+            int open = 0;
+            size_t k = 0;
+            for (; k < name.size(); ++k) if (name[k] == '(') ++open; else if (name[k] == ')' && --open == 0) break;
+            if (k + 1 == name.size()) { *this = Lambda(name.substr(1, name.size() - 2)); return; }
+        }
+        bool dotted = !name.empty() && (std::isalpha((unsigned char)name[0]) || name[0] == '_');
+        for (char c : name) dotted = dotted && (std::isalnum((unsigned char)c) || c == '_' || c == '.');
+        const std::string maker = name.substr(0, name.find('('));
+        dotted = dotted || (!name.empty() && name.back() == ')' && Parser::makes_function(maker));  // bezier([...])
+        if (!dotted) throw std::runtime_error("expected a lambda, e.g. lambda x: np.sin(x) (got `" + given + "`)");
+        source = "lambda x: " + name + "(x)";
+        i = 0;
+    }
+    size_t colon = std::string::npos;
     std::string name;
-    for (size_t k = i + 6; k <= colon; ++k) {
+    std::vector<std::string> default_texts;
+    int depth = 0;
+    for (size_t k = i + 6; k < source.size(); ++k) {  // the parameters, up to the first `:` outside brackets
         char c = source[k];
-        if (c == ',' || c == ':') { if (!name.empty()) args_.push_back(name); name.clear(); }
-        else if (!std::isspace((unsigned char)c)) name += c;
+        if (c == '(' || c == '[' || c == '{') ++depth;
+        else if (c == ')' || c == ']' || c == '}') --depth;
+        if (depth == 0 && (c == ',' || c == ':')) {
+            size_t eq = name.find('=');
+            std::string id = name.substr(0, eq);
+            id.erase(std::remove_if(id.begin(), id.end(), [](char ch) { return std::isspace((unsigned char)ch) != 0; }), id.end());
+            if (!id.empty()) {
+                args_.push_back(id);
+                if (eq != std::string::npos) default_texts.push_back(name.substr(eq + 1));
+                else if (!default_texts.empty()) throw std::runtime_error("lambda: a parameter without a default follows one with a default");
+            }
+            name.clear();
+            if (c == ':') { colon = k; break; }
+        } else name += c;
+    }
+    if (colon == std::string::npos) throw std::runtime_error("lambda without `:`");
+    for (auto& text : default_texts) {  // k=0.3: a value, worked out once (Python does it when the lambda is made)
+        static const std::vector<std::string> none;
+        Parser dp{text, none, 0};
+        auto node = dp.ternary();
+        dp.ws();
+        if (dp.i != text.size()) dp.fail("unexpected `" + text.substr(dp.i) + "`");
+        defaults_.push_back(eval(*node, {}));
     }
     std::string body = source.substr(colon + 1);
-    Parser p{body, args_};
-    body_ = p.ternary();
-    p.ws();
-    if (p.i != body.size()) p.fail("unexpected `" + body.substr(p.i) + "`");
+    source_ = source.substr(i);
+    try {
+        Parser p{body, args_, 0};
+        body_ = p.ternary();
+        p.ws();
+        if (p.i != body.size()) p.fail("unexpected `" + body.substr(p.i) + "`");
+    } catch (std::exception&) {
+        interpreted_ = s_lambda_runner && s_lambda_runner(source_, nullptr, nullptr);
+        if (!interpreted_) throw;
+    }
 }
 
-ExprValue Lambda::call(const std::vector<ExprValue>& args) const { return eval(*body_, args); }
+ExprValue Lambda::call(const std::vector<ExprValue>& args) const {
+    ExprValue out;
+    if (interpreted_) { s_lambda_runner(source_, &args, &out); return out; }
+    try {
+        if (defaults_.empty() || args.size() >= args_.size()) return eval(*body_, args);
+        std::vector<ExprValue> all = args;  // the parameters that were left out take their default values
+        size_t first = args_.size() - defaults_.size();
+        for (size_t k = std::max(all.size(), first); k < args_.size(); ++k) all.push_back(defaults_[k - first]);
+        return eval(*body_, all);
+    } catch (std::exception&) {  // a function the evaluator does not have
+        if (!s_lambda_runner || !s_lambda_runner(source_, nullptr, nullptr)) throw;
+        s_lambda_runner(source_, &args, &out);
+        return out;
+    }
+}
 double Lambda::number(double x) const { return call({num(x)}).v.x; }
 double Lambda::number(double x, double y) const { return call({num(x), num(y)}).v.x; }
 Vec3 Lambda::point(double t) const {
@@ -709,13 +1209,13 @@ Vec3 Lambda::point(double t) const {
     return r.is_vec ? r.v : Vec3{t, r.v.x, 0};
 }
 Vec3 Lambda::map(const Vec3& p) const {
-    ExprValue r = args_.size() >= 3 ? call({num(p.x), num(p.y), num(p.z)}) : call({vec(p)});
+    ExprValue r = arity() >= 3 ? call({num(p.x), num(p.y), num(p.z)}) : call({vec(p)});
     return r.is_vec ? r.v : Vec3{r.v.x, 0, 0};
 }
 
 void Lambda::complex_map(double re, double im, double t, double& out_re, double& out_im) const {
     std::vector<ExprValue> a = {cplx(cd(re, im))};
-    if (args_.size() >= 2) a.push_back(num(t));
+    if (arity() >= 2) a.push_back(num(t));
     ExprValue r = call(a);
     out_re = r.v.x;
     out_im = r.is_complex ? r.v.y : 0;

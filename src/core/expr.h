@@ -22,6 +22,15 @@ struct ExprValue {
 using ExprExternal = bool (*)(const std::string& name, const std::vector<ExprValue>& args, ExprValue& out);
 void set_expr_external(ExprExternal f);
 
+// baked_value('ID', x): the value at x of a function that was worked out beforehand (a table of the registry). Throws when it is not there.
+using ExprTable = ExprValue (*)(const std::string& id, const ExprValue& x);
+void set_expr_table(ExprTable f);
+
+// Runs a lambda the evaluator cannot read (np.piecewise, np.interp, a comprehension, another lambda in it): the interpreter of
+// py_run.cpp. Without arguments (null) it only says whether it can; an error of the lambda is a std::runtime_error.
+using LambdaRunner = bool (*)(const std::string& source, const std::vector<ExprValue>* args, ExprValue* out);
+void set_lambda_runner(LambdaRunner f);
+
 // A NumPy expression that is a list of numbers: np.linspace(0, 1, 5) * 2, a[(a > 1) & (a < 3)],
 // np.unique(np.sort(np.concatenate([x, y]))), 2 * np.abs(np.cos(PI * d / x)). False (with the reason) for anything else.
 bool array_value(const std::string& text, std::vector<double>& out, std::string* why = nullptr);
@@ -30,7 +39,7 @@ class Lambda {
 public:
     // Throws std::runtime_error (with the reason) when the text is not a lambda this evaluator understands.
     explicit Lambda(const std::string& source);
-    size_t arity() const { return args_.size(); }
+    size_t arity() const { return args_.size() - defaults_.size(); }  // (the parameters without a default value)
     ExprValue call(const std::vector<ExprValue>& args) const;
     double number(double x) const;                 // f(x) -> number
     double number(double x, double y) const;       // f(x, y) -> number
@@ -42,7 +51,10 @@ public:
     struct Node;
 private:
     std::vector<std::string> args_;
+    std::vector<ExprValue> defaults_;  // lambda x, k=0.3: the values of the last parameters, used when a call leaves them out
     std::shared_ptr<const Node> body_;
+    std::string source_;               // for the LambdaRunner
+    bool interpreted_ = false;         // the evaluator cannot read it at all
 };
 
 }  // namespace mc

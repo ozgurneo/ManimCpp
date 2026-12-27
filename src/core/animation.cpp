@@ -37,18 +37,26 @@ void Scene::restructure(const std::set<const VMobject*>& to_remove) {
     restructure_list(mobjects, to_remove, out);
     mobjects = std::move(out);
 }
-void Scene::add(const MobPtr& m) {
-    if (!m) return;
-    // Scene.add: restructure_mobjects(to_remove=the new mobjects' families), then append
+void Scene::add(const std::vector<MobPtr>& ms) {
+    // Scene.add: restructure_mobjects(to_remove=the families of the new and the foreground mobjects), then append both
+    std::vector<MobPtr> added;
+    for (auto& m : ms) if (m) added.push_back(m);
+    added.insert(added.end(), foreground.begin(), foreground.end());
     std::set<const VMobject*> fam;
-    for (auto* f : m->family()) fam.insert(f);
+    for (auto& m : added) for (auto* f : m->family()) fam.insert(f);
     restructure(fam);
-    mobjects.push_back(m);
+    mobjects.insert(mobjects.end(), added.begin(), added.end());
 }
-void Scene::remove(const MobPtr& m) {
-    if (!m) return;
-    restructure({m.get()});  // Scene.remove: restructure_mobjects(extract_families=False)
+void Scene::remove(const std::vector<MobPtr>& ms) {
+    std::set<const VMobject*> gone;  // Scene.remove: restructure_mobjects(extract_families=False), both lists
+    for (auto& m : ms) if (m) gone.insert(m.get());
+    if (gone.empty()) return;
+    restructure(gone);
+    std::vector<MobPtr> out;
+    restructure_list(foreground, gone, out);
+    foreground = std::move(out);
 }
+void Scene::remove(const MobPtr& m) { remove(std::vector<MobPtr>{m}); }
 static bool replace_in_list(std::vector<MobPtr>& list, const MobPtr& old_m, const MobPtr& new_m) {
     auto it = std::find(list.begin(), list.end(), new_m);
     if (it != list.end()) {
@@ -62,7 +70,7 @@ static bool replace_in_list(std::vector<MobPtr>& list, const MobPtr& old_m, cons
     return false;
 }
 void Scene::replace(const MobPtr& a, const MobPtr& b) {
-    if (!replace_in_list(mobjects, a, b)) add(b);  // Manim raises ValueError; the preview adds the target
+    if (!replace_in_list(mobjects, a, b) && !replace_in_list(foreground, a, b)) add(b);  // Manim raises ValueError; the preview adds the target
 }
 
 // ------------------------------------------------------------------ Animation
@@ -72,9 +80,9 @@ void Animation::begin() {
 }
 
 void Animation::setup_scene(Scene& s) {
-    if (!mobject) return;
     // Manim: an introducer adds its mobject itself, and Scene.play adds every other animated mobject that is not
-    // in the scene yet (Scene.add_mobjects_from_animations).
+    // in the scene yet (Scene.add_mobjects_from_animations: add_to_scene).
+    if (!mobject || !introducer) return;
     if (!s.in_family(mobject.get())) s.add(mobject);  // _setup_scene: only when not in the scene yet
 }
 
@@ -89,7 +97,7 @@ static void restore_state(VMobject& dst, const VMobject& src) {
     if (fd.size() != fs.size()) { dst.become(src); return; }
     for (size_t i = 0; i < fd.size(); ++i) {
         fd[i]->points = fs[i]->points;
-        fd[i]->match_style(*fs[i]);
+        fd[i]->copy_style(*fs[i]);
     }
 }
 
@@ -109,7 +117,7 @@ void Animation::update_mobjects(double dt) {
 
 double Animation::sub_alpha(double alpha, size_t index, size_t n) const {
     double full = (n > 0 ? (n - 1) : 0) * lag_ratio + 1;
-    double v = std::clamp(alpha * full - index * lag_ratio, 0.0, 1.0);
+    double v = alpha * full - index * lag_ratio;  // (Manim's rate functions stay in 0 .. 1 themselves, a lambda of the script does not)
     return reverse_rate ? rate_func(1 - v) : rate_func(v);
 }
 
@@ -128,12 +136,11 @@ void Animation::interpolate(double alpha) {
 }
 
 void Animation::clean_up_from_scene(Scene& s) {
-    if (!remover) return;
-    s.remove(mobject);
-    if (restore_on_remove && starting) {
-        if (restore_by_family) restore_state(*mobject, *starting);  // FadeOut.clean_up_from_scene: interpolate(0)
-        else mobject->become(*starting);
-    }
+    if (remover) s.remove(mobject);
+    if (!restore_on_remove || !starting) return;  // (also without remover: play(FadeOut(m), remover=False) shows m again)
+    // FadeOut.clean_up_from_scene: interpolate(0), which is the faded end, not the start, with a rate function that is not 0 there
+    if (dynamic_cast<Transform*>(this) && rate_func(reverse_rate ? 1 : 0) != 0) interpolate(0);
+    else restore_state(*mobject, *starting);
 }
 
 // ------------------------------------------------------------------ Create / Uncreate
@@ -161,12 +168,16 @@ DrawBorderThenFill::DrawBorderThenFill(MobPtr m) : Animation(std::move(m)) {
 void DrawBorderThenFill::begin() {
     starting = mobject->copy();
     auto outline = starting->copy();
+    for (auto* sm : outline->family()) { sm->update_fill_rgbas({}, {0.0}); sm->fill_opacity = 0; }  // (a gradient: its first row)
     for (auto* sm : outline->family()) {
-        // Manim get_outline: set_fill(opacity=0), then get_stroke_color (the stroke colour either way); the opacity is kept
-        Color c = has_stroke_color ? stroke_color : sm->stroke_color;
-        sm->fill_opacity = 0;
-        sm->stroke_color = c;
-        sm->stroke_width = stroke_width;
+        // Manim get_outline: set_fill(opacity=0), then get_stroke_color (the stroke colour either way); the opacity is kept.
+        // set_stroke has family=True and the members come parent first: a member with points paints its submobjects,
+        // and these then find that colour as their own (creation.py:257-269)
+        if (!sm->has_points()) continue;
+        auto rows = sm->stroke_rgbas();  // get_stroke_color: the first row of a gradient
+        Color c = has_stroke_color ? stroke_color : rows.empty() ? sm->stroke_color : Color{rows[0].r, rows[0].g, rows[0].b, 1};
+        // set_stroke(color=one colour): update_rgbas_array cuts a gradient down to that row
+        for (auto* f : sm->family()) { f->update_stroke_rgbas({c}, {}); f->stroke_width = stroke_width; }
     }
     extra = {outline};
     interpolate(0);
@@ -174,8 +185,8 @@ void DrawBorderThenFill::begin() {
 void DrawBorderThenFill::interpolate_submobject(VMobject& sub, const VMobject& start, const std::vector<const VMobject*>& ex,
                                                 double a) {
     const VMobject& outline = *ex[0];
-    if (a < 0.5) {
-        sub.pointwise_become_partial(outline, 0, a * 2);
+    if (a < 0.5) {  // integer_interpolate(0, 2, alpha) limits alpha to [0, 1]
+        sub.pointwise_become_partial(outline, 0, std::max(0.0, a * 2));
         sub.match_style(outline);
     } else {
         sub.interpolate(outline, start, std::min(1.0, a * 2 - 1));
@@ -210,15 +221,28 @@ void Write::clean_up_from_scene(Scene& s) {
 Transform::Transform(MobPtr m, MobPtr t) : Animation(std::move(m)), target(std::move(t)) {}
 
 void Transform::begin() {
-    target_copy = make_target ? make_target(*mobject) : (target ? target->copy() : mobject->copy());
-    if (make_start) restore_state(*mobject, *make_start(*mobject));  // member by member: the members of a Group(a, b) stay the same objects
+    target_copy = prepared_target ? prepared_target : make_target ? make_target(*mobject) : (target ? target->copy() : mobject->copy());
+    prepared_target = nullptr;
+    // .animate: _AnimationBuilder.__init__ calls mobject.generate_target() and applies the methods to that target
+    // (mobject.py:3352), so a target prepared before is replaced
+    if (on_finish && target_copy) { target_copy->target = nullptr; mobject->target = nullptr; mobject->target = target && !make_target ? target : target_copy->copy(); }
     if (has_path_func) path = path_func;
     else if (has_arc_center) path = path_along_circles(path_arc, path_arc_center, path_arc_axis);
     else path = spiral_angle != 0 ? spiral_path(spiral_angle, path_arc_axis) : path_along_arc(path_arc, path_arc_axis);
     mobject->align_data(*target_copy);
-    starting = mobject->copy();
+    // (create_starting_mobject works on a copy: a member without points, a number or a group, never takes the faded style)
+    starting = make_start ? make_start(*mobject) : mobject->copy();
     extra = {target_copy};
+    target_made = nullptr;
+    if (make_target || !target)
+        for (auto* f : target_copy->family()) if (!f->updaters.empty()) { target_made = target_copy->copy(); break; }
     interpolate(0);
+}
+
+void Transform::update_mobjects(double dt) {  // get_all_mobjects: starting_mobject, target_mobject, target_copy
+    if (starting) run_updaters(*starting, dt);
+    if (auto& t = make_target || !target ? target_made : target) if (t != mobject) run_updaters(*t, dt);
+    if (target_copy) run_updaters(*target_copy, dt);
 }
 
 void Transform::finish() {
@@ -277,6 +301,7 @@ AnimPtr FadeIn(MobPtr m, const Vec3& shift, double scale, bool point_target) {
 AnimPtr FadeOut(MobPtr m, const Vec3& shift, double scale) {
     auto t = make_tf(std::move(m));
     t->remover = true;
+    t->restore_on_remove = true;
     t->make_target = [shift, scale](const VMobject& mob) {
         auto s = mob.copy();
         s->fade(1);
@@ -327,13 +352,13 @@ AnimPtr ScaleInPlace(MobPtr m, double f) {
 
 AnimPtr ShrinkToCenter(MobPtr m) { return ScaleInPlace(std::move(m), 0); }
 
-AnimPtr Indicate(MobPtr m, double sf, const Color& c) {
+AnimPtr Indicate(MobPtr m, double sf, const Color& c, bool recolor) {
     auto t = make_tf(std::move(m));
     t->rate_func = there_and_back;
-    t->make_target = [sf, c](const VMobject& mob) {
+    t->make_target = [sf, c, recolor](const VMobject& mob) {
         auto s = mob.copy();
         scale_mob(*s, sf);
-        s->set_color(c);
+        if (recolor) s->set_color(c);  // (Indicate(color=None): set_color(None) leaves the colours)
         return s;
     };
     return t;
@@ -353,10 +378,20 @@ AnimPtr Animate(MobPtr m, std::function<void(VMobject&)> method, double path_arc
     return t;
 }
 
+void prepare_animations(const std::vector<AnimPtr>& anims) {
+    for (auto& a : anims) {
+        auto* t = dynamic_cast<Transform*>(a.get());
+        if (!t || !t->on_finish || !t->make_target || !t->mobject || !t->mobject->target) continue;
+        t->target = t->mobject->target;
+        t->make_target = nullptr;
+    }
+}
+
 // ------------------------------------------------------------------ ShowPassingFlash / Circumscribe
 ShowPassingFlash::ShowPassingFlash(MobPtr m, double tw) : Animation(std::move(m)), time_width(tw) {
     introducer = true;
     remover = true;
+    restore_on_remove = true;  // ShowPassingFlash.clean_up_from_scene: pointwise_become_partial(start, 0, 1)
 }
 void ShowPassingFlash::interpolate_submobject(VMobject& sub, const VMobject& start, const std::vector<const VMobject*>&, double a) {
     double upper = a * (1 + time_width), lower = upper - time_width;
@@ -397,7 +432,8 @@ AnimPtr Circumscribe(MobPtr m, double buff, const Color& color, double tw, doubl
 }
 
 AnimPtr GrowArrow(MobPtr arrow, const Color* point_color) {
-    Vec3 point = arrow->start_point();
+    Vec3 point, arrow_end;
+    line_ends(*arrow, point, arrow_end);  // arrow.get_start(): the point of the start tip of a DoubleArrow
     auto t = make_tf(std::move(arrow));
     t->introducer = true;
     t->make_target = [](const VMobject& mob) { return mob.copy(); };
@@ -415,15 +451,39 @@ AnimPtr GrowArrow(MobPtr arrow, const Color* point_color) {
 }
 
 // ------------------------------------------------------------------ Rotate
-Rotate::Rotate(MobPtr m, double a, const Vec3& ax) : Animation(std::move(m)), angle(a), axis(ax) {}
+Rotate::Rotate(MobPtr m, double a, const Vec3& ax) : Animation(std::move(m)), angle(a), axis(ax) {
+    if (mobject) about_point = mobject->get_center();  // Rotate.__init__ (not when it begins: Succession(s.animate.shift(UP), Rotate(s)))
+}
 void Rotate::begin() {
     // Rotate sets about_point = get_center() itself, so about_edge is ignored; Rotating passes it on to rotate()
-    if (!has_about_point) about_point = honour_about_edge ? mobject->get_critical_point(about_edge) : mobject->get_center();
+    if (!has_about_point && honour_about_edge) about_point = mobject->get_critical_point(about_edge);
+    // Rotate is a Transform to a rotated copy along path_along_circles(angle, about_point) (rotation.py:118-146): the copy
+    // is updated at every frame like the start, so what an updater of the mobject adds is not turned with it
+    if (!honour_about_edge) {
+        auto target = mobject->copy();
+        target->rotate(angle, axis, about_point);
+        extra = {target};
+    }
     Animation::begin();
 }
-void Rotate::interpolate_submobject(VMobject& sub, const VMobject& start, const std::vector<const VMobject*>&, double a) {
-    sub.points = start.points;
-    for (auto& p : sub.points) p = about_point + rotate_vec(p - about_point, a * angle, axis);
+void Rotate::interpolate(double alpha) {
+    // Rotating: become(starting_mobject), then rotate(..., about_point=None, about_edge): the centre is that of the start now
+    if (honour_about_edge && !has_about_point && starting) about_point = starting->get_critical_point(about_edge);
+    Animation::interpolate(alpha);
+}
+void Rotate::interpolate_submobject(VMobject& sub, const VMobject& start, const std::vector<const VMobject*>& ex, double a) {
+    // the style too: another animation of the same play may have changed it (FadeIn before a Rotate that began with it faded)
+    if (!ex.empty() && ex[0] && ex[0]->points.size() == start.points.size()) sub.interpolate(start, *ex[0], a, path_along_circles(angle, about_point, axis));
+    else {
+        sub.interpolate(start, start, 0, path_along_arc(0, OUT));
+        sub.points = start.points;
+        for (auto& p : sub.points) p = about_point + rotate_vec(p - about_point, a * angle, axis);
+    }
+    // Rotating does become(start).rotate(alpha * angle): the sheen direction turns with it. Rotate is a Transform to the turned
+    // copy: the direction goes straight from the one to the other (interpolate_color)
+    sub.copy_style(start);
+    sub.sheen_direction = honour_about_edge ? rotate_vec(start.sheen_direction, a * angle, axis)
+                                            : lerp(start.sheen_direction, rotate_vec(start.sheen_direction, angle, axis), a);
 }
 
 // ------------------------------------------------------------------ MoveAlongPath
@@ -436,20 +496,37 @@ void MoveAlongPath::interpolate(double alpha) {
 // ------------------------------------------------------------------ Wiggle
 Wiggle::Wiggle(MobPtr m) : Animation(std::move(m)) { run_time = 2; }
 void Wiggle::interpolate(double alpha) {
-    double a = rate_func(alpha);
-    double s = lerp(1.0, scale_value, there_and_back(a));  // Manim: interpolate(1, scale_value, there_and_back(alpha))
-    double ang = there_and_back(a) * std::sin(n_wiggles * PI * a) * rotation_angle;
-    auto fm = mobject->family();
-    auto fs = starting->family();
-    for (size_t i = 0; i < std::min(fm.size(), fs.size()); ++i) {
-        // interpolate_submobject: get_scale_about_point / get_rotate_about_point read self.mobject.get_center() anew for every
-        // member, so the members already done (scaled, rotated) and the ones still at the last frame both count
-        fm[i]->points = fs[i]->points;
-        Vec3 cs = has_scale_about ? scale_about_point : mobject->get_center();
-        for (auto& p : fm[i]->points) p = cs + (p - cs) * s;
-        Vec3 cr = has_rotate_about ? rotate_about_point : mobject->get_center();
-        for (auto& p : fm[i]->points) p = cr + rotate_vec(p - cr, ang);
-    }
+    auto fs = starting->family_with_points();  // (get_all_families_zipped: the members with points)
+    // One frame as Manim does it (indication.py:556): every member gets its starting points, then member.scale() and
+    // member.rotate(), which work on the member's whole family (Arrow.scale takes the tips off and puts them back), about
+    // self.mobject.get_center() as it is at that moment. The members not reached yet are still as the frame before left
+    // them, so a frame depends on the frames before it.
+    auto frame = [&](double at) {
+        auto fm = mobject->family_with_points();
+        for (size_t i = 0; i < std::min(fm.size(), fs.size()); ++i) {
+            double a = sub_alpha(at, i, fs.size());
+            double s = lerp(1.0, scale_value, there_and_back(a));  // Manim: interpolate(1, scale_value, there_and_back(alpha))
+            double ang = there_and_back(a) * std::sin(n_wiggles * PI * a) * rotation_angle;
+            fm[i]->points = fs[i]->points;
+            Vec3 cs = has_scale_about ? scale_about_point : mobject->get_center();
+            if (fm[i]->attrs.count("arrow")) arrow_scale(*fm[i], s, &cs); else fm[i]->scale(s, cs);
+            fm[i]->rotate(ang, OUT, has_rotate_about ? rotate_about_point : mobject->get_center());
+        }
+    };
+    alpha = std::clamp(alpha, 0.0, 1.0);
+    if (stepped) { frame(alpha); return; }  // on the live mobject, as the frame before and the other animations of the play left it
+    size_t members = mobject->family_with_points().size(), n_points = 0;
+    for (auto* f : fs) n_points += f->points.size();
+    double frames = std::max(1.0, fps * run_time);
+    // (one member: nothing is left over from the frame before. A very large family: only this frame, from the start)
+    if (members > 1 && (double)members * (double)n_points * alpha * frames < 2e8) {
+        auto fm = mobject->family_with_points();
+        for (size_t i = 0; i < std::min(fm.size(), fs.size()); ++i) fm[i]->points = fs[i]->points;  // (only the points: the style is not Wiggle's)
+        double last = 0;
+        frame(0);  // begin()
+        for (long k = 0; k / frames <= alpha + 1e-9; ++k) frame(last = k / frames);
+        if (alpha - last > 1e-9) frame(alpha);
+    } else frame(alpha);
 }
 
 // ------------------------------------------------------------------ AnimationGroup
@@ -469,48 +546,120 @@ void AnimationGroup::retime() {
     max_end = end > 0 ? end : 1.0;
     run_time = max_end;
 }
-void AnimationGroup::begin() { for (auto& a : anims) a->begin(); }
+static void group_members(const AnimationGroup& g, std::vector<MobPtr>& out);
+void AnimationGroup::begin() {
+    // AnimationGroup.begin (composition.py:84): the updating of the group is suspended before its animations begin, so the
+    // copies they go between are made suspended and no updater runs while the group plays (a single animation copies first)
+    begun.assign(anims.size(), 0);
+    finished.assign(anims.size(), 0);
+    group_time = 0;
+    if (suspend_mobject_updating) {   // the group has not the mobjects of introducers: those are suspended when their animation begins, after it has copied them
+        std::vector<MobPtr> members;
+        group_members(*this, members);
+        for (auto& m : members) for (auto* f : m->family()) f->updating_suspended = true;
+    }
+    for (auto& a : anims) a->begin();
+}
+// AnimationGroup.update_mobjects: only the children the last interpolate() left running (none before the first one)
+void AnimationGroup::update_mobjects(double dt) {
+    for (size_t i = 0; i < anims.size(); ++i)
+        if (i >= begun.size() || (begun[i] && !finished[i])) anims[i]->update_mobjects(dt);
+}
+// AnimationGroup.interpolate (composition.py:176): a child that has not begun yet is not touched, one that has ended is moved
+// to its end once and then left alone; when the rate function takes the time back, the children go back to their start.
 void AnimationGroup::interpolate(double alpha) {
-    double time = rate_func(alpha) * max_end;
+    const double time = rate_func(alpha) * max_end;
+    const bool back = time < group_time;
+    if (begun.size() != anims.size()) { begun.assign(anims.size(), 0); finished.assign(anims.size(), 0); }
+    std::vector<size_t> now;
     for (size_t i = 0; i < anims.size(); ++i) {
-        double rt = anims[i]->run_time;
-        anims[i]->interpolate(rt > 0 ? std::clamp((time - starts[i]) / rt, 0.0, 1.0) : 1.0);
+        const bool now_begun = time >= starts[i], now_finished = time > starts[i] + anims[i]->run_time;
+        if ((begun[i] || now_begun) && (!finished[i] || !now_finished)) now.push_back(i);
+        begun[i] = now_begun;
+        finished[i] = now_finished;
+    }
+    // one jump to this time instead of the frames before it: what is over comes first, in the order in which it ended (two that move one mobject)
+    if (!stepped && !back)
+        std::stable_sort(now.begin(), now.end(), [&](size_t x, size_t y) {
+            if (!finished[x] || !finished[y]) return finished[x] > finished[y];
+            return starts[x] + anims[x]->run_time < starts[y] + anims[y]->run_time;
+        });
+    for (size_t i : now) {
+        const double end = starts[i] + anims[i]->run_time;
+        const bool zero = end - starts[i] == 0;
+        double sub = (time - starts[i]) / (zero ? 1.0 : end - starts[i]);
+        if (back) { if (sub < 0 || zero) sub = 0; }
+        else if (sub > 1 || zero) sub = 1;
+        anims[i]->interpolate(sub);
+    }
+    group_time = time;
+}
+void AnimationGroup::finish() { for (auto& a : anims) end_animation(*a); std::fill(begun.begin(), begun.end(), 1); std::fill(finished.begin(), finished.end(), 1); }
+void AnimationGroup::group_of(std::vector<MobPtr>& mobjects, std::vector<Animation*>& children) const {
+    for (auto& a : anims) {
+        if (a->introducer) continue;
+        bool is_group = dynamic_cast<const AnimationGroup*>(a.get()) != nullptr;
+        if (!is_group && !a->mobject) continue;
+        if (!is_group) {  // remove_list_redundancies keeps the last one
+            auto it = std::find(mobjects.begin(), mobjects.end(), a->mobject);
+            if (it != mobjects.end()) { children.erase(children.begin() + (it - mobjects.begin())); mobjects.erase(it); }
+        }
+        mobjects.push_back(is_group ? nullptr : a->mobject);
+        children.push_back(a.get());
     }
 }
-void AnimationGroup::finish() { for (auto& a : anims) a->finish(); }
 void AnimationGroup::setup_scene(Scene& s) { for (auto& a : anims) a->setup_scene(s); }
 static void group_members(const AnimationGroup& g, std::vector<MobPtr>& out) {
+    if (g.own_group) { out.push_back(g.own_group); return; }
     for (auto& a : g.anims) {
         if (a->introducer) continue;
-        if (auto* sub = dynamic_cast<const AnimationGroup*>(a.get())) group_members(*sub, out);
+        if (auto* sub = dynamic_cast<const AnimationGroup*>(a.get())) { if (sub->own_group) out.push_back(sub->own_group); else group_members(*sub, out); }
         else if (a->mobject) out.push_back(a->mobject);
     }
 }
 void AnimationGroup::add_to_scene(Scene& s) {
+    if (own_group) { if (!s.in_family(own_group.get())) s.add(own_group); return; }
     if (!add_group) { for (auto& a : anims) a->add_to_scene(s); return; }
     // AnimationGroup.__init__: group = Group(*remove_list_redundancies(mobjects of the non-introducers)), which Scene.play
     // adds (the members leave the places they had and go to the end, in animation order)
-    std::vector<MobPtr> all, members;
-    group_members(*this, all);
-    std::set<const VMobject*> used;
-    for (auto it = all.rbegin(); it != all.rend(); ++it)  // remove_list_redundancies keeps the last occurrence
-        if (used.insert(it->get()).second) members.push_back(*it);
-    std::reverse(members.begin(), members.end());
-    if (!members.empty()) s.add(VGroup(members));
+    std::function<std::vector<MobPtr>(const AnimationGroup&)> group = [&](const AnimationGroup& g) {
+        std::vector<MobPtr> all, members;  // (a group in the group is a Group of its own: a mobject of both has two places, and is updated twice)
+        for (auto& a : g.anims) {
+            auto* sub = dynamic_cast<const AnimationGroup*>(a.get());
+            if (a->introducer) continue;
+            if (sub && !sub->own_group) { auto inner = group(*sub); if (!inner.empty()) all.push_back(VGroup(inner)); }
+            else if (MobPtr m = sub ? sub->own_group : a->mobject) all.push_back(m);
+        }
+        std::set<const VMobject*> used;
+        for (auto it = all.rbegin(); it != all.rend(); ++it)  // remove_list_redundancies keeps the last occurrence
+            if (used.insert(it->get()).second) members.push_back(*it);
+        std::reverse(members.begin(), members.end());
+        return members;
+    };
+    const std::vector<MobPtr> members = group(*this);
+    s.add(members.empty() ? std::vector<MobPtr>{} : std::vector<MobPtr>{VGroup(members)});  // (an empty Group: only the foreground moves)
 }
-void AnimationGroup::clean_up_from_scene(Scene& s) { for (auto& a : anims) a->clean_up_from_scene(s); }
+// AnimationGroup.clean_up_from_scene: a remover group makes removers of its children
+void AnimationGroup::clean_up_from_scene(Scene& s) {
+    for (auto& a : anims) {
+        if (remover) a->remover = true;
+        a->clean_up_from_scene(s);
+    }
+}
 
 
 void PhaseFlow::interpolate(double alpha) {
-    restore_state(*mobject, *starting);
+    // Every call moves the live mobject on (movement.py:237), so what an updater does to it in between stays. Evaluated at a
+    // single time, the frames before are gone through from the start.
+    if (!stepped) { restore_state(*mobject, *starting); last = 0; last_frame = 0; }
     alpha = std::clamp(alpha, 0.0, 1.0);
-    double frames = std::max(1.0, fps * run_time), last = 0;
+    double frames = std::max(1.0, fps * run_time);
     auto step = [&](double to) {
         double dt = virtual_time * (rate_func(to) - rate_func(last));
         mobject->apply_function([&](const Vec3& p) { return p + function(p) * dt; });
         last = to;
     };
-    for (long k = 1; k / frames <= alpha + 1e-9; ++k) step(k / frames);
+    while ((last_frame + 1) / frames <= alpha + 1e-9) step(++last_frame / frames);
     if (alpha - last > 1e-9) step(alpha);
 }
 
@@ -523,15 +672,14 @@ void ChangingDecimal::interpolate(double alpha) {
 namespace {
 // TransformMatchingShapes.get_mobject_key: the points, centred, at height 1, rounded to 3 decimals
 std::string shape_key(const VMobject& m) {
-    Vec3 lo, hi;
-    VMobject tmp;
-    tmp.points = m.points;
-    tmp.bounding_box(lo, hi);
-    Vec3 c = tmp.get_center();
-    double h = hi.y - lo.y, f = h > 1e-12 ? 1 / h : 1;
+    // center() and set(height=1) of the member with its own submobjects: the box of an Arrow has the tip in it
+    MobPtr tmp = m.copy();
+    tmp->shift(ORIGIN - tmp->get_center());
+    double h = tmp->height();
+    if (h != 0) scale_mob(*tmp, 1 / h);
     std::string key;
-    for (auto& p : m.points)
-        for (double v : {(p.x - c.x) * f, (p.y - c.y) * f, (p.z - c.z) * f}) key += std::to_string((long)std::nearbyint(v * 1000)) + ",";
+    for (auto& p : tmp->points)
+        for (double v : {p.x, p.y, p.z}) key += std::to_string((long long)std::nearbyint(v * 1000)) + ",";
     return key;
 }
 struct PartMap {
@@ -549,7 +697,11 @@ void collect(const MobPtr& m, bool by_tex, PartMap& out) {
         for (auto& part : m->submobjects) out.add(part->tex_string, part);
         return;
     }
-    if (m->has_points()) out.add(shape_key(*m), m);
+    if (m->has_points()) {
+        out.add(shape_key(*m), m);
+        m->saved_state = nullptr;  // get_mobject_key: mobject.save_state() ... mobject.restore(), so what was saved before is gone
+        m->saved_state = m->copy();
+    }
     for (auto& s : m->submobjects) collect(s, false, out);
 }
 }  // namespace
@@ -611,21 +763,23 @@ void TransformMatching::clean_up_from_scene(Scene& s) {
 }
 
 // ------------------------------------------------------------------ Succession
-Succession::Succession(std::vector<AnimPtr> a) : AnimationGroup(std::move(a), 1.0) { add_group = true; }
+Succession::Succession(std::vector<AnimPtr> a, double lag_ratio) : AnimationGroup(std::move(a), lag_ratio) { add_group = true; }
 void Succession::start_active() {
     if (active >= anims.size()) return;
     if (scene) anims[active]->setup_scene(*scene);
     anims[active]->begin();
+    if (on_child_begin) on_child_begin(anims[active]);
 }
+void Succession::update_mobjects(double dt) { if (active < anims.size()) anims[active]->update_mobjects(dt); }
 void Succession::next() {
-    if (active < anims.size()) anims[active]->finish();
+    if (active < anims.size()) { end_animation(*anims[active]); if (on_child_finish) on_child_finish(anims[active]); }
     ++active;
     start_active();
 }
 void Succession::setup_scene(Scene& s) {
     scene = &s;
-    // Scene.play adds the group's mobject: every child's mobject that is not introduced by its animation
-    for (auto& a : anims)
+    // Succession._setup_scene: only an introducer adds the other mobjects here (Scene.play has added the Group of a plain one)
+    if (introducer) for (auto& a : anims)
         if (!a->introducer && a->mobject && !s.in_family(a->mobject.get())) s.add(a->mobject);
 }
 void Succession::begin() {
@@ -638,9 +792,30 @@ void Succession::interpolate(double alpha) {
     while (active < anims.size() && time >= starts[active] + anims[active]->run_time) next();
     if (active >= anims.size()) return;
     double rt = anims[active]->run_time;
-    anims[active]->interpolate(rt > 0 ? std::clamp((time - starts[active]) / rt, 0.0, 1.0) : 1.0);
+    anims[active]->interpolate(rt != 0 ? (time - starts[active]) / rt : 1.0);
 }
 void Succession::finish() { while (active < anims.size()) next(); }
+
+// m.animate.method(...) makes its target when it is written (mobject.py:3563, generate_target and the methods on that target), and
+// the animation takes m.target when its group (or play) is constructed, after all the arguments of that group were written
+// (_AnimationBuilder.build). So in Succession(d1.animate.move_to(d2), d2.animate.move_to(d3)) d1 goes to where d2 was, and of two
+// .animate of one mobject in a group both go to the target of the one written last.
+static void animate_builders(const std::vector<AnimPtr>& anims, std::map<const VMobject*, Transform*>& latest) {
+    std::vector<Transform*> direct;
+    for (auto& a : anims) {
+        if (auto* g = dynamic_cast<AnimationGroup*>(a.get())) { animate_builders(g->anims, latest); continue; }
+        auto* t = dynamic_cast<Transform*>(a.get());
+        if (t && t->on_finish && t->make_target && t->mobject) { latest[t->mobject.get()] = t; direct.push_back(t); }
+    }
+    for (auto* t : direct) {
+        try { t->prepared_target = latest[t->mobject.get()]->make_target(*t->mobject); }
+        catch (std::exception&) { t->prepared_target = nullptr; }  // (a method that fails: begin() says so)
+    }
+}
+void prepare_animate_targets(const std::vector<AnimPtr>& anims) {
+    std::map<const VMobject*, Transform*> latest;
+    animate_builders(anims, latest);
+}
 
 // ------------------------------------------------------------------ CyclicReplace / ApplyMatrix
 // CyclicReplace.__init__: only a Group / VGroup (and its subclasses: Axes, Table...) is used as the group itself; a MathTex, Tex,
@@ -687,12 +862,15 @@ void FadeTransform::ghost_to(VMobject& src, const VMobject& dst) const {
         Vec3 lo, hi, slo, shi;
         dst.bounding_box(lo, hi);
         if (stretch) {
-            src.stretch_to_fit(hi.x - lo.x, 0);
-            src.stretch_to_fit(hi.y - lo.y, 1);
+            // mobject.width / height: a VectorizedPoint (what a mobject without members is filled up with) says 0.01
+            src.stretch_to_fit(dst.width(), 0);
+            src.stretch_to_fit(dst.height(), 1);
         } else {
             src.bounding_box(slo, shi);
-            double want = dim_to_match == 0 ? hi.x - lo.x : hi.y - lo.y, have = dim_to_match == 0 ? shi.x - slo.x : shi.y - slo.y;
-            if (have > 1e-12) src.scale(want / have);
+            // rescale_to_fit(target.length_over_dim(dim), dim): nothing when the source has no length there (dim 2 in a flat scene)
+            int d = dim_to_match;
+            double want = d == 0 ? hi.x - lo.x : d == 1 ? hi.y - lo.y : hi.z - lo.z, have = d == 0 ? shi.x - slo.x : d == 1 ? shi.y - slo.y : shi.z - slo.z;
+            if (have != 0) src.scale(want / have);
         }
         src.shift(dst.get_center() - src.get_center());
     }
@@ -701,6 +879,7 @@ void FadeTransform::ghost_to(VMobject& src, const VMobject& dst) const {
 
 void FadeTransform::begin() {
     saved = source->copy();
+    source->saved_state = saved->copy();  // FadeTransform.__init__: mobject.save_state(); a later Restore(mobject) finds it
     if (pieces) mobject->submobjects[0]->align_submobjects(*mobject->submobjects[1]);
     auto ending = mobject->copy();
     starting = mobject->copy();
@@ -793,6 +972,8 @@ std::shared_ptr<Rotate> Rotating(MobPtr m, double angle, const Vec3& axis) {
 std::shared_ptr<AnimationGroup> Flash(const Vec3& point, double line_length, int num_lines, double flash_radius,
                                       double line_stroke_width, const Color& color, double time_width, double run_time) {
     std::vector<AnimPtr> anims;
+    std::vector<MobPtr> lines;
+    if (num_lines > 0) num_lines = (int)std::ceil(TAU / (TAU / num_lines));  // np.arange(0, TAU, TAU / num_lines): rounding can give one more
     for (int i = 0; i < num_lines; ++i) {
         auto line = Line(point + RIGHT * flash_radius, point + RIGHT * (flash_radius + line_length));
         line->rotate(TAU * i / num_lines, OUT, point);
@@ -801,8 +982,11 @@ std::shared_ptr<AnimationGroup> Flash(const Vec3& point, double line_length, int
         auto f = std::make_shared<ShowPassingFlash>(line, time_width);
         f->run_time = run_time;
         anims.push_back(f);
+        lines.push_back(line);
     }
-    return std::make_shared<AnimationGroup>(anims);
+    auto g = std::make_shared<AnimationGroup>(anims);
+    g->own_group = VGroup(lines);  // super().__init__(*animations, group=self.lines)
+    return g;
 }
 
 namespace {
@@ -810,8 +994,14 @@ class FocusOnAnim : public Transform {
 public:
     MobPtr focus;
     using Transform::Transform;
+    // The target dot's updater runs in update_mobjects, before the frame: an animation of the point that comes later in the play
+    // has not moved it yet
+    void update_mobjects(double dt) override {
+        if (focus && target_copy) target_copy->move_to(focus->get_center());
+        Transform::update_mobjects(dt);
+    }
     void interpolate(double alpha) override {
-        if (focus && target_copy) target_copy->move_to(focus->get_center());  // the target dot's updater runs before every frame
+        if (!stepped && focus && target_copy) target_copy->move_to(focus->get_center());
         Transform::interpolate(alpha);
     }
 };
@@ -845,7 +1035,7 @@ std::shared_ptr<AnimationGroup> Broadcast(MobPtr m, const Vec3& focal_point, int
         mob->move_to(focal_point);
         auto saved = mob->copy();  // save_state; the animation is Restore(mob)
         double w = mob->width();
-        if (w > 1e-12) mob->scale(initial_width / w);
+        if (w > 1e-12) scale_mob(*mob, initial_width / w);  // mob.set(width=...): an Arrow keeps the size of its tip
         set_opacity(*mob, initial_opacity);
         auto t = std::make_shared<Transform>(mob, saved);
         t->remover = remover;
@@ -869,30 +1059,64 @@ std::shared_ptr<AnimationGroup> ShowPassingFlashWithThinningStrokeWidth(MobPtr m
 }
 
 // ------------------------------------------------------------------ Blink
+// Succession(*[on, off] * blinks, on): the children end at the running sums of their run times (np.add.accumulate), and the
+// Succession goes to the next one as soon as current_time >= that end. -> the child that is active at `t`; total: the last end
+static size_t blink_child(double time_on, double time_off, int blinks, bool hide_at_end, double t, double& total) {
+    size_t n = (size_t)blinks * 2 + (hide_at_end ? 0 : 1), active = n;
+    double start = 0;
+    total = 0;
+    for (size_t i = 0; i < n; ++i) {
+        double rt = i % 2 == 0 ? time_on : time_off;
+        if (active == n && !(t >= start + rt)) active = i;
+        total = start + rt;
+        start += rt;
+    }
+    return active;
+}
 Blink::Blink(MobPtr m, double on, double off, int n, bool hide)
     : Animation(std::move(m)), time_on(on), time_off(off), blinks(std::max(0, n)), hide_at_end(hide) {
     rate_func = linear;  // a Succession
-    run_time = blinks * (time_on + time_off) + (hide_at_end ? 0 : time_on);
+    blink_child(time_on, time_off, blinks, hide_at_end, 0, run_time);
 }
 void Blink::interpolate(double alpha) {
-    double cycle = time_on + time_off, total = blinks * cycle + (hide_at_end ? 0 : time_on);
-    double t = rate_func(alpha) * total;
-    bool visible = t >= blinks * cycle ? !hide_at_end : std::fmod(t, cycle) < time_on;
+    double total = 0;
+    blink_child(time_on, time_off, blinks, hide_at_end, 0, total);
+    size_t n = (size_t)blinks * 2 + (hide_at_end ? 0 : 1), active = blink_child(time_on, time_off, blinks, hide_at_end, rate_func(alpha) * total, total);
+    if (stepped && over) return;
+    over = active >= n;
+    bool visible = active >= n ? !hide_at_end : active % 2 == 0;
     mobject->set_opacity(visible ? 1 : 0);
 }
 
 // ------------------------------------------------------------------ ShowIncreasingSubsets and friends
 ShowIncreasingSubsets::ShowIncreasingSubsets(MobPtr group) : Animation(std::move(group)) { restore_on_remove = false; }
+size_t ShowIncreasingSubsets::index_at(double alpha, size_t count) const {
+    double n = (double)count, x = (reverse_rate ? 1 - rate_func(alpha) : rate_func(alpha)) * n;
+    double k = int_lambda ? std::trunc(int_lambda(x)) : int_func == Int::Ceil ? std::ceil(x) : int_func == Int::Round ? std::nearbyint(x) : std::floor(x);
+    if (k < 0) k += n;  // all_submobs[:index]: Python counts a negative index from the end (a rate function that goes below 0)
+    return (size_t)std::clamp(k, 0.0, n);
+}
 void ShowIncreasingSubsets::interpolate(double alpha) {
     auto& subs = mobject->submobjects;
-    double n = (double)subs.size();
-    double value = reverse_rate ? 1 - rate_func(alpha) : rate_func(alpha);
-    double x = value * n, rounded = int_func == Int::Ceil ? std::ceil(x) : int_func == Int::Round ? std::nearbyint(x) : std::floor(x);
-    double index = std::clamp(rounded, 0.0, n);
-    for (size_t i = 0; i < subs.size(); ++i) {
-        bool on = one_by_one ? (double)(i + 1) == index : (double)i < index;
-        subs[i]->set_opacity(on ? 1 : 0);
+    double index = (double)index_at(alpha, subs.size());
+    if (one_by_one) {
+        // ShowSubmobjectsOneByOne.update_submobject_list hides the members before the newest one and shows that one; the ones
+        // after it stay as an earlier frame left them (a count that goes down, reverse_rate_function, leaves them all visible).
+        // So: the calls Manim has made up to here, begin's interpolate(0) and one per frame (creation.py:656-665)
+        auto call = [&](double a) {
+            size_t k = index_at(a, subs.size());
+            for (size_t i = 0; i + 1 < k; ++i) subs[i]->set_opacity(0);
+            if (k > 0) subs[k - 1]->set_opacity(1);
+        };
+        for (auto& m : subs) m->set_opacity(0);  // (the constructor)
+        call(0);
+        const double step = 1.0 / std::max(1.0, fps);
+        if (run_time > 0)
+            for (long long k = 0; k * step < run_time && k * step <= alpha * run_time + 1e-9; ++k) call(k * step / run_time);
+        call(alpha);
+        return;
     }
+    for (size_t i = 0; i < subs.size(); ++i) subs[i]->set_opacity((double)i < index ? 1 : 0);
 }
 
 AnimPtr AddTextLetterByLetter(MobPtr text, double time_per_char, double fps, bool remove) {
@@ -913,6 +1137,7 @@ TypeWithCursor::TypeWithCursor(MobPtr text, MobPtr cursor_mob, double time_per_c
     int_func = Int::Ceil;
     rate_func = linear;
     run_time = std::max(1.0 / std::max(1.0, fps), time_per_char) * (double)all.size();
+    this->fps = fps;
     introducer = !untype;
     remover = untype;
     reverse_rate = untype;
@@ -921,16 +1146,27 @@ void TypeWithCursor::begin() {
     y_cursor = cursor->get_center().y;
     initial_y = mobject->get_center().y;
     cursor->set_opacity(0);
+    auto& subs = mobject->submobjects;  // Mobject.add: a member that is there already moves to the end
+    subs.erase(std::remove(subs.begin(), subs.end(), cursor), subs.end());
     mobject->add(cursor);
+    cursor_home = cursor->get_center();
     interpolate(0);
 }
 void TypeWithCursor::interpolate(double alpha) {
-    double n = (double)all.size();
-    double value = reverse_rate ? 1 - rate_func(alpha) : rate_func(alpha);
-    size_t index = (size_t)std::clamp(std::ceil(value * n), 0.0, n);
+    size_t index = index_at(alpha, all.size());
     for (size_t i = 0; i < all.size(); ++i) all[i]->set_opacity(i < index ? 1 : 0);
     if (all.empty()) return;
-    if (index != 0) cursor->next_to(*all[index - 1], RIGHT, buff);
+    if (index != 0 && all[index - 1] == cursor) {
+        // the text had the cursor as a member already (UntypeWithCursor after TypeWithCursor): it is the last "letter", and
+        // cursor.next_to(cursor) moves it right by its width and buff at every call: begin, and each frame with this index
+        int calls = index_at(0, all.size()) == index ? 1 : 0;
+        const double step = 1.0 / std::max(1.0, fps);
+        for (long long k = 0; run_time > 0 && k * step < run_time && k * step <= alpha * run_time + 1e-9; ++k) calls += index_at(k * step / run_time, all.size()) == index;
+        if (alpha >= 1) ++calls;  // finish
+        cursor->move_to(cursor_home);
+        cursor->shift(RIGHT * (calls * (cursor->width() + buff)));
+    }
+    else if (index != 0) cursor->next_to(*all[index - 1], RIGHT, buff);
     else cursor->move_to(all[0]->get_center());
     cursor->shift(UP * ((keep_cursor_y ? y_cursor : initial_y) - cursor->get_center().y));
     cursor->set_opacity(1);
@@ -951,15 +1187,23 @@ void TypeWithCursor::clean_up_from_scene(Scene& s) {
 SpiralIn::SpiralIn(MobPtr shapes) : Animation(std::move(shapes)) { introducer = true; }
 void SpiralIn::begin() {
     starting = mobject->copy();
+    shapes = starting->copy();  // (update_mobjects runs the updaters of `starting`; the places come from the constructor)
     center = mobject->get_center();
+    for (auto& shape : mobject->submobjects) {  // the constructor: move_to(initial_position), save_state(): what a later Restore(shape) goes to
+        const Vec3 at = shape->get_center();
+        shape->saved_state = nullptr;
+        auto s = shape->copy();
+        s->shift((at - center) * scale_factor);
+        shape->saved_state = s;
+    }
     interpolate(0);
 }
 void SpiralIn::interpolate(double alpha) {
     double a = rate_func(alpha);
-    size_t n = std::min(mobject->submobjects.size(), starting->submobjects.size());
+    size_t n = std::min(mobject->submobjects.size(), shapes->submobjects.size());
     for (size_t i = 0; i < n; ++i) {
         VMobject& shape = *mobject->submobjects[i];
-        const VMobject& original = *starting->submobjects[i];
+        const VMobject& original = *shapes->submobjects[i];
         restore_state(shape, original);
         Vec3 final_position = original.get_center();
         Vec3 initial_position = final_position + (final_position - center) * scale_factor;

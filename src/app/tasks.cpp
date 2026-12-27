@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -17,6 +18,8 @@
 #include <vector>
 
 #include "model/manim_api.h"
+#include "model/manimized.h"
+#include "model/py_run.h"
 
 #ifdef _WIN32
 #define popen _popen
@@ -113,7 +116,9 @@ std::string tools_dir() {
 bool export_frame_png(const Project& p, double t, const std::string& out, int w, int h, const EvalOptions& opt) {
     auto cam = p.camera(w, h);
     Frame f(cam.pixel_width, cam.pixel_height);
-    Scene s = evaluate(p, t, nullptr, opt);
+    EvalOptions picture = opt;
+    picture.only_picture = true;
+    Scene s = evaluate(p, t, nullptr, picture);
     cam.view = s.camera;
     render_mobjects(f, s.mobjects, cam);
     return f.write_png(out);
@@ -131,7 +136,8 @@ LayerPlan LayerPlanner::plan(const std::vector<MobPtr>& mobjects, const CameraCo
         uint64_t c = mix(cam.pixel_width, cam.pixel_height);
         for (double v : {cam.frame_height, cam.background.r, cam.background.g, cam.background.b, cam.background.a, cam.frame_center.x,
                          cam.frame_center.y, cam.frame_center.z, cam.view.moving ? 1.0 : 0.0, cam.view.moving_center.x, cam.view.moving_center.y,
-                         cam.view.moving_center.z, cam.view.moving_width, cam.view.moving_height})
+                         cam.view.moving_center.z, cam.view.moving_width, cam.view.moving_height,
+                         cam.view.has_background ? 1.0 : 0.0, cam.view.background.r, cam.view.background.g, cam.view.background.b})
             c = mix(c, bits(v));
         now.push_back(c);
     }
@@ -520,28 +526,94 @@ std::vector<std::string> python_candidates(const std::string& configured, const 
     return out;
 }
 
+// One Python, asked what it is and what it lacks (a line of list_pythons), without importing anything: a real import of
+// NumPy and SciPy takes several times as long as starting Python does. Never throws.
+PythonChoice ask_python(const std::string& python, const std::vector<std::string>& modules) {
+    // Each Python says what it is (sys.executable: `python` and `py` are commands, and a symlink is another name), its
+    // version, and which of the modules it lacks; one line, tab-separated, the last line it prints (a launcher may
+    // print a notice of its own first). Written as UTF-8 bytes (.encode() without an argument), not with print: on
+    // Windows print would use the ANSI code page for a pipe, which path_from_text then has to guess. No quotes inside:
+    // the same text goes through cmd.exe and through sh.
+    static const std::string ask = "import importlib.util as u,sys;sys.stdout.buffer.write((chr(9).join([sys.executable,sys.version.split()[0]]"
+                                   "+[m for m in sys.argv[1:] if u.find_spec(m) is None])+chr(10)).encode())";
+    PythonChoice c;
+    c.path = python;
+    try {
+        std::string cmd = shell_quote(python) + " -c " + shell_quote(ask), said;
+        for (auto& m : modules) cmd += " " + m;
+        int code = -1;
+        if (FILE* f = open_pipe(cmd + " 2>&1", "r")) {
+            char buf[1024];
+            while (std::fgets(buf, sizeof buf, f)) said += buf;
+            code = close_pipe(f);
+        }
+        while (!said.empty() && (said.back() == '\n' || said.back() == '\r' || said.back() == ' ')) said.pop_back();
+        c.starts = code == 0;
+        if (c.starts) {
+            std::string line = said.substr(said.find_last_of('\n') == std::string::npos ? 0 : said.find_last_of('\n') + 1);
+            std::vector<std::string> fields;
+            for (size_t a = 0, b; a <= line.size(); a = b + 1) {
+                b = line.find('\t', a);
+                if (b == std::string::npos) b = line.size();
+                fields.push_back(line.substr(a, b - a));
+            }
+            if (fields.size() >= 2) { c.exe = path_from_text(fields[0]).u8string(); c.version = fields[1]; }
+            for (size_t i = 2; i < fields.size(); ++i) if (!fields[i].empty()) c.missing += (c.missing.empty() ? "" : " ") + fields[i];
+        }
+    } catch (const std::exception& e) {  // (nothing of this may end the program: shown as one that does not start)
+        std::fprintf(stderr, "Python finder: %s: %s\n", python.c_str(), e.what());
+        c = PythonChoice();
+        c.path = python;
+    }
+    return c;
+}
+
+// The same Python under two names is one: the file, as the system knows it. The Python of a virtual environment is
+// itself, although it may be a link to the one the environment was made from: its packages are its own.
+std::string python_file(const std::string& exe) {
+    std::error_code ec;
+    const fs::path given = path_from_text(exe), dir = given.parent_path();
+    const bool env = fs::exists(dir / "pyvenv.cfg", ec) || fs::exists(dir.parent_path() / "pyvenv.cfg", ec);
+    ec.clear();
+    fs::path p = env ? fs::weakly_canonical(dir, ec) / given.filename() : fs::weakly_canonical(given, ec);
+    std::string s = ec ? exe : p.u8string();
+#ifdef _WIN32
+    for (auto& ch : s) ch = (char)std::tolower((unsigned char)ch);
+#endif
+    return s;
+}
+
 // The Python to run a script with: the first of the candidates that has every module the script imports. Without one,
-// the first that starts at all (the note then names what it lacks), and the configured one when none starts.
+// the first that starts at all (the note then names what it lacks), and the configured one when none starts. `file`:
+// which Python that is (python_file) when it has every module, otherwise empty. `refused`: the ones that turned out not to do.
 std::string find_python(const std::string& configured, const std::vector<std::string>& modules, const std::string& script,
-                        const std::vector<std::string>& folders, bool automatic) {
+                        const std::vector<std::string>& folders, bool automatic, const std::set<std::string>& refused, std::string& file) {
+    file.clear();
     if (!automatic) return configured;  // the user chose this one: no other is used in its place
     static std::mutex mu;
-    static std::map<std::string, std::string> found;  // (what worked is remembered; what did not is tried again)
-    std::string key = configured + "\n" + script, imports = "import sys";
+    static std::map<std::string, std::pair<std::string, std::string>> found;  // (what worked is remembered; what did not is tried again)
+    std::string key = configured + "\n" + script;
     for (auto& f : folders) key += "\n" + f;
-    for (auto& m : modules) { key += " " + m; imports += ", " + m; }
+    for (auto& m : modules) key += " " + m;
     {
         std::lock_guard<std::mutex> l(mu);
         auto it = found.find(key);
-        if (it != found.end()) return it->second;
+        if (it != found.end() && !refused.count(it->second.second)) { file = it->second.second; return it->second.first; }
     }
     std::string starts;
+    std::set<std::string> asked;  // each Python is started once, whatever its names are
     for (auto& python : python_candidates(configured, script, folders)) {
-        if (run_quiet(shell_quote(python) + " -c " + shell_quote(imports)) == 0) {
-            std::lock_guard<std::mutex> l(mu);
-            return found[key] = python;
-        }
-        if (starts.empty() && !modules.empty() && run_quiet(shell_quote(python) + " -c " + shell_quote("import sys")) == 0) starts = python;
+        if (asked.count(python_file(python))) continue;
+        const PythonChoice c = ask_python(python, modules);
+        if (!c.starts) continue;
+        const std::string id = python_file(c.exe.empty() ? python : c.exe);
+        asked.insert(id);
+        if (starts.empty()) starts = python;
+        if (!c.missing.empty() || refused.count(id)) continue;
+        std::lock_guard<std::mutex> l(mu);
+        found[key] = {python, id};
+        file = id;
+        return python;
     }
     return starts.empty() ? configured : starts;
 }
@@ -613,23 +685,7 @@ std::vector<PythonChoice> list_pythons(const Settings& settings, const std::stri
     static std::map<std::string, PythonChoice> ready;
     std::string wanted;
     for (auto& m : modules) wanted += " " + m;
-    // Each Python says what it is (sys.executable: `python` and `py` are commands, and a symlink is another name), its
-    // version, and which of the modules it lacks; one line, tab-separated, the last line it prints (a launcher may
-    // print a notice of its own first). Written as UTF-8 bytes (.encode() without an argument), not with print: on
-    // Windows print would use the ANSI code page for a pipe, which path_from_text then has to guess. No quotes inside:
-    // the same text goes through cmd.exe and through sh.
-    std::string ask = "import importlib.util as u,sys;sys.stdout.buffer.write((chr(9).join([sys.executable,sys.version.split()[0]]"
-                      "+[m for m in sys.argv[1:] if u.find_spec(m) is None])+chr(10)).encode())";
-    // the same Python under two names is one line: the file, as the system knows it
-    std::error_code ec;
-    auto identity = [&](const std::string& exe) {
-        fs::path p = fs::weakly_canonical(path_from_text(exe), ec);
-        std::string s = ec ? exe : p.u8string();
-#ifdef _WIN32
-        for (auto& ch : s) ch = (char)std::tolower((unsigned char)ch);
-#endif
-        return s;
-    };
+    auto identity = python_file;  // the same Python under two names is one line
     std::vector<PythonChoice> out;
     std::map<std::string, size_t> seen;  // identity -> line
     for (auto& python : python_candidates(configured, script, settings.python_folders)) {
@@ -641,33 +697,9 @@ std::vector<PythonChoice> list_pythons(const Settings& settings, const std::stri
             auto it = ready.find(python + "\n" + wanted);
             if (it != ready.end()) { c = it->second; known = true; }
         }
-        if (!known) try {
-            std::string cmd = shell_quote(python) + " -c " + shell_quote(ask), said;
-            for (auto& m : modules) cmd += " " + m;
-            int code = -1;
-            if (FILE* f = open_pipe(cmd + " 2>&1", "r")) {
-                char buf[1024];
-                while (std::fgets(buf, sizeof buf, f)) said += buf;
-                code = close_pipe(f);
-            }
-            while (!said.empty() && (said.back() == '\n' || said.back() == '\r' || said.back() == ' ')) said.pop_back();
-            c.starts = code == 0;
-            if (c.starts) {
-                std::string line = said.substr(said.find_last_of('\n') == std::string::npos ? 0 : said.find_last_of('\n') + 1);
-                std::vector<std::string> fields;
-                for (size_t a = 0, b; a <= line.size(); a = b + 1) {
-                    b = line.find('\t', a);
-                    if (b == std::string::npos) b = line.size();
-                    fields.push_back(line.substr(a, b - a));
-                }
-                if (fields.size() >= 2) { c.exe = path_from_text(fields[0]).u8string(); c.version = fields[1]; }
-                for (size_t i = 2; i < fields.size(); ++i) if (!fields[i].empty()) c.missing += (c.missing.empty() ? "" : " ") + fields[i];
-            }
+        if (!known) {
+            c = ask_python(python, modules);
             if (c.starts && c.missing.empty()) { std::lock_guard<std::mutex> l(mu); ready[python + "\n" + wanted] = c; }
-        } catch (const std::exception& e) {  // (nothing of this may end the program: shown as one that does not start)
-            std::fprintf(stderr, "Python finder: %s: %s\n", python.c_str(), e.what());
-            c = PythonChoice();
-            c.path = python;
         }
         if (!c.exe.empty()) {
             auto it = seen.find(identity(c.exe));
@@ -746,22 +778,94 @@ bool import_script(const std::string& path, Project& p, std::vector<std::string>
                 stage(std::string(what) + ", line " + std::to_string(line) + " of " + std::to_string(lines));
         };
     };
+    const bool log = std::getenv("MANIMCPP_IMPORT_LOG") != nullptr;
+    auto since = std::chrono::steady_clock::now();
+    auto took = [&](const char* what) {  // MANIMCPP_IMPORT_LOG: the time of each part
+        auto now = std::chrono::steady_clock::now();
+        if (log) std::fprintf(stderr, "%6.0f ms  %s\n", std::chrono::duration<double, std::milli>(now - since).count(), what);
+        since = now;
+    };
     std::vector<std::string> n1, i1;
+    {   // a manimized script brings what Python made of it along (as long as its text is as it was)
+        std::string code, e;
+        Project ready;
+        if (read_manimized(read_file(path), scene, code, n1) && Project::from_python(code, ready, &n1, &e, nullptr)) {
+            p = ready;
+            if (notes) *notes = n1;
+            if (issues) issues->clear();
+            return true;
+        }
+        n1.clear();
+    }
     {
         if (stage) stage("reading the script");
         report(0, 0.15, 0);
         ImportProgress lines(progress ? std::function<void(int, int)>(lines_of("reading the script", 0, 0.15)) : nullptr);
         if (!p.load_python(path, &n1, err, &i1, scene)) return false;
+        took("read as it is");
     }
     auto give = [&](const std::vector<std::string>& n, const std::vector<std::string>& i) {
         if (notes) *notes = n;
         if (issues) *issues = i;
         return true;
     };
-    const char* off = std::getenv("MANIMCPP_NO_PYTHON");
+    const bool late = n1.empty() && updaters_read_rewritten_names(read_file(path));
+    if (n1.empty() && !late) {
+        // Everything was read, but an expression with a function of manim.utils may be one only a run of the script can work out
+        // (split_bezier(...), proportions_along_bezier_curve_for_point(...)[0]): the drawing says so
+        EvalInfo info;
+        if (uses_manim_utils(read_file(path))) evaluate(p, 1e18, &info);
+        if (std::none_of(info.warnings.begin(), info.warnings.end(), [](const std::string& w) { return w.find("cannot evaluate") != std::string::npos || w.find("cannot read") != std::string::npos; })) return give(n1, i1);
+    }
+    // only the scene that is opened: a script with several (a whole video and its parts) is not run several times.
+    // With none asked for, the one the importer took (the first)
+    std::string run_scene = scene;
+    if (run_scene.empty()) {
+        auto scenes = python_scenes(read_file(path));
+        if (scenes.size() > 1 && std::find(scenes.begin(), scenes.end(), p.scene_name) != scenes.end()) run_scene = p.scene_name;
+    }
+    auto on = [](const char* name) { const char* v = std::getenv(name); return v && *v && *v != '0'; };
+    // what a run of the script gave (the runner's or Python's), read
+    auto take = [&](const std::string& text, const std::vector<std::string>& left_out, const char* doing, double from) {
+        if (stage) stage(doing);
+        report(from, 1, 0);
+        Project p2;
+        std::vector<std::string> n2, i2;
+        std::string err2;
+        {
+            ImportProgress lines(progress ? std::function<void(int, int)>(lines_of(doing, from, 1)) : nullptr);
+            if (!Project::from_python(text, p2, &n2, &err2, &i2)) return false;
+        }
+        took("reading what it made");
+        n2.insert(n2.end(), left_out.begin(), left_out.end());
+        for (auto& i : i2)  // "line 7: ..." counts the lines of the flattened text
+            if (i.rfind("line ", 0) == 0 && i.find(": ") != std::string::npos) i.erase(0, i.find(": ") + 2);
+        p = p2;
+        if (notes) *notes = n2;
+        if (issues) *issues = i2;
+        return true;
+    };
+    if (!on("MANIMCPP_NO_RUNNER")) {  // ManimCpp runs it itself (py_run.cpp); what it does not know goes to Python
+        const std::string text = read_file(path);
+        const int all = (int)std::count(text.begin(), text.end(), '\n') + 1;
+        FlatScript made;
+        std::string why;
+        bool ok = run_script(text, path, run_scene, made, why, progress ? std::function<void(int)>([&](int line) { lines_of("running the script", 0.15, 0.7)(line, all); }) : nullptr);
+        took("the runner");
+        if (log) std::fprintf(stderr, "ManimCpp's own runner: %s\n", ok ? "done" : why.c_str());
+        if (ok) {
+            for (auto& [id, t] : made.tables) add_baked_table(id, std::move(t));
+            if (take(made.code, made.notes, "reading the scene", 0.7)) return true;
+        }
+        shown = -1;
+    }
+    if (late) {
+        n1.push_back("an updater reads a name that gets another value later: the value it had when the updater was made is used");
+        return give(n1, i1);
+    }
     fs::path tool = fs::path(tools_dir()) / "flatten_manim.py";
     std::error_code ec;
-    if (n1.empty() || (off && *off && *off != '0') || g_program.empty() || !fs::exists(tool, ec)) return give(n1, i1);
+    if (on("MANIMCPP_NO_PYTHON") || g_program.empty() || !fs::exists(tool, ec)) return give(n1, i1);
 
     Flattened flat;
     std::string key = s.python + (s.python_auto ? "\nauto\n" : "\nchosen\n") + path + "\n" + scene + "\n" + read_file(path);
@@ -778,16 +882,11 @@ bool import_script(const std::string& path, Project& p, std::vector<std::string>
         fs::create_directories(dir, ec);
         fs::path out = dir / "flat.py", baked = dir / "baked.json";
         const std::string script_text = read_file(path);
-        const std::string python = find_python(s.python, script_packages(script_text, false, path), path, s.python_folders, s.python_auto);
-        std::string cmd = shell_quote(python) + " " + shell_quote(tool.string()) + " " + shell_quote(path) + " -o " + shell_quote(out.string()) +
-                          " --baked " + shell_quote(baked.string()) + " --manimcpp " + shell_quote(g_program);
-        // only the scene that is opened: a script with several (a whole video and its parts) is not run several times.
-        // With none asked for, the one the importer took (the first)
-        std::string run_scene = scene;
-        if (run_scene.empty()) {
-            auto scenes = python_scenes(script_text);
-            if (scenes.size() > 1 && std::find(scenes.begin(), scenes.end(), p.scene_name) != scenes.end()) run_scene = p.scene_name;
-        }
+        const std::vector<std::string> modules = script_packages(script_text, false, path);
+        std::set<std::string> refused;  // Pythons that have a package the script imports but cannot import it
+        std::string python_id, python = find_python(s.python, modules, path, s.python_folders, s.python_auto, refused, python_id);
+        std::string cmd = " " + shell_quote(tool.string()) + " " + shell_quote(path) + " -o " + shell_quote(out.string()) + " --baked " +
+                          shell_quote(baked.string()) + " --manimcpp " +shell_quote(g_program);
         if (!run_scene.empty()) cmd += " --scene " + shell_quote(run_scene);
         if (!module_dir.empty()) cmd += " --path " + shell_quote(module_dir);
         // the pictures the script computes (ImageMobject(array)) are kept as PNG files in the script's import folder; the
@@ -795,7 +894,11 @@ bool import_script(const std::string& path, Project& p, std::vector<std::string>
         cmd += " --images " + shell_quote((fs::path(import_folder(path)) / "images").string());
         std::string log;
         int code = -1;
-        if (FILE* f = open_pipe(cmd + " 2>&1", "r")) {
+        for (;;) {
+            log.clear();
+            code = -1;
+            FILE* f = open_pipe(shell_quote(python) + cmd + " 2>&1", "r");
+            if (!f) break;
             char buf[4096];
             report(0.15, 0.85, 0);
             while (std::fgets(buf, sizeof buf, f)) {
@@ -813,8 +916,16 @@ bool import_script(const std::string& path, Project& p, std::vector<std::string>
                 log += buf;
             }
             code = close_pipe(f);
+            if (std::getenv("MANIMCPP_IMPORT_LOG")) std::fprintf(stderr, "%s%s\n-> %d\n%s\n", shell_quote(python).c_str(), cmd.c_str(), code, log.c_str());
+            // find_python only looked whether the packages are there. When one cannot be imported after all (a broken
+            // installation), the next Python is tried; any other error is the script's own and stays
+            if (code == 0 || modules.empty() || python_id.empty()) break;
+            std::string imports = "import sys";
+            for (auto& m : modules) imports += ", " + m;
+            if (run_quiet(shell_quote(python) + " -c " + shell_quote(imports)) == 0) break;
+            refused.insert(python_id);
+            python = find_python(s.python, modules, path, s.python_folders, s.python_auto, refused, python_id);
         }
-        if (std::getenv("MANIMCPP_IMPORT_LOG")) std::fprintf(stderr, "%s\n-> %d\n%s\n", cmd.c_str(), code, log.c_str());
         flat.key = key;
         std::string last;
         std::stringstream lines(log);
@@ -835,6 +946,9 @@ bool import_script(const std::string& path, Project& p, std::vector<std::string>
                     if (!table.keys.empty() && table.keys.size() == table.rows.size()) add_baked_table(id, std::move(table));
                 }
             } catch (std::exception&) {}  // (no table: the script has no updater that computes)
+        } else if (last.empty() && !flat.notes.empty()) {
+            // Python did run and stopped with a note of its own (what the script needs that only the engine knows): that note is
+            // the reason, not "Python is not installed"
         } else {
             flat.notes.clear();
             flat.notes.push_back(python_failed_note(last, python, script_text, path, s.python_folders, s.python_auto));
@@ -844,20 +958,49 @@ bool import_script(const std::string& path, Project& p, std::vector<std::string>
         if (flat.ok) { std::lock_guard<std::mutex> l(g_flat_mu); g_flat = flat; }
     }
     if (!flat.ok) { n1.insert(n1.begin(), flat.notes.begin(), flat.notes.end()); return give(n1, i1); }  // (first: the one line that matters)
-    if (stage) stage("reading what Python made of it");
-    report(0.85, 1, 0);
-    Project p2;
-    std::vector<std::string> n2, i2;
-    std::string err2;
-    {
-        ImportProgress lines(progress ? std::function<void(int, int)>(lines_of("reading what Python made of it", 0.85, 1)) : nullptr);
-        if (!Project::from_python(flat.text, p2, &n2, &err2, &i2)) return give(n1, i1);
+    return take(flat.text, flat.notes, "reading what Python made of it", 0.85) || give(n1, i1);
+}
+
+std::string manimized_name(const std::string& script) {
+    fs::path f(script);
+    return (f.parent_path() / (f.stem().string() + "_manimized.py")).string();
+}
+
+Manimized manimize_script(const std::string& path, bool force, const Settings& s, const std::function<void(const std::string&)>& say,
+                          const std::function<void(double)>& progress) {
+    fs::path tool = fs::path(tools_dir()) / "manimize.py";
+    std::error_code ec;
+    if (!fs::exists(path, ec)) { say("There is no file " + path); return Manimized::Failed; }
+    if (g_program.empty() || !fs::exists(tool, ec)) { say("tools/manimize.py is missing"); return Manimized::Failed; }
+    const std::string script_text = read_file(path);
+    const std::vector<std::string> modules = script_packages(script_text, false, path);
+    std::set<std::string> refused;
+    std::string python_id, python = find_python(s.python, modules, path, s.python_folders, s.python_auto, refused, python_id);
+    FILE* f = open_pipe(shell_quote(python) + " " + shell_quote(tool.string()) + " " + shell_quote(path) + " --manimcpp " + shell_quote(g_program) +
+                        (force ? " --force" : "") + " 2>&1", "r");
+    if (!f) { say("Python could not be started"); return Manimized::Failed; }
+    std::string last, result;
+    auto take = [&](std::string line) {
+        while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) line.pop_back();
+        if (line.rfind("progress: ", 0) == 0) { if (progress) progress(std::strtod(line.c_str() + 10, nullptr)); return; }
+        if (line.rfind("result: ", 0) == 0) { result = line.substr(8); return; }  // the last line, when all went well
+        if (line.empty()) return;
+        last = line;
+        say(line);
+    };
+    std::string line;
+    char buf[4096];
+    while (std::fgets(buf, sizeof buf, f)) {
+        line += buf;
+        if (line.back() == '\n') { take(line); line.clear(); }
     }
-    n2.insert(n2.end(), flat.notes.begin(), flat.notes.end());
-    for (auto& i : i2)  // "line 7: ..." counts the lines of the flattened text
-        if (i.rfind("line ", 0) == 0 && i.find(": ") != std::string::npos) i.erase(0, i.find(": ") + 2);
-    p = p2;
-    return give(n2, i2);
+    if (!line.empty()) take(line);
+    close_pipe(f);
+    if (result == "done") return Manimized::Done;
+    if (result == "nothing") return Manimized::Nothing;
+    if (result == "exists") return Manimized::There;
+    say(python_failed_note(last, python, script_text, path, s.python_folders, s.python_auto));
+    return Manimized::Failed;
 }
 
 // ------------------------------------------------------------------ shell helpers
@@ -867,7 +1010,12 @@ FILE* open_pipe(const std::string& command, const char* mode) {
     // which breaks `"C:\path\ffmpeg.exe" ... "out file.mp4"`. An outer pair of quotes prevents that.
     return _popen(("\"" + command + "\"").c_str(), mode);
 #else
-    return popen(command.c_str(), mode[0] == 'w' ? "w" : "r");
+    FILE* f = popen(command.c_str(), mode[0] == 'w' ? "w" : "r");
+    // A program that ends early (ffmpeg with an encoder it cannot use) must be an error of fwrite, not the signal that ends
+    // this one. After popen: the program started must not inherit it.
+    static const bool ignored = std::signal(SIGPIPE, SIG_IGN) != SIG_ERR;
+    (void)ignored;
+    return f;
 #endif
 }
 int close_pipe(FILE* f) { return pclose(f); }
@@ -926,9 +1074,21 @@ std::string probe_hardware_encoder(const std::string& ffmpeg) {
 }
 }  // namespace
 
-std::string pick_video_encoder(const Settings& st) {
+std::string pick_video_encoder(const Settings& st, int width, int height) {
     if (st.encoder == "cpu" || st.encoder == kCpuEncoder.name) return kCpuEncoder.name;
     if (!st.encoder.empty() && st.encoder != "auto" && st.encoder != "gpu") return st.encoder;
+#ifdef __APPLE__
+    // On a Mac "auto" is libx264. Apple's hardware encoder is the slower one for what this program writes: measured on
+    // an M1 it took 1.5 to 2 times as long (1080p and 4K, the exact and the fast render) and made files three times the
+    // size, because drawing the frames is quicker than it encodes them. It is still there to choose by name ("gpu" or
+    // "Apple (h264_videotoolbox)" in the Render window). The numbers are in docs/macos.md.
+    if (st.encoder != "gpu") return kCpuEncoder.name;
+#else
+    // Up to 1080p "auto" is libx264 too: measured on Windows (Core Ultra 7, h264_qsv), both take the same time there, and
+    // finding out which hardware encoder works costs 0.8 s before the first video. At 4K the hardware one is 10% faster.
+    if (st.encoder != "gpu" && (long long)width * height <= 1920LL * 1080) return kCpuEncoder.name;
+#endif
+    (void)width; (void)height;
     static std::mutex mu;
     static std::map<std::string, std::string> cache;  // ffmpeg path -> hardware encoder ("" = none)
     std::lock_guard<std::mutex> lock(mu);
@@ -983,18 +1143,31 @@ static bool export_video_with(const Project& p, const std::string& out, const Se
                               const std::function<bool(double)>& on_progress, std::string* err, bool fast) {
     EvalInfo info;
     EvalOptions info_opt;
-    info_opt.no_traces = fast;  // (a TracedPath is evaluated once per frame it has traced: only the times are needed here)
-    evaluate(p, 1e18, &info, info_opt);
+    info_opt.no_traces = true;  // (a TracedPath is evaluated once per frame it has traced: only the times are needed here)
+    // The fast render needs the times only to say how far it is: durations are known without playing the timeline (a wait can be
+    // one frame off, its updaters are not there yet). The exact one plays it once to know the frames and what they need.
+    evaluate(p, fast ? 0 : 1e18, &info, info_opt);
     double total = std::max(info.total, 1.0 / p.fps);
     int frames = std::max(1, (int)std::ceil(total * p.fps));
     // Manim's frames: every step has its own whole number of frames (a play ceil(run_time * fps), a static wait int(duration * fps))
     // and the next one starts on a frame boundary; the times are those of the continuous axis from the start of the step.
-    std::vector<double> frame_time;
+    // A wait that shows one picture is drawn once and written as often as it has frames.
+    struct Shot { double time; int repeat; };
+    std::vector<Shot> shots;
     if (info.step_frames.size() == info.step_start.size()) {
-        for (size_t k = 0; k < info.step_frames.size(); ++k)
-            for (int j = 0; j < info.step_frames[k]; ++j) frame_time.push_back(info.step_start[k] + j / (double)p.fps);
-        if (!frame_time.empty()) frames = (int)frame_time.size();
+        int counted = 0;
+        for (size_t k = 0; k < info.step_frames.size(); ++k) {
+            const int n = info.step_frames[k];
+            counted += n;
+            if (n > 0 && info.step_frozen[k]) shots.push_back({std::min(total, info.step_start[k]), n});
+            else for (int j = 0; j < n; ++j) shots.push_back({std::min(total, info.step_start[k] + j / (double)p.fps), 1});
+        }
+        if (counted) frames = counted;
     }
+    if (shots.empty()) {  // no step takes time: one picture
+        for (int i = 0; i < frames; ++i) shots.push_back({std::min(total, i / (double)p.fps), 1});
+        fast = false;
+    } else fast |= info.one_pass;  // a scene with updaters: one evaluation gives the same pictures as one per frame
     auto cam = p.camera();
     int w = cam.pixel_width & ~1, h = cam.pixel_height & ~1;
     cam.pixel_width = w; cam.pixel_height = h;
@@ -1077,6 +1250,9 @@ static bool export_video_with(const Project& p, const std::string& out, const Se
             } catch (std::exception& e) {
                 fail(e.what());
                 cv_ready.notify_all(); cv_space.notify_all(); cv_work.notify_all();
+            } catch (...) {
+                fail("render stopped");
+                cv_ready.notify_all(); cv_space.notify_all(); cv_work.notify_all();
             }
         };
         std::vector<std::thread> pool;
@@ -1092,8 +1268,12 @@ static bool export_video_with(const Project& p, const std::string& out, const Se
                 ready.erase(seq);
             }
             bool ok = true;
-            for (int k = 0; k < item.second && ok; ++k) ok = fwrite(item.first.data(), 1, frame_bytes, pipe) == frame_bytes;
-            written += item.second;
+            bool cancelled = false;
+            for (int k = 0; k < item.second && ok && !cancelled; ++k) {
+                ok = fwrite(item.first.data(), 1, frame_bytes, pipe) == frame_bytes;
+                ++written;
+                cancelled = ok && on_progress && !on_progress(std::min(1.0, written / (double)frames));
+            }
             {
                 std::lock_guard<std::mutex> l(mu);
                 next_write = seq + 1;
@@ -1101,7 +1281,7 @@ static bool export_video_with(const Project& p, const std::string& out, const Se
             }
             cv_space.notify_all();
             if (!ok) { fail("ffmpeg stopped accepting frames (encoder " + encoder + ")"); break; }
-            if (on_progress && !on_progress(std::min(1.0, written / (double)frames))) { fail("cancelled"); break; }
+            if (cancelled) { fail("cancelled"); break; }
         }
         { std::lock_guard<std::mutex> l(mu); stop = true; }
         cv_space.notify_all(); cv_work.notify_all(); cv_ready.notify_all();
@@ -1121,13 +1301,23 @@ static bool export_video_with(const Project& p, const std::string& out, const Se
     std::atomic<int> next_frame{0};
     bool stop = false;
     std::string worker_error;
+    auto worker_failed = [&](const std::string& what) {
+        std::lock_guard<std::mutex> l(mu);
+        if (worker_error.empty()) worker_error = what;
+        stop = true;
+        cv_ready.notify_all();
+        cv_space.notify_all();
+    };
+    EvalOptions picture_opt;
+    picture_opt.only_picture = true;
+    picture_opt.traces = std::make_shared<TraceMemo>();
 
     auto worker = [&] {
         try {
             Frame f(w, h);
             for (;;) {
                 int i = next_frame++;
-                if (i >= frames) return;
+                if (i >= (int)shots.size()) return;
                 std::vector<uint8_t> buf;
                 {
                     std::unique_lock<std::mutex> l(mu);
@@ -1136,8 +1326,7 @@ static bool export_video_with(const Project& p, const std::string& out, const Se
                     if (!spare.empty()) { buf = std::move(spare.back()); spare.pop_back(); }
                 }
                 buf.resize(frame_bytes);
-                double t = !frame_time.empty() ? std::min(total, frame_time[i]) : std::min(total, i / (double)p.fps);
-                Scene s = evaluate(p, t);
+                Scene s = evaluate(p, shots[i].time, nullptr, picture_opt);
                 CameraConfig view = cam;
                 view.view = s.camera;
                 render_mobjects(f, s.mobjects, view);
@@ -1148,19 +1337,15 @@ static bool export_video_with(const Project& p, const std::string& out, const Se
                 }
                 cv_ready.notify_all();
             }
-        } catch (std::exception& e) {
-            std::lock_guard<std::mutex> l(mu);
-            if (worker_error.empty()) worker_error = e.what();
-            stop = true;
-            cv_ready.notify_all();
-            cv_space.notify_all();
-        }
+        } catch (std::exception& e) { worker_failed(e.what());
+        } catch (...) { worker_failed("render stopped"); }
     };
     std::vector<std::thread> pool;
     for (int k = 0; k < n_threads; ++k) pool.emplace_back(worker);
 
     std::string failure;
-    for (int i = 0; i < frames && failure.empty(); ++i) {
+    int written = 0;
+    for (int i = 0; i < (int)shots.size() && failure.empty(); ++i) {
         std::vector<uint8_t> buf;
         {
             std::unique_lock<std::mutex> l(mu);
@@ -1169,15 +1354,16 @@ static bool export_video_with(const Project& p, const std::string& out, const Se
             buf = std::move(ready[i]);
             ready.erase(i);
         }
-        bool written = fwrite(buf.data(), 1, frame_bytes, pipe) == frame_bytes;
+        for (int k = 0; k < shots[i].repeat && failure.empty(); ++k) {
+            if (fwrite(buf.data(), 1, frame_bytes, pipe) != frame_bytes) failure = "ffmpeg stopped accepting frames (encoder " + encoder + ")";
+            else if (on_progress && !on_progress(++written / (double)frames)) failure = "cancelled";
+        }
         {
             std::lock_guard<std::mutex> l(mu);
             next_write = i + 1;
             spare.push_back(std::move(buf));
         }
         cv_space.notify_all();
-        if (!written) failure = "ffmpeg stopped accepting frames (encoder " + encoder + ")";
-        else if (on_progress && !on_progress((i + 1) / (double)frames)) failure = "cancelled";
     }
     {
         std::lock_guard<std::mutex> l(mu);
@@ -1194,7 +1380,7 @@ static bool export_video_with(const Project& p, const std::string& out, const Se
 
 bool export_video(const Project& p, const std::string& out, const Settings& st,
                   const std::function<bool(double)>& on_progress, std::string* err, bool fast) {
-    std::string encoder = pick_video_encoder(st);
+    std::string encoder = pick_video_encoder(st, p.camera().pixel_width, p.camera().pixel_height);
     std::string e;
     if (export_video_with(p, out, st, encoder, on_progress, &e, fast)) return true;
     // A hardware encoder picked automatically can still refuse a job (resolution limits, a busy

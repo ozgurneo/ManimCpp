@@ -9,11 +9,14 @@
 #include <misc/cpp/imgui_stdlib.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
+#include <cfloat>
 #include <climits>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -51,6 +54,7 @@ enum class Sel { None, Object, Step, Anim, Scene };
 // threads are left to finish the frame they are at (their results are not stored: `gen` has moved on).
 struct FrameBoxes;
 struct PlayJob {
+    std::shared_ptr<TraceMemo> traces = std::make_shared<TraceMemo>();  // Exact: the threads share the points of a TracedPath
     Project proj;
     int w = 0, h = 0, fps = 30, gen = 0, start = 0;
     double total = 0;
@@ -85,9 +89,9 @@ struct PlayCache {
     std::vector<std::shared_ptr<const FrameBoxes>> boxes;                // per frame, set with it
     std::vector<std::shared_ptr<const std::vector<uint32_t>>> frames;  // run-length packed BGRA; null = not rendered
     std::vector<char> busy;                                              // a thread is rendering it
-    size_t bytes = 0;
+    std::atomic<size_t> bytes{0};     // written under `mu`; the interface reads these two without it
     int gen = 0;
-    bool full = false;  // the memory limit was reached
+    std::atomic<bool> full{false};  // the memory limit was reached
     std::shared_ptr<PlayJob> job;
     std::vector<std::pair<std::thread, std::shared_ptr<PlayJob>>> threads;
     // main thread only: what the frames were rendered from
@@ -109,8 +113,10 @@ struct App {
     int sel_step = -1, sel_anim = -1;
 
     double time = 0;
+    bool center_line = false;  // "Keep centered" in the timeline: while playing, the red line stays in the middle
     bool playing = false, loop = false;
     bool editor_view = false;   // show every object from the start
+    bool bar_three_rows = false;  // the controls under the preview need two rows and the time slider one more (found while drawing them)
     bool fullscreen = false;    // only the preview, on the whole monitor (the button next to Deselect, F11)
     // Mini player (F10, the button next to full screen): the window is only the picture and one line of controls, as small as
     // a video player and as wide as the scene is (16:9), on top of the other windows. The frames are rendered in the background
@@ -158,11 +164,13 @@ struct App {
     bool shown_cached = false;  // the preview shows a frame of the cache
     std::shared_ptr<const FrameBoxes> shown_boxes;  // ... and where the objects are in it
     bool info_stale = false;    // ... and `info` is not the scene of that frame (it was not evaluated): no outlines, see preview_scene
+    int scrub_frame = -10;      // the frame of the interface in which a time control was last held (see scrubbing)
 
     std::unique_ptr<Frame> frame;
     std::unique_ptr<Frame> cache_frame;  // a frame of the playback cache, at the size it was rendered in
     GLuint tex = 0;
     int tex_w = 0, tex_h = 0;
+    std::shared_ptr<const std::vector<uint32_t>> tex_packed;  // the cached frame that is in the texture; null: another picture
 
     std::vector<json> undo;
     int undo_pos = -1;
@@ -394,8 +402,8 @@ static std::string norm_path(const std::string& p) {
 }
 
 // ---- reading a script, off the window's thread
-// A script that computes its objects is run with Python once (import_script), which takes seconds: the window goes on
-// drawing and says that it is importing. One at a time; what is asked for meanwhile is read next (the last request wins).
+// A script that computes its objects is run (import_script), by ManimCpp or once with Python, which takes seconds: the window
+// goes on drawing and says that it is importing. One at a time; what is asked for meanwhile is read next (the last request wins).
 struct ImportJob {
     std::thread th;
     std::atomic<bool> done{false};
@@ -429,6 +437,7 @@ static void import_start(const std::string& path, const std::string& scene, bool
                 { std::lock_guard<std::mutex> l(j->mu); j->progress = f; }
                 glfwPostEmptyEvent();
             });
+            if (j->ok) prepare_formulas(j->pr);
         } catch (std::exception& e) { j->ok = false; j->err = e.what(); }
         j->done = true;
         glfwPostEmptyEvent();  // the window may be waiting for an event
@@ -446,6 +455,7 @@ static bool open_project(const std::string& p, const std::string& scene = "") {
     g->py_error.clear();
     g->py_issues.clear();
     if (is_python ? !import_script(p, pr, &g->py_notes, &err, &g->py_issues, scene, g->settings) : !pr.load(p, &err)) { set_status("Open failed: " + err); return false; }
+    prepare_formulas(pr);
     opened(p, pr, is_python);
     return true;
 }
@@ -530,6 +540,7 @@ static bool reload_source() {
     }
     if (is_python && !import_sync) { import_start(p, scene, true); return true; }
     bool ok = is_python ? import_script(p, pr, &notes, &err, &issues, scene, g->settings) : pr.load(p, &err);
+    if (ok) prepare_formulas(pr);
     return reloaded(p, pr, ok, err, notes, issues);
 }
 static bool reloaded(const std::string& p, const Project& pr, bool ok, const std::string& err, const std::vector<std::string>& notes,
@@ -617,7 +628,17 @@ static void import_tick() {
         if (progress >= 0) snprintf(pct, sizeof pct, "%d %%", (int)(std::clamp(progress, 0.0, 1.0) * 100));
         const std::string title = "Importing " + name;
         set_status(title + (stage.empty() ? "" : " (" + stage + ")") + (*pct ? std::string(" ") + pct : std::string()) + " ...");
-        if (ImGui::GetTime() - j.started > 0.25) {  // (an ordinary script is read sooner than this)
+        if (j.reload && ImGui::GetTime() - j.started > 0.25) {
+            // the file that is shown is read again: a line in the corner, the scene stays in sight
+            const ImGuiViewport* vp = ImGui::GetMainViewport();
+            const std::string text = "Updating" + (*pct ? " " + std::string(pct) : std::string()) + (stage.find("with Python") != std::string::npos ? "  (with Python)" : "");
+            const ImVec2 ts = ImGui::CalcTextSize(text.c_str());
+            const float top = g->player || g->fullscreen ? 8 : ImGui::GetFrameHeight() + 8;
+            const ImVec2 b(vp->Pos.x + vp->Size.x - 8, vp->Pos.y + top + ts.y + 8), a(b.x - ts.x - 16, vp->Pos.y + top);
+            ImDrawList* dl = ImGui::GetForegroundDrawList();
+            dl->AddRectFilled(a, b, IM_COL32(24, 26, 30, 215), 5);
+            dl->AddText(ImVec2(a.x + 8, a.y + 4), IM_COL32(210, 215, 225, 255), text.c_str());
+        } else if (ImGui::GetTime() - j.started > 0.25) {  // (an ordinary script is read sooner than this)
             // the name, what it is doing (which line of the script it has reached), and a bar with the percentage
             const ImGuiViewport* vp = ImGui::GetMainViewport();
             ImDrawList* dl = ImGui::GetForegroundDrawList();
@@ -1106,12 +1127,12 @@ static bool object_combo(const char* label, std::string& value) {
 
 static bool color_editor(const char* label, json& v) {
     bool changed = false;
-    std::string cur = v.is_string() ? v.get<std::string>() : "#FFFFFF";
+    std::string cur = v.is_string() && v != "None" ? v.get<std::string>() : "#FFFFFF";
     Color c = parse_color(cur);
     float rgb[3] = {(float)c.r, (float)c.g, (float)c.b};
     ImGui::PushID(label);
     if (ImGui::ColorEdit3("##c", rgb, ImGuiColorEditFlags_NoInputs)) {
-        v = Color{rgb[0], rgb[1], rgb[2], 1}.to_hex_nearest();
+        v = Color{std::round(rgb[0] * 255) / 255.0, std::round(rgb[1] * 255) / 255.0, std::round(rgb[2] * 255) / 255.0, 1}.to_hex_nearest();
         changed = true;
     }
     ImGui::SameLine();
@@ -1397,7 +1418,11 @@ static bool param_editor(const ParamDef& d, json& params) {
                 ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - 28);
                 if (d.kind == PK::FloatList) {
                     double f = v[i].is_number() ? v[i].get<double>() : 0;
-                    if (number_field("##x", &f, 0, 0, "%.3f", 0.05f)) { v[i] = f; changed = true; }
+                    if (number_field("##x", &f, 0, 0, "%.3f", 0.05f)) {
+                        // (a whole number stays an int: the step 2.0 of a range gives its numbers a decimal place, as in Manim)
+                        if (f == std::floor(f) && std::abs(f) < 1e15) v[i] = (long long)f; else v[i] = f;
+                        changed = true;
+                    }
                 } else if (d.kind == PK::StringList) {
                     std::string s = v[i].is_string() ? v[i].get<std::string>() : "";
                     if (ImGui::InputText("##x", &s)) { v[i] = s; changed = true; }
@@ -1412,7 +1437,7 @@ static bool param_editor(const ParamDef& d, json& params) {
             }
             if (remove >= 0) { v.erase(v.begin() + remove); changed = true; }
             if (ImGui::SmallButton("+ add")) {
-                if (d.kind == PK::FloatList) v.push_back(0.0);
+                if (d.kind == PK::FloatList) v.push_back(0);
                 else if (d.kind == PK::StringList) v.push_back("");
                 else v.push_back(v.empty() ? json::array({0, 0, 0}) : v.back());
                 changed = true;
@@ -1600,7 +1625,7 @@ static void start_native_render(bool fast = false) {
         if (fast) job.append("Fast render: the timeline is played once. Not always pixel-exact; use Render MP4 for the final video.\n");
         job.append("Rendering " + std::to_string(copy.pixel_width) + "x" + std::to_string(copy.pixel_height) + " @ " +
                    std::to_string(copy.fps) + " fps -> " + out + "\n");
-        job.append("Encoder: " + pick_video_encoder(s) + ", frame threads: " +
+        job.append("Encoder: " + pick_video_encoder(s, copy.pixel_width, copy.pixel_height) + ", frame threads: " +
                    std::to_string(s.threads > 0 ? s.threads : (int)std::max(1u, std::thread::hardware_concurrency())) + "\n");
         auto t0 = std::chrono::steady_clock::now();
         std::string err;
@@ -1620,6 +1645,36 @@ static void start_sync(bool upgrade) {
     g->job.start(upgrade ? "Upgrade Manim and sync API" : "Sync Manim API", cmd);
     g->after = App::After::ReloadApi;
     g->show_log = true;
+}
+
+// File > Manimize: scene.py -> scene_manimized.py and scene_value_updater.py (tools/manimize.py). They are there already: asks.
+static void request_open(const std::string& path, const std::string& scene = "");
+static bool manimize_ask = false;
+static std::string manimize_path;
+static void start_manimize(const std::string& path, bool force) {
+    std::error_code ec;
+    manimize_path = path;
+    if (!force && fs::exists(manimized_name(path), ec)) { manimize_ask = true; return; }
+    Settings s = g->settings;
+    g->job.start_fn("Manimize " + fs::path(path).filename().string(), [path, force, s](BackgroundJob& job) {
+        job.append("Running the script once with Python ...\n");
+        auto r = manimize_script(path, force, s, [&job](const std::string& line) { job.append(line + "\n"); }, [&job](double p) { job.set_progress(p); });
+        return r == Manimized::Done || r == Manimized::Nothing ? 0 : 1;
+    });
+    g->show_log = true;
+}
+static void manimize_popup() {
+    if (manimize_ask) { ImGui::OpenPopup("Manimized already"); manimize_ask = false; }
+    if (!ImGui::BeginPopupModal("Manimized already", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) return;
+    ImGui::Text("%s is there already.", fs::path(manimized_name(manimize_path)).filename().string().c_str());
+    ImGui::TextUnformatted("For new numbers run the value updater next to it: it leaves your changes in the scene alone.\n"
+                           "Writing both files again replaces those changes.");
+    if (ImGui::Button("Open it")) { std::string made = manimized_name(manimize_path); ImGui::CloseCurrentPopup(); request_open(made); }
+    ImGui::SameLine();
+    if (ImGui::Button("Write both again")) { ImGui::CloseCurrentPopup(); start_manimize(manimize_path, true); }
+    ImGui::SameLine();
+    if (ImGui::Button("Cancel")) ImGui::CloseCurrentPopup();
+    ImGui::EndPopup();
 }
 
 // ======================================================================== panels
@@ -2083,7 +2138,7 @@ static void inspector_scene() {
         ImGui::SameLine();
     }
     ImGui::NewLine();
-    if (int_field("FPS", &g->proj.fps, 1, 120)) { g->proj.fps = std::clamp(g->proj.fps, 1, 1000); mark_edited(); }
+    if (int_field("FPS", &g->proj.fps, 1, 120)) { g->proj.fps = std::clamp(g->proj.fps, 1, 1000); resolve_stop_conditions(g->proj); mark_edited(); }
     ImGui::Separator();
     ImGui::Checkbox("Auto-animate new objects", &g->auto_animate);
     help_marker("When you add an object, also add a Create/Write/FadeIn step for it.");
@@ -2108,6 +2163,7 @@ static void inspector_panel() {
 static void upload_frame(const Frame* f = nullptr) {
     if (!f) f = g->frame.get();
     if (!f) return;
+    g->tex_packed.reset();  // (render_preview sets it again after a cached frame)
     if (!g->tex) {
         glGenTextures(1, &g->tex);
         glBindTexture(GL_TEXTURE_2D, g->tex);
@@ -2233,7 +2289,10 @@ static std::shared_ptr<const FrameBoxes> frame_boxes(const Scene& s, const EvalI
     }
     return out;
 }
-static void cache_worker(PlayCache* c, std::shared_ptr<PlayJob> job) {    Frame f(job->w, job->h);
+static void cache_worker(PlayCache* c, std::shared_ptr<PlayJob> job) {
+    EvalOptions opt;
+    opt.traces = job->traces;
+    Frame f(job->w, job->h);
     auto cam = job->proj.camera(job->w, job->h);
     for (;;) {
         int i = -1;
@@ -2252,7 +2311,7 @@ static void cache_worker(PlayCache* c, std::shared_ptr<PlayJob> job) {    Frame 
         std::shared_ptr<const FrameBoxes> boxes;
         try {
             EvalInfo info;
-            Scene s = evaluate(job->proj, std::min(job->total, i / (double)job->fps), &info);
+            Scene s = evaluate(job->proj, std::min(job->total, i / (double)job->fps), &info, opt);
             CameraConfig view = cam;
             view.view = s.camera;
             render_mobjects(f, s.mobjects, view);
@@ -2494,12 +2553,14 @@ static void cache_sync(bool take_size = false) {
         c.frames.resize(n);
         c.boxes.resize(n);
         c.busy.assign(n, 0);
-        c.bytes = 0;
-        c.full = false;
+        size_t bytes = 0;
+        std::set<const void*> counted;  // a picture that stands still is one buffer for many frames: counted once, as the workers do
         for (int i = 0; i < n; ++i) {
             if (i >= from) { c.frames[i].reset(); c.boxes[i].reset(); }
-            else if (c.frames[i]) c.bytes += c.frames[i]->size() * 4;
+            else if (c.frames[i] && counted.insert(c.frames[i].get()).second) bytes += c.frames[i]->size() * 4;
         }
+        c.bytes = bytes;
+        c.full = false;
     }
     c.w = w; c.h = h; c.fps = fps;
     c.key_rest = std::move(rest);
@@ -2601,6 +2662,10 @@ static void preview_scene() {
     preview_view(s, g->frame->width(), g->frame->height());
     g->info_stale = false;
 }
+// The mouse holds a control that moves the time (the ruler, the time slider, the curve of a value tracker). They are drawn
+// after the preview, which therefore sees the hold of the frame before; it is over in the very frame the button is let go.
+static void hold_time() { g->scrub_frame = ImGui::GetFrameCount(); }
+static bool scrubbing() { return g->scrub_frame >= ImGui::GetFrameCount() - 1 && ImGui::IsMouseDown(ImGuiMouseButton_Left); }
 static void render_preview(int w, int h) {
     w = std::max(w, 16);
     h = std::max(h, 16);
@@ -2619,9 +2684,10 @@ static void render_preview(int w, int h) {
     // A rendered frame is the picture whenever there is one for this time, playing or paused. Paused in the editor, the
     // scene behind it is evaluated as well (`preview_scene`: where the objects are, for the outlines and the clicks) but not
     // drawn again. Not in the mini player (a video), and not while frames are still being rendered: the render threads have
-    // every core, and evaluating next to them is the freeze at a pause; a click on the picture evaluates it then.
+    // every core, and evaluating next to them is the freeze at a pause; a click on the picture evaluates it then. Not while
+    // the time is being dragged either: `info_stale` stays set, and the scene is evaluated once when the button is let go.
     bool busy = cache_running() || g->cache.restart_at > 0;
-    bool scene_too = !g->playing && !g->player && !busy;
+    bool scene_too = !g->playing && !g->player && !busy && !scrubbing();
     if (!g->dirty_render && g->last_rendered_time == g->time) {
         if (g->shown_cached && g->info_stale && scene_too) preview_scene();
         return;
@@ -2635,11 +2701,14 @@ static void render_preview(int w, int h) {
             g->shown_boxes = i >= 0 && i < (int)g->cache.boxes.size() ? g->cache.boxes[i] : nullptr;
         }
         if (packed) {
-            // at the size it was rendered in, which need not be the preview's: the picture is drawn scaled
-            if (!g->cache_frame || g->cache_frame->width() != g->cache.w || g->cache_frame->height() != g->cache.h)
-                g->cache_frame = std::make_unique<Frame>(g->cache.w, g->cache.h);
-            unpack_frame(*packed, *g->cache_frame);
-            upload_frame(g->cache_frame.get());
+            if (packed != g->tex_packed) {  // (a picture that stands still is the same buffer at every time: it is there already)
+                // at the size it was rendered in, which need not be the preview's: the picture is drawn scaled
+                if (!g->cache_frame || g->cache_frame->width() != g->cache.w || g->cache_frame->height() != g->cache.h)
+                    g->cache_frame = std::make_unique<Frame>(g->cache.w, g->cache.h);
+                unpack_frame(*packed, *g->cache_frame);
+                upload_frame(g->cache_frame.get());
+                g->tex_packed = packed;
+            }
             g->last_rendered_time = g->time;
             g->shown_cached = true;
             g->info_stale = true;
@@ -2807,10 +2876,44 @@ static Vec3 screen_to_world(ImVec2 p, ImVec2 img_pos, ImVec2 img_size) {
             g->view_center.y - ((p.y - img_pos.y) / img_size.y - 0.5) * g->view_h, 0};
 }
 
+// The time, with what is rendered for playing along its lower edge.
+static void time_slider(float width) {
+    double t = g->time, t_end = std::max(0.01, g->info.total);
+    ImGui::SetNextItemWidth(width);
+    if (number_field("##time", &t, 0, t_end, "%.2f s")) { g->time = std::clamp(t, 0.0, t_end); g->playing = false; }
+    if (ImGui::IsItemActive()) hold_time();
+    if (g->cache.used) {  // as above the timeline: what is rendered for playing is green, the rest red (along the lower edge)
+        std::vector<char> have;
+        {
+            std::lock_guard<std::mutex> l(g->cache.mu);
+            have.reserve(g->cache.frames.size());
+            for (auto& f : g->cache.frames) have.push_back(f != nullptr);
+        }
+        ImVec2 r0 = ImGui::GetItemRectMin(), r1 = ImGui::GetItemRectMax();
+        float grab = ImGui::GetStyle().GrabMinSize, x_lo = r0.x + 2 + grab * 0.5f, x_hi = r1.x - 2 - grab * 0.5f;  // where the slider's handle goes
+        double fps = std::max(1, g->cache.fps);
+        auto tx = [&](double when) { return x_lo + (float)std::clamp(when / t_end, 0.0, 1.0) * (x_hi - x_lo); };
+        auto* bar = ImGui::GetWindowDrawList();
+        float y1 = r1.y - 1, y0 = y1 - 3;
+        if (!have.empty() && x_hi > x_lo) {
+            bar->AddRectFilled(ImVec2(x_lo, y0), ImVec2(x_hi, y1), col(190, 50, 45));
+            for (size_t a = 0; a < have.size();) {
+                size_t b = a;
+                while (b < have.size() && have[b] == have[a]) ++b;
+                if (have[a]) {
+                    float x0 = a == 0 ? x_lo : tx(a / fps), x1 = b == have.size() ? x_hi : tx(b / fps);
+                    bar->AddRectFilled(ImVec2(x0, y0), ImVec2(std::max(x1, x0 + 1), y1), col(60, 200, 90));
+                }
+                a = b;
+            }
+        }
+    }
+}
+
 static void preview_panel() {
     ImVec2 avail = ImGui::GetContentRegionAvail();
-    float bar_h = ImGui::GetFrameHeightWithSpacing() * 2.2f;
-    if (g->player) bar_h = ImGui::GetFrameHeight() + ImGui::GetStyle().WindowPadding.y * 2;  // one line
+    float bar_h = ImGui::GetFrameHeightWithSpacing() * (g->bar_three_rows ? 3.2f : 2.2f);
+    if (g->player) bar_h = ImGui::GetFrameHeight() + ImGui::GetFrameHeightWithSpacing() + ImGui::GetStyle().WindowPadding.y * 2;  // the buttons, the time below them
     ImVec2 area(avail.x, std::max(50.f, avail.y - (g->fullscreen || g->player ? 0 : bar_h)));  // full screen, mini player: the bar lies over the picture
     g->player_area = area;
     double aspect = g->proj.pixel_width / (double)g->proj.pixel_height;
@@ -3110,8 +3213,10 @@ static void preview_panel() {
     }
     // the motion of the object that was right-clicked: before (blue) and after (orange) the step that moves it
     if (!g->motion_obj.empty() && (g->sel != Sel::Object || g->sel_obj != g->motion_obj)) { g->motion_obj.clear(); g->motion_valid = false; }
-    if (!g->motion_obj.empty() && !g->dragging && (g->motion_stale || g->motion_seen_step != g->info.current_step)) compute_motion();
-    g->motion_stale = false;
+    if (!scrubbing()) {  // (while the time is dragged the outlines stay as they are; worked out once it is let go)
+        if (!g->motion_obj.empty() && !g->dragging && (g->motion_stale || g->motion_seen_step != g->info.current_step)) compute_motion();
+        g->motion_stale = false;
+    }
     if (!g->motion_obj.empty() && g->motion_valid) {
         ImVec2 a0, a1, b0, b1;
         box_rect(mob_of(g->motion_obj), g->motion_lo0, g->motion_hi0, 0, a0, a1);
@@ -3520,7 +3625,7 @@ static void preview_panel() {
     // transport bar. Full screen: it is hidden, and lies over the lower edge of the picture while the mouse is down there
     // (or holds one of its controls). A child window, so that a click on it is not a click on the picture.
     bool bar_child = false;
-    if (g->fullscreen || g->player) {  // (the mini player: always there, under the picture)
+    if (g->fullscreen || g->player) {  // (the mini player: the same)
         ImVec2 wp = ImGui::GetWindowPos(), ws = ImGui::GetWindowSize(), mp = ImGui::GetIO().MousePos;
         bool near = mp.x >= wp.x && mp.x < wp.x + ws.x && mp.y >= wp.y + ws.y - bar_h * 1.5f && mp.y <= wp.y + ws.y;
         bool paused = !g->player && ImGui::GetTime() < g->bar_until;  // playing stopped in front of frames that are not rendered yet
@@ -3746,15 +3851,36 @@ static void preview_panel() {
     }
     ImGui::SameLine();
     bool narrow = g->player && ImGui::GetWindowWidth() < ImGui::GetFontSize() * 40;  // a small player: only what is needed
+    // The row is as wide as its words, and those are wider with one system's interface font than with another's (macOS'
+    // is the widest): where the whole row does not fit into the panel, the three long labels are shortened instead of the
+    // last buttons being cut off. Where it fits, nothing changes. Where not even the short ones fit, the row is broken in two.
+    bool compact = false, two_rows = false;
+    const ImGuiStyle& st = ImGui::GetStyle();
+    auto box = [&](const char* label) { return ImGui::GetFrameHeight() + st.ItemInnerSpacing.x + ImGui::CalcTextSize(label).x + st.ItemSpacing.x; };
+    auto button = [&](const char* label) { return ImGui::CalcTextSize(label).x + st.FramePadding.x * 2 + st.ItemSpacing.x; };
+    if (g->player && !narrow) {  // the mini player: short labels, and only what is needed where those do not fit either
+        const float same = button("|<") + button(">|") + box("Loop") + box("Links") + button("Editor") - st.ItemSpacing.x;
+        const float room = ImGui::GetContentRegionAvail().x + st.WindowPadding.x;  // (up to the window's edge: at Windows' default size the long row ends inside its padding)
+        compact = same + box("Keep rendered") + box("On top") > room;
+        narrow = same + box("Keep") + box("Top") > room;
+    }
+    if (!g->player) {
+        const float same = button("|<") + button(">|") + box("Loop") + button("Mini") + box("Guide") + button("Deselect") + ImGui::GetFrameHeight();
+        const float room = ImGui::GetContentRegionAvail().x;
+        compact = same + box("Keep rendered") + box("Editor view") + box("Labels & links") > room;
+        two_rows = same + box("Keep") + box("Editor") + box("Links") > room;
+        if (two_rows) compact = false;  // (each half has room for the long labels)
+    }
+    g->bar_three_rows = false;
     if (!narrow) {
-    if (ImGui::Checkbox("Keep rendered", &g->cache.keep)) {
+    if (ImGui::Checkbox(compact ? "Keep###keep" : "Keep rendered###keep", &g->cache.keep)) {
         ImGui::MarkIniSettingsDirty();
         if (g->cache.keep && !cache_running()) {
             auto pr = cache_progress();
             if (!(pr.second > 0 && pr.first == pr.second && g->cache.used)) cache_start(true);  // what is missing, now
         }
     }
-    ImGui::SetItemTooltip("On: the frames for playing are kept rendered. Every edit renders what it changed by itself\n"
+    ImGui::SetItemTooltip("Keep rendered. On: the frames for playing are kept rendered. Every edit renders what it changed by itself\n"
                           "(a moment after the last one), with Fast or Exact as the wheel shows; a project or script that\n"
                           "is opened is rendered by itself too. Off: an edit renders by itself only while a render runs;\n"
                           "otherwise click Render.");
@@ -3764,11 +3890,11 @@ static void preview_panel() {
     if (ImGui::Button(">|")) { g->time = g->info.total; g->playing = false; }
     ImGui::SameLine();
     ImGui::Checkbox("Loop", &g->loop);
-    ImGui::SameLine();
+    if (!two_rows) ImGui::SameLine();
     }
     if (g->player) {
         if (!narrow) {
-        ImGui::Checkbox("On top", &g->player_top);
+        ImGui::Checkbox(compact ? "Top###ontop" : "On top###ontop", &g->player_top);
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("Keep the player above the other windows (the editor you write the script in)");
         ImGui::SameLine();
         }
@@ -3777,19 +3903,19 @@ static void preview_panel() {
         ImGui::SameLine();
         if (ImGui::Button("Editor")) g->player = false;
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("Leave the mini player: back to the editor (F10 or Esc)");
-        ImGui::SameLine();
+        // (no SameLine: the time slider has the line below, as wide as the window)
     } else {
     if (ImGui::Button("Mini")) g->player = true;
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Mini player (F10): a small window with only the picture and these controls, on top of the\nother windows. It follows the file and renders its frames by itself.");
     ImGui::SameLine();
-    if (ImGui::Checkbox("Editor view", &g->editor_view)) g->dirty_render = true;
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Show every object from the start, to arrange the layout");
+    if (ImGui::Checkbox(compact ? "Editor###editorview" : "Editor view###editorview", &g->editor_view)) g->dirty_render = true;
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Editor view: show every object from the start, to arrange the layout");
     ImGui::SameLine();
     ImGui::Checkbox("Guide", &g->show_guide);
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Point at (or click) a position or direction in the Inspector: the preview shows what it is measured from");
     ImGui::SameLine();
-    if (ImGui::Checkbox("Labels & links", &g->show_links)) ImGui::MarkIniSettingsDirty();
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("For the selected object: outline and name what moves with it (green) and what it follows (purple)");
+    if (ImGui::Checkbox(compact ? "Links###labelslinks" : "Labels & links###labelslinks", &g->show_links)) ImGui::MarkIniSettingsDirty();
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Labels & links. For the selected object: outline and name what moves with it (green) and what it follows (purple)");
     ImGui::SameLine();
     ImGui::BeginDisabled(g->sel == Sel::Scene && g->group_edit.empty() && g->motion_obj.empty());
     if (ImGui::Button("Deselect")) deselect();
@@ -3813,37 +3939,10 @@ static void preview_panel() {
             dl->AddLine(ImVec2(p.x, p.y + sy * d), p, c, th);
         }
     }
-    if (ImGui::GetContentRegionAvail().x - ImGui::GetItemRectMax().x + ImGui::GetWindowPos().x > 160) ImGui::SameLine();  // else: a line of its own
+    if (ImGui::GetContentRegionAvail().x - ImGui::GetItemRectMax().x + ImGui::GetWindowPos().x > 160) ImGui::SameLine();
+    else g->bar_three_rows = two_rows;  // a line of its own
     }
-    double t = g->time, t_end = std::max(0.01, g->info.total);
-    ImGui::SetNextItemWidth(-FLT_MIN);
-    if (number_field("##time", &t, 0, t_end, "%.2f s")) { g->time = std::clamp(t, 0.0, t_end); g->playing = false; }
-    if (g->cache.used) {  // as above the timeline: what is rendered for playing is green, the rest red (along the lower edge)
-        std::vector<char> have;
-        {
-            std::lock_guard<std::mutex> l(g->cache.mu);
-            have.reserve(g->cache.frames.size());
-            for (auto& f : g->cache.frames) have.push_back(f != nullptr);
-        }
-        ImVec2 r0 = ImGui::GetItemRectMin(), r1 = ImGui::GetItemRectMax();
-        float grab = ImGui::GetStyle().GrabMinSize, x_lo = r0.x + 2 + grab * 0.5f, x_hi = r1.x - 2 - grab * 0.5f;  // where the slider's handle goes
-        double fps = std::max(1, g->cache.fps);
-        auto tx = [&](double when) { return x_lo + (float)std::clamp(when / t_end, 0.0, 1.0) * (x_hi - x_lo); };
-        auto* bar = ImGui::GetWindowDrawList();
-        float y1 = r1.y - 1, y0 = y1 - 3;
-        if (!have.empty() && x_hi > x_lo) {
-            bar->AddRectFilled(ImVec2(x_lo, y0), ImVec2(x_hi, y1), col(190, 50, 45));
-            for (size_t a = 0; a < have.size();) {
-                size_t b = a;
-                while (b < have.size() && have[b] == have[a]) ++b;
-                if (have[a]) {
-                    float x0 = a == 0 ? x_lo : tx(a / fps), x1 = b == have.size() ? x_hi : tx(b / fps);
-                    bar->AddRectFilled(ImVec2(x0, y0), ImVec2(std::max(x1, x0 + 1), y1), col(60, 200, 90));
-                }
-                a = b;
-            }
-        }
-    }
+    time_slider(-FLT_MIN);
     if (bar_child) {
         g->bar_held = GImGui->ActiveIdWindow == ImGui::GetCurrentWindow();
         ImGui::EndChild();
@@ -3864,7 +3963,7 @@ static std::string step_title(const Step& st) {
         case StepKind::Remove: return "remove";
         case StepKind::Code: return "python code";
         case StepKind::Camera: return st.method.empty() ? "camera" : st.method;
-        case StepKind::Call: return st.objects.empty() ? std::string("call") : st.objects[0] + "." + st.code;
+        case StepKind::Call: return st.objects.empty() ? (st.method.empty() ? std::string("call") : "self." + st.method) : st.objects[0] + "." + st.code;
     }
     return "";
 }
@@ -3884,11 +3983,34 @@ static void timeline_panel() {
     ImGui::SameLine();
     if (ImGui::Button("+ Call")) add_step(StepKind::Call);
     ImGui::SameLine();
+    if (ImGui::Checkbox("Keep centered", &g->center_line)) ImGui::MarkIniSettingsDirty();
+    ImGui::SetItemTooltip("On: while the scene plays, the red line stays in the middle and the steps move under it.\nOff: the steps stand still and the line moves.");
+    ImGui::SameLine();
     ImGui::TextDisabled("  t = %.2f / %.2f s", g->time, g->info.total);
 
+    // "Keep centered": while the scene plays, the red line stays in the middle and the blocks move under it. ImGui keeps the scroll within the
+    // timeline, so at the beginning and at the end the blocks stand still and the line moves. A line that is in view left of
+    // the middle gets there by itself: the blocks wait for it instead of jumping. Worked out from the layout of the
+    // frame before (it does not change while playing), so that the scroll and the line are of the same frame.
+    static std::vector<float> laid_x, laid_w;
+    static float view_w = 0, scroll_x = 0;
+    auto x_at = [](const std::vector<float>& xs, const std::vector<float>& ws, double t) -> float {
+        const size_t n = std::min(xs.size(), g->proj.steps.size());
+        for (size_t i = 0; i < n && i < g->info.step_start.size() && i < g->info.step_duration.size(); ++i) {
+            double s = g->info.step_start[i], d = g->info.step_duration[i];
+            if (t < s + d || i + 1 == g->proj.steps.size()) return xs[i] + (d > 0 ? (float)((std::clamp(t, s, s + d) - s) / d) * ws[i] : 0);
+        }
+        return 0;
+    };
+    if (g->center_line && g->playing && view_w > 0) {
+        const float line = std::floor(x_at(laid_x, laid_w, g->time)), middle = std::max(0.f, line - std::floor(view_w / 2));
+        if (middle > scroll_x || line < scroll_x) ImGui::SetNextWindowScroll(ImVec2(middle, -1));
+    }
     ImGui::BeginChild("tl", ImVec2(0, 0), ImGuiChildFlags_Borders, ImGuiWindowFlags_HorizontalScrollbar);
     ImDrawList* dl = ImGui::GetWindowDrawList();
     float avail = ImGui::GetContentRegionAvail().x;
+    view_w = ImGui::GetWindowWidth() - ImGui::GetStyle().WindowPadding.x * 2;
+    scroll_x = ImGui::GetScrollX();
     double total = std::max(g->info.total, 1.0);
     float pps = std::max(90.f, (float)((avail - 20) / total));
     ImVec2 origin = ImGui::GetCursorScreenPos();
@@ -3944,13 +4066,9 @@ static void timeline_panel() {
     }
     float content_w = std::max(x + 40, avail);
     // time -> x mapping through the blocks
-    auto time_to_x = [&](double t) -> float {
-        for (size_t i = 0; i < g->proj.steps.size() && i < g->info.step_start.size(); ++i) {
-            double s = g->info.step_start[i], d = g->info.step_duration[i];
-            if (t < s + d || i + 1 == g->proj.steps.size()) return xs[i] + (d > 0 ? (float)((std::clamp(t, s, s + d) - s) / d) * ws[i] : 0);
-        }
-        return 0;
-    };
+    auto time_to_x = [&](double t) -> float { return x_at(xs, ws, t); };
+    laid_x = xs;
+    laid_w = ws;
     auto x_to_time = [&](float px) -> double {
         for (size_t i = 0; i < g->proj.steps.size() && i < g->info.step_start.size(); ++i) {
             if (ws[i] <= 0) {  // a folded call: an instant, where its block of calls ends
@@ -3965,7 +4083,7 @@ static void timeline_panel() {
 
     // ruler (click/drag to scrub)
     ImGui::InvisibleButton("ruler", ImVec2(content_w, ruler_h));
-    if (ImGui::IsItemActive()) { g->time = x_to_time(ImGui::GetMousePos().x - origin.x); g->playing = false; }
+    if (ImGui::IsItemActive()) { g->time = x_to_time(ImGui::GetMousePos().x - origin.x); g->playing = false; hold_time(); }
     dl->AddRectFilled(origin, ImVec2(origin.x + content_w, origin.y + ruler_h), col(40, 42, 48));
     for (size_t i = 0; i < xs.size(); ++i) {
         if (ws[i] <= 0) continue;
@@ -4124,7 +4242,7 @@ static void timeline_panel() {
         dl->AddText(ImVec2(origin.x + 8, origin.y + ruler_h + 12), col(150, 150, 150),
                     "Timeline is empty. Add objects (they get a Create step) or animations from the library.");
     // playhead
-    float px = origin.x + time_to_x(g->time);
+    float px = origin.x + std::floor(time_to_x(g->time));  // (whole pixels, as the scroll: it does not tremble in the middle)
     dl->AddLine(ImVec2(px, origin.y), ImVec2(px, origin.y + ruler_h + 4 + block_h), col(255, 80, 80), 2);
     ImGui::SetCursorScreenPos(ImVec2(origin.x, origin.y + ruler_h + block_h + 6));
     ImGui::Dummy(ImVec2(content_w, 1));
@@ -4524,8 +4642,13 @@ static void render_window() {
         ImGui::InputText("ffmpeg", &g->settings.ffmpeg);
         {
             // "auto" = GPU hardware encoder when ffmpeg has a working one, otherwise libx264.
-            const char* labels[] = {"Auto (GPU if available)", "CPU (libx264)", "NVIDIA (h264_nvenc)", "Intel (h264_qsv)",
+#ifdef __APPLE__
+            const char* labels[] = {"Auto (libx264: the fastest on a Mac)", "CPU (libx264)", "NVIDIA (h264_nvenc)", "Intel (h264_qsv)",
                                     "AMD (h264_amf)", "Apple (h264_videotoolbox)"};
+#else
+            const char* labels[] = {"Auto (GPU above 1080p, if available)", "CPU (libx264)", "NVIDIA (h264_nvenc)", "Intel (h264_qsv)",
+                                    "AMD (h264_amf)", "Apple (h264_videotoolbox)"};
+#endif
             const char* values[] = {"auto", "cpu", "h264_nvenc", "h264_qsv", "h264_amf", "h264_videotoolbox"};
             int ei = 0;
             for (int k = 0; k < 6; ++k) if (g->settings.encoder == values[k]) ei = k;
@@ -4886,6 +5009,7 @@ static void tracker_plot(const App::TrackerInfo& tr, const App::TrackerCurve* c)
     if (active) {
         g->time = std::clamp((double)(ImGui::GetIO().MousePos.x - p0.x - pad) / (w - 2 * pad), 0.0, 1.0) * g->info.total;
         g->playing = false;
+        hold_time();
     }
     if (hovered && any) {
         double t = std::clamp((double)(ImGui::GetIO().MousePos.x - p0.x - pad) / (w - 2 * pad), 0.0, 1.0) * g->info.total;
@@ -5308,6 +5432,7 @@ static void explorer_popups() {
             ImGui::EndPopup();
         }
     }
+    manimize_popup();
     if (g->ask_switch) { ImGui::OpenPopup("Unsaved changes"); g->ask_switch = false; }
     if (ImGui::BeginPopupModal("Unsaved changes", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
         std::string cur = g->path.empty() ? "The scene" : fs::path(g->path).filename().string();
@@ -5339,6 +5464,7 @@ static void state_line(ImGuiContext*, ImGuiSettingsHandler*, void*, const char* 
     else if (std::strncmp(line, "Trackers=", 9) == 0) g->show_trackers = std::atoi(line + 9) != 0;
     else if (std::strncmp(line, "Follow=", 7) == 0) g->follow = std::atoi(line + 7) != 0;
     else if (std::strncmp(line, "Fast=", 5) == 0) g->cache.fast = std::atoi(line + 5) != 0;
+    else if (std::strncmp(line, "KeepCentered=", 13) == 0) g->center_line = std::atoi(line + 13) != 0;
     else if (std::strncmp(line, "Keep=", 5) == 0) g->cache.keep = std::atoi(line + 5) != 0;
     else if (std::strncmp(line, "Python=", 7) == 0 && line[7]) g->settings.python = line + 7;
     else if (std::strncmp(line, "PythonFolder=", 13) == 0 && line[13]) g->settings.python_folders.push_back(line + 13);
@@ -5346,9 +5472,9 @@ static void state_line(ImGuiContext*, ImGuiSettingsHandler*, void*, const char* 
 }
 static void state_write(ImGuiContext*, ImGuiSettingsHandler* h, ImGuiTextBuffer* buf) {
     if (!g) return;
-    buf->appendf("[%s][State]\nFolder=%s\nExplorer=%d\nLinks=%d\nTrackers=%d\nFollow=%d\nFast=%d\nKeep=%d\n", h->TypeName, g->folder.c_str(),
+    buf->appendf("[%s][State]\nFolder=%s\nExplorer=%d\nLinks=%d\nTrackers=%d\nFollow=%d\nFast=%d\nKeep=%d\nKeepCentered=%d\n", h->TypeName, g->folder.c_str(),
                  g->show_explorer ? 1 : 0, g->show_links ? 1 : 0, g->show_trackers ? 1 : 0, g->follow ? 1 : 0, g->cache.fast ? 1 : 0,
-                 g->cache.keep ? 1 : 0);
+                 g->cache.keep ? 1 : 0, g->center_line ? 1 : 0);
     if (!g->settings.python_auto) buf->appendf("PythonAuto=0\nPython=%s\n", g->settings.python.c_str());  // (only when one was chosen)
     for (auto& f : g->settings.python_folders) buf->appendf("PythonFolder=%s\n", f.c_str());
     buf->appendf("\n");
@@ -5408,6 +5534,11 @@ static void menu_bar() {
             ImGui::SetItemTooltip("The scene is read again whenever its file is saved outside (in VS Code).\nNothing can be changed here meanwhile: the file is where the scene is edited.");
             ImGui::Separator();
             if (ImGui::MenuItem("Export Python (.py) / view code", "F5")) g->show_python = true;
+            bool is_script = has_file && fs::path(g->source_path).extension() == ".py";
+            if (ImGui::MenuItem("Manimize", nullptr, false, is_script && !g->job.running())) start_manimize(g->source_path, false);
+            ImGui::SetItemTooltip("For a script that computes with other libraries (SciPy, pandas, ...). Runs it once and writes two files next to it:\n"
+                                  "  <name>_manimized.py      the same script with the results written in: it needs only Manim, and opens here without Python\n"
+                                  "  <name>_value_updater.py  the computations: run it to write new results, the scene stays as you left it");
             if (ImGui::MenuItem("Render...", "F6")) g->show_render = true;
             if (ImGui::MenuItem("Fast render (MP4)", nullptr, false, !g->job.running())) start_native_render(true);
             ImGui::SetItemTooltip("Plays the timeline once: quick, for checking while coding. Writes <output>_fast.mp4.");
@@ -5663,7 +5794,7 @@ int run_gui(const GuiOptions& opt) {
     new_project();
     startup_mark("empty project");
     // a screenshot shows the project, not that it is being read (--window importing: it shows that)
-    import_sync = !opt.screenshot_path.empty() && opt.window != "importing" && opt.window != "imported";
+    import_sync = !opt.screenshot_path.empty() && opt.window != "importing" && opt.window != "imported" && opt.window != "updating";
     {
         std::error_code ec;
         if (!opt.folder.empty()) set_folder(opt.folder);
@@ -5707,7 +5838,7 @@ int run_gui(const GuiOptions& opt) {
     if (opt.window == "fullscreen") app.fullscreen = true;  // (testing) the layout, in the window
     bool in_player = false, play_maximized = false, on_top = false;  // the window is the mini player (App::player asks for it)
     int play_x = 0, play_y = 0, play_w = opt.width, play_h = opt.height, fit_w = 0, fit_h = 0;  // fit_*: the size it was fitted to last
-    if (opt.player || opt.window == "player") app.player = true;
+    if (opt.player || opt.window == "player" || opt.window == "player-bar" || opt.window == "updating") app.player = true;
     auto last = std::chrono::steady_clock::now();
     while (!glfwWindowShouldClose(win)) {
         // the first two frames (ImGui needs two for its layout) are not held up waiting for an event
@@ -5821,6 +5952,9 @@ int run_gui(const GuiOptions& opt) {
         }
         ImGui_ImplOpenGL3_NewFrame();
         ImGui_ImplGlfw_NewFrame();
+        // a screenshot does not depend on where the real mouse is (no hover, no tooltip)
+        if (!opt.screenshot_path.empty()) ImGui::GetIO().AddMousePosEvent(-FLT_MAX, -FLT_MAX);
+        if (opt.window == "player-bar") ImGui::GetIO().AddMousePosEvent(ImGui::GetIO().DisplaySize.x * 0.5f, ImGui::GetIO().DisplaySize.y - 4);  // (testing) the bar over the picture
         ImGui::NewFrame();
         static const bool loop_debug = std::getenv("MANIMCPP_LOOP_DEBUG") != nullptr;
         double lt0 = glfwGetTime(), lt_preview = 0, lt_timeline = 0, lt_objects = 0, lt_inspector = 0;
@@ -5989,6 +6123,11 @@ int run_gui(const GuiOptions& opt) {
         }
         if (!opt.render_cache.empty() && frame_no >= 3 && cache_running()) frame_no = 3;  // wait for the render, then three more frames
         if (!opt.screenshot_path.empty() && app.show_trackers && frame_no >= 3 && app.tr_job) frame_no = 3;  // wait for the curves
+        if (!opt.screenshot_path.empty() && opt.window == "manimize" && frame_no >= 2) {  // (testing) File > Manimize, and its outcome in the log
+            static bool begun = false;
+            if (!begun) { begun = true; start_manimize(app.source_path, false); }
+            if (app.job.running()) frame_no = 3;
+        }
         if (!opt.screenshot_path.empty() && opt.window == "apply" && frame_no == 2) {  // (testing) the script as text in the code window, applied
             std::ifstream f(fs::path(opt.project_path), std::ios::binary);
             std::stringstream ss;
@@ -6005,8 +6144,11 @@ int run_gui(const GuiOptions& opt) {
             if (opt.window == "imported" || opt.window == "apply" ||
                 (opt.window == "importing" && (stage.empty() || progress < 0.2) && !import_job->done && ImGui::GetTime() < 120)) frame_no = 3;
         }
+        // (testing) updating: the note in the corner, once the file was saved again (MANIMCPP_NO_RUNNER=1 makes it stay long enough)
+        const bool updating = opt.window == "updating";
+        if (updating && frame_no >= 3 && ImGui::GetTime() < 60 && !(import_job && import_job->reload && ImGui::GetTime() - import_job->started > 0.6)) frame_no = 3;
         // (testing) the mini player: the screenshot is taken when its frames are rendered (or after 20 s)
-        if (!opt.screenshot_path.empty() && app.player && frame_no >= 3 && ImGui::GetTime() < 20 &&
+        if (!opt.screenshot_path.empty() && app.player && !updating && frame_no >= 3 && ImGui::GetTime() < 20 &&
             (!app.cache.used || cache_running() || app.cache.restart_at > 0)) frame_no = 3;
         // (testing) --follow: the screenshot is taken after the file was saved once (or 15 s), and after an edit was tried
         if (!opt.screenshot_path.empty() && opt.follow && frame_no >= 3 && app.reloads == 0 && ImGui::GetTime() < 15) frame_no = 3;
@@ -6016,7 +6158,8 @@ int run_gui(const GuiOptions& opt) {
         }
         static bool fast_edited = false;  // (fast-edit: the edit is made, the render after it is being watched)
         if (!opt.render_cache.empty() && frame_no == 4) {
-            if (opt.render_cache == "play") app.playing = true;
+            if (opt.render_cache == "play" || opt.render_cache.rfind("fast-play", 0) == 0) app.playing = true;
+            if (opt.render_cache.rfind("fast-play", 0) == 0) app.center_line = opt.render_cache != "fast-play-off";
             if (opt.render_cache == "pause") app.time += 1.0 / std::max(1, app.proj.fps);  // paused on another rendered frame
             if (opt.render_cache == "edit" && app.proj.steps.size() > 2) { app.proj.steps[2].label = "edited"; mark_edited(); }
             // fast-edit: an edit at 80 % of the steps; the render that follows prints its percentage (it starts at 0)
@@ -6028,6 +6171,7 @@ int run_gui(const GuiOptions& opt) {
             }
             if (opt.render_cache == "move") if (auto* o = app.proj.object(opt.select)) { o->methods.push_back({"shift", json{{"vector", {0.5, 0, 0}}}}); mark_edited(); }
         }
+        if (opt.render_cache == "fast-play-back" && frame_no == 5) app.time = std::max(0.0, app.time - 1);  // (the line is centred by now)
         if (fast_edited) {
             static int printed = -1;
             static double since = ImGui::GetTime();

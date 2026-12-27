@@ -50,6 +50,7 @@ MobPtr Torus(double major_radius = 3, double minor_radius = 1, SurfaceConfig c =
 struct PolyhedronStyle {
     std::function<void(VMobject&)> faces, vertices, edges;
     double vertex_radius = -1;
+    bool flat_vertices = false;  // graph_config vertex_type Dot (Polyhedron's default is Dot3D)
 };
 // Submobjects: [faces (a VGroup of polygons), graph (vertices, then edges)]; attrs is_polyhedron.
 MobPtr Polyhedron(const std::vector<Vec3>& vertex_coords, const std::vector<std::vector<int>>& faces_list, const PolyhedronStyle* style = nullptr);

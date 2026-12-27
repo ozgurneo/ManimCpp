@@ -15,6 +15,7 @@ import argparse
 import json
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 W, H = 960, 540
@@ -906,7 +907,10 @@ def main():
     if not args.skip_manim:
         render_manim(cases, out)
     if Path(args.exe).exists():
-        render_cpp(cases, out, str(Path(args.exe).resolve()))
+        # four parts at the same time: every case has its own files
+        exe = str(Path(args.exe).resolve())
+        with ThreadPoolExecutor(4) as pool:
+            list(pool.map(lambda k: render_cpp(cases[k::4], out, exe), range(4)))
     else:
         print(f"{args.exe} not found: only the Manim reference images were written")
         return 0

@@ -89,13 +89,26 @@ public:
     double sheen_factor = 0;            // Manim's set_sheen: a second colour, brighter by this much
     Vec3 sheen_direction = {-1, 1, 0};  // set_sheen_direction (UL): where the second colour is
     std::vector<Vec3> gradient_points;  // ThreeDAxes: start and end of the gradient (the corners of the axis)
+    std::vector<Color> background_stroke_gradient;  // set_background_stroke(color=[RED, BLUE]): the rows of background_stroke_rgbas
+    std::vector<double> fill_opacities;  // set_fill(opacity=[0.2, 1]): one opacity per colour row, as stroke_opacities
+    // Manim's fill_rgbas / stroke_rgbas / background_stroke_rgbas: one row per colour, the alpha is the opacity of the row
+    // (generate_rgbas_array: one colour and a sheen factor are two rows). set_*: the rows back into the fields above.
+    std::vector<Color> fill_rgbas() const;
+    std::vector<Color> stroke_rgbas(bool background = false) const;
+    void set_fill_rgbas(const std::vector<Color>& rows, bool keep_equal_rows = false);
+    void set_stroke_rgbas(const std::vector<Color>& rows, bool background = false, bool keep_equal_rows = false);
+    // update_rgbas_array, as set_fill / set_stroke / set_background_stroke call it on one mobject (an empty list: None)
+    void update_fill_rgbas(const std::vector<Color>& colors, const std::vector<double>& opacities);
+    void update_stroke_rgbas(const std::vector<Color>& colors, const std::vector<double>& opacities, bool background = false);
+    VMobject& set_sheen(double factor, const Vec3* direction = nullptr, bool family = true);
 
     VMobject() = default;
     virtual ~VMobject() = default;
     static MobPtr make(const std::string& type = "VMobject");
 
     MobPtr copy() const;  // deep copy of the whole family
-    void become(const VMobject& other);
+    void become(const VMobject& other);  // the whole state of a copy of `other` (the engine's own resets)
+    void become_aligned(VMobject& other);  // Manim's Mobject.become: aligned structure, then points and colours member by member
 
     // ---- family ----
     void add(const MobPtr& m) { submobjects.push_back(m); }
@@ -138,6 +151,9 @@ public:
     // anchors_only: Manim's get_points_defining_boundary, used for centres, edges and corners.
     // Widths and heights are measured over every point, handles included.
     bool bounding_box(Vec3& lo, Vec3& hi, bool anchors_only = false) const;
+    // False for what is a plain Mobject in Manim (Group, Mobject, images, point clouds): its box counts every point, handles
+    // included (Mobject.get_points_defining_boundary), and its apply_function maps every point directly.
+    bool is_vmobject() const { return !(point_cloud || image || type_name == "Group" || type_name == "Mobject" || type_name == "PGroup"); }
     Vec3 get_center() const;
     Vec3 get_critical_point(const Vec3& direction) const;
     double width() const;
@@ -155,7 +171,7 @@ public:
     VMobject& flip(const Vec3& axis = UP);
 
     // ---- style (whole family) ----
-    void tint_image(const Color& c);  // ImageMobject.set_color: the pixels take this colour (the alpha stays)
+    void tint_image(const Color& c, double alpha = -1);  // ImageMobject.set_color: the pixels take this colour (the alpha stays)
     VMobject& set_color(const Color& c);
     VMobject& set_fill(const Color& c, double opacity = -1);
     VMobject& set_fill_opacity(double o);
@@ -164,6 +180,7 @@ public:
     VMobject& set_opacity(double o);
     VMobject& fade(double darkness);
     void match_style(const VMobject& other);  // this node only
+    void copy_style(const VMobject& other);   // the style as it is, as a copy has it (match_style goes through set_style)
     void match_style_family(const VMobject& other);  // VMobject.match_style(family=True): recursive, submobject lists paired
     Color get_color() const;
 
@@ -179,15 +196,19 @@ public:
     static std::vector<Vec3> insert_n_curves_to_point_list(int n, const std::vector<Vec3>& pts);
     void align_points(VMobject& other);
     void align_data(VMobject& other);           // submobject counts + points, recursive
+    // Mobject.become's align_data(mobject, skip_point_alignment=True): the flag is not handed down, so only the two top
+    // objects keep their points; their parts get as many parts and curves as for a Transform, in both objects
     void align_submobjects(VMobject& other);    // top-level submobject counts only
     void interpolate(const VMobject& a, const VMobject& b, double t,
                      const std::function<Vec3(const Vec3&, const Vec3&, double)>& path = nullptr);
     void interpolate_style(const VMobject& a, const VMobject& b, double t);
 
-private:
-    void null_point_align(VMobject& other);
+    // Mobject.align_data exactly (become() uses it; registered as the methods of the same names)
+    void align_data_for_become(VMobject& other, bool skip_point_alignment);
     void push_self_into_submobjects();
     void add_n_more_submobjects(int n);
+private:
+    void null_point_align(VMobject& other);
     MobPtr get_point_mobject() const;
 };
 
@@ -200,5 +221,6 @@ std::function<Vec3(const Vec3&, const Vec3&, double)> path_along_arc(double arc_
 std::function<Vec3(const Vec3&, const Vec3&, double)> spiral_path(double angle, const Vec3& axis = OUT);
 // manim.utils.paths.path_along_circles with one centre for every point
 std::function<Vec3(const Vec3&, const Vec3&, double)> path_along_circles(double arc_angle, const Vec3& center, const Vec3& axis = OUT);
+size_t path_point_index();  // which point of the member VMobject::interpolate has the path function move (path_arc_centers with one centre per point)
 
 }  // namespace mc

@@ -87,9 +87,12 @@ Category: Developer tools (or: Education)
 
 ## Why the app needs "runFullTrust" (Submission > Submission options > Restricted capabilities)
 
-ManimCpp is a desktop editor (a Win32 program). It starts programs the user has installed: Python (to run the user's
-scripts), FFmpeg (to export video) and LaTeX (to typeset formulas), and it reads and writes the user's script, project and
-video files in folders the user chooses. This needs the full-trust desktop app model.
+The field takes about 500 characters. This text (444) was sent with the first submission:
+
+ManimCpp is a Win32 desktop editor for Manim animations (C++, packaged as MSIX), so it needs full trust. It starts
+programs the user has installed: Python to run the user's scripts, FFmpeg (included) to export MP4 video, and LaTeX to
+typeset formulas. It reads and writes the user's scripts, projects and videos in folders the user chooses, and offers a
+"manimcpp" terminal alias. It collects no data. Source (MIT): github.com/ozgurneo/ManimCpp
 
 ## Age rating (Submission > Age ratings)
 
@@ -98,5 +101,18 @@ violence, and it does not connect to the internet by itself. Answer "no" to each
 
 ## Screenshots (Submission > Store listings > Screenshots)
 
-At least one, 1366x768 or larger (16:9 works well). Take them from the editor with a scene open, for example
-examples/intro.py playing, and the timeline of a larger script. docs/editor.png (1600x960) can be one.
+packaging/windows/store-screenshots/ has four, 1920x1080, in this order: 1_area.png (a graph with formulas, a formula
+selected), 2_surface.png (a 3D surface, the camera move selected), 3_intro.png (the intro scene, the star's parameters),
+4_peaks.png (a script that computes with NumPy and SciPy). `sh make.sh` in that folder makes them again from the Release
+build (`--size 1920x1080`; a screenshot ignores the mouse). Suggested captions, up to 200 characters each:
+
+1. Open a Manim script and it plays at once: formulas, graphs and every animation as a block on the timeline.
+2. 3D scenes and camera moves, edited in the Inspector while the preview follows.
+3. Select an object to change its parameters; the preview shows the change at once.
+4. Scripts that compute with NumPy or SciPy are run once with your Python, then played by the native engine.
+
+## Store logos (Submission > Store listings > Store logos)
+
+packaging/windows/store-art/ (made by `python packaging/windows/make_store_art.py` from the application icon):
+9:16 poster art `poster-720x1080.png`, 1:1 box art `box-1080x1080.png`, app tile icons `tile-300x300.png`,
+`tile-150x150.png`, `tile-71x71.png`. The larger sizes (1440x2160, 2160x2160) are left out; one size of each is enough.

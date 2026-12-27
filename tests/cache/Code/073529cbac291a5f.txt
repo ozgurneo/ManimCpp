@@ -1,0 +1,9 @@
+#000000
+inherit
+#cccccc
+#cccccc 78
+- 20
+#3399cc 3d
+- 20
+#cd00cd 31
+#cccccc 0a

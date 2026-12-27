@@ -41,7 +41,7 @@ if(CMAKE_HOST_WIN32 AND CMAKE_TOOLCHAIN_FILE MATCHES "vcpkg" AND NOT DEFINED ENV
     set(ENV{VCPKG_DEFAULT_BINARY_CACHE} "${CMAKE_CURRENT_SOURCE_DIR}/.vcpkg/archives")
   endif()
 endif()
-project(ManimCpp VERSION 0.1.9 LANGUAGES C CXX)
+project(ManimCpp VERSION 1.0.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -74,6 +74,7 @@ add_library(manimcpp_core STATIC
   src/core/color_palettes.cpp
   src/core/mobject.cpp
   src/core/geometry.cpp
+  src/core/image_file.cpp
   src/core/rate_functions.cpp
   src/core/animation.cpp
   src/core/renderer.cpp
@@ -86,6 +87,12 @@ add_library(manimcpp_core STATIC
   src/model/registry.cpp
   src/model/project.cpp
   src/model/python_import.cpp
+  src/model/manimized.cpp
+  src/model/py_array.cpp
+  src/model/py_lib.cpp
+  src/model/py_random.cpp
+  src/model/py_run.cpp
+  src/model/py_syntax.cpp
   src/app/tasks.cpp)
 target_include_directories(manimcpp_core PUBLIC src ${json_SOURCE_DIR}/single_include)
 target_link_libraries(manimcpp_core PUBLIC PkgConfig::PANGOCAIRO)
@@ -152,6 +159,12 @@ add_dependencies(manimcpp_files manimcpp)
 enable_testing()
 add_executable(manimcpp_tests tests/test_core.cpp)
 if(MSVC)
+  # these have more sections than an object file takes without this in a Debug build (error C1128)
+  set_source_files_properties(src/model/registry.cpp src/model/py_run.cpp src/model/python_import.cpp PROPERTIES COMPILE_OPTIONS /bigobj)
+  # A Debug build takes several times the stack: main() of the tests 370 KB, a script's function that calls itself 400 times
+  # more than the 1 MB Windows gives (macOS and Linux 8 MB)
+  target_link_options(manimcpp_tests PRIVATE $<$<CONFIG:Debug>:/STACK:8388608>)
+  target_link_options(manimcpp PRIVATE $<$<CONFIG:Debug>:/STACK:8388608>)
   # UTF-8 process code page: paths with non-ASCII characters (e.g. the user folder) just work
   target_sources(manimcpp PRIVATE src/app/utf8.manifest)
   target_sources(manimcpp_tests PRIVATE src/app/utf8.manifest)

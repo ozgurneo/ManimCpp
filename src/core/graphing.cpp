@@ -1,4 +1,5 @@
 #include "graphing.h"
+#include "np_exact.h"
 
 #include <algorithm>
 #include <array>
@@ -6,6 +7,7 @@
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <deque>
 #include <map>
 #include <memory>
@@ -94,11 +96,14 @@ MobPtr PolarPlane(const PolarConfig& c) {
     for (auto* o : {&xo, &yo}) { o->x_min = -R; o->x_max = R; o->x_step = c.radius_step; o->length = c.size > 0 ? c.size : -1; }
     yo.rotation = PI / 2; yo.label_direction = LEFT;  // y_axis_config
     if (xo.num_decimal_places < 0) {  // _decimal_places_from_step
-        int places = 0;
-        double st = c.radius_step;
+        // of str(step), and the step is an item of np.array((-radius_max, radius_max, radius_step)): "1.0" unless both are ints
+        int places = c.int_range ? 0 : 1;
+        double st = c.radius_step * (c.int_range ? 1 : 10);
         while (places < 8 && std::abs(st - std::nearbyint(st)) > 1e-9) { st *= 10; ++places; }
         xo.num_decimal_places = yo.num_decimal_places = places;
     }
+    if (c.configure) { c.configure(xo, 0); c.configure(yo, 1); }  // x_axis_config / y_axis_config (**kwargs of Axes)
+    for (auto* o : {&xo, &yo}) o->exclude_origin_tick = o->scale_base <= 0;  // Axes sets it after the configs
     auto x = NumberLine(xo), y = NumberLine(yo);
 
     int ratio = std::max(1, c.faded_line_ratio);
@@ -109,13 +114,14 @@ MobPtr PolarPlane(const PolarConfig& c) {
     for (long k = 0; k < na; ++k) {
         auto l = Line(ORIGIN, RIGHT * (R * unit));
         l->rotate(k * astep + c.azimuth_offset, OUT, ORIGIN);
+        // VMobject.rotate turns the sheen direction with the line: a colour list in a line style runs along each ray
+        l->sheen_direction = rotate_vec(UL, k * astep + c.azimuth_offset, OUT);
         (k % ratio == 0 ? lines : faded)->add(l);
     }
     for (auto& m : circles->submobjects) lines->add(m);
     for (auto& m : faded_circles->submobjects) faded->add(m);
-    PlaneLineStyle faded_style = c.has_faded ? c.faded : PlaneLineStyle{c.background.color, c.background.width * 0.5, c.background.opacity * 0.5};
-    for (auto* m : lines->family()) { m->stroke_color = c.background.color; m->stroke_width = c.background.width; m->stroke_opacity = c.background.opacity; }
-    for (auto* m : faded->family()) { m->stroke_color = faded_style.color; m->stroke_width = faded_style.width; m->stroke_opacity = faded_style.opacity; }
+    c.background.apply(*lines);
+    (c.has_faded ? c.faded : c.background.halved()).apply(*faded);  // (a given faded_line_style sets its keys only: Line, Circle keep the rest)
 
     auto g = VGroup({faded, lines, x, y});
     g->type_name = "PolarPlane";
@@ -195,23 +201,54 @@ bool polar_add_coordinates(VMobject& plane, const std::vector<double>* r_values,
         label->move_to(point + point * buff);
         labels->add(label);
     }
-    plane.add(VGroup({labels}));
+    // self.coordinate_labels = VGroup(r_mobs, a_mobs), and r_mobs is what x_axis.add_numbers returns: the axis itself. The
+    // plane holds its x axis twice then (VMobject::copy keeps that for a mobject marked "shared_parts").
+    auto both = VGroup({x_axis, labels});
+    both->attrs["part_coordinate_labels"] = 1;
+    plane.attrs["shared_parts"] = 1;
+    plane.add(both);
     return true;
 }
 
 // ------------------------------------------------------------------ BarChart, SampleSpace
+// Python's str() of a number: "3" for an int, the shortest text that reads back as the same float otherwise ("3.0", "0.17", "1e-05")
+static std::string python_number_str(double v, bool is_float) {
+    char buf[64];
+    if (!is_float || !std::isfinite(v)) { std::snprintf(buf, sizeof buf, "%.0f", v); return buf; }
+    int digits = 1;
+    for (; digits < 17; ++digits) { std::snprintf(buf, sizeof buf, "%.*e", digits - 1, v); if (std::strtod(buf, nullptr) == v) break; }
+    std::snprintf(buf, sizeof buf, "%.*e", digits - 1, v);
+    std::string t(buf), d, sign = v < 0 || (v == 0 && std::signbit(v)) ? "-" : "";
+    size_t e = t.find('e');
+    int exp10 = std::atoi(t.c_str() + e + 1);
+    for (size_t k = 0; k < e; ++k) if (t[k] >= '0' && t[k] <= '9') d += t[k];
+    while (d.size() > 1 && d.back() == '0') d.pop_back();
+    if (exp10 < -4 || exp10 >= 16) {
+        std::snprintf(buf, sizeof buf, "e%c%02d", exp10 < 0 ? '-' : '+', std::abs(exp10));
+        return sign + d.substr(0, 1) + (d.size() > 1 ? "." + d.substr(1) : "") + buf;
+    }
+    if (exp10 < 0) return sign + "0." + std::string((size_t)(-exp10 - 1), '0') + d;
+    if ((int)d.size() <= exp10 + 1) return sign + d + std::string((size_t)(exp10 + 1) - d.size(), '0') + ".0";
+    return sign + d.substr(0, (size_t)exp10 + 1) + "." + d.substr((size_t)exp10 + 1);
+}
+
+namespace { std::string python_number_text(double v, bool is_float) { return python_number_str(v, is_float); } }
+
 MobPtr BarChart(const std::vector<double>& values, const std::vector<std::string>& bar_names, std::vector<double> y_range,
                 double x_length, double y_length, const std::vector<Color>& bar_colors, double bar_width, double bar_fill_opacity,
-                double bar_stroke_width, const std::function<void(NumberLineOptions&, int)>& configure) {
+                double bar_stroke_width, const std::function<void(NumberLineOptions&, int)>& configure,
+                const std::vector<bool>& float_values, bool float_step) {
     if (values.empty()) throw std::runtime_error("BarChart: values is empty");
     if (bar_names.size() > values.size()) throw std::runtime_error("BarChart: bar_names has more names than there are values");
     double n = (double)values.size();
     double vmax = *std::max_element(values.begin(), values.end()), vmin = *std::min_element(values.begin(), values.end());
     if (y_length <= 0) y_length = 2 * FRAME_Y_RADIUS - 4;
-    double step = std::round(vmax / y_length * 100) / 100;
+    double step;  // round(max(values) / y_length, 2): Python rounds the exact decimal value of the float (0.175 is 0.17499..., so 0.17)
+    { char buf[400]; std::snprintf(buf, sizeof buf, "%.2f", vmax / y_length); step = std::strtod(buf, nullptr); }
+    if (y_range.size() < 3) float_step = true;  // round(max(values) / y_length, 2) is a float: "1.0" has one decimal place
     if (y_range.size() < 2) y_range = {std::min(0.0, vmin), std::max(0.0, vmax), step};
     else if (y_range.size() == 2) y_range.push_back(step);
-    if (y_range[2] <= 0 || y_range[1] <= y_range[0]) throw std::runtime_error("BarChart: y_range is empty (are all values 0 or negative?)");
+    if (y_range[2] == 0 || y_range[1] <= y_range[0]) throw std::runtime_error("BarChart: y_range is empty (are all values 0?)");
     if (x_length <= 0) x_length = std::min(n, 2 * FRAME_X_RADIUS - 2);
 
     // x_axis_config = {"font_size": 24, "label_constructor": Tex}, y_axis_config = {"include_numbers": True}, tips=False,
@@ -222,8 +259,12 @@ MobPtr BarChart(const std::vector<double>& values, const std::vector<std::string
     yo = xo;
     yo.x_min = y_range[0]; yo.x_max = y_range[1]; yo.x_step = y_range[2]; yo.length = y_length; yo.font_size = 36;
     yo.rotation = PI / 2; yo.label_direction = LEFT; yo.include_numbers = true;
-    yo.num_decimal_places = 0;  // _decimal_places_from_step
-    for (double st = y_range[2]; yo.num_decimal_places < 8 && std::abs(st - std::nearbyint(st)) > 1e-9; st *= 10) ++yo.num_decimal_places;
+    yo.num_decimal_places = 0;  // _decimal_places_from_step: what str(step) has after the point
+    {
+        std::string st = python_number_str(y_range[2], float_step || y_range[2] != std::floor(y_range[2]));
+        size_t dot = st.find('.');
+        if (dot != std::string::npos) yo.num_decimal_places = (int)(st.size() - dot - 1);
+    }
     if (configure) { configure(xo, 0); configure(yo, 1); }
     auto g = Axes(xo, yo);
     g->type_name = "BarChart";
@@ -236,6 +277,9 @@ MobPtr BarChart(const std::vector<double>& values, const std::vector<std::string
     std::vector<Color> refs = bar_colors;
     if (refs.empty()) for (const char* hex : {"#003f5c", "#58508d", "#bc5090", "#ff6361", "#ffa600"}) refs.push_back(Color::from_hex(hex));
     auto colors = color_gradient(refs, values.size());
+    g->attrs["bar_colors"] = (double)refs.size();  // self.bar_colors: change_bar_values(update_colors=True) colours the bars again
+    for (size_t k = 0; k < refs.size(); ++k)
+        for (int ch = 0; ch < 3; ++ch) g->attrs["bar_color_" + std::to_string(k) + "_" + std::to_string(ch)] = ch == 0 ? refs[k].r : ch == 1 ? refs[k].g : refs[k].b;
     for (size_t i = 0; i < values.size(); ++i) {
         auto bar = Rectangle(bar_width * ux, std::abs(values[i]) * uy);
         bar->stroke_width = bar_stroke_width;
@@ -253,6 +297,7 @@ MobPtr BarChart(const std::vector<double>& values, const std::vector<std::string
     g->attrs["bar_width"] = bar_width; g->attrs["bar_fill_opacity"] = bar_fill_opacity; g->attrs["bar_stroke_width"] = bar_stroke_width;
     g->attrs["chart_n"] = n; g->attrs["chart_values"] = (double)values.size();
     for (size_t i = 0; i < values.size(); ++i) g->attrs["value_" + std::to_string(i)] = values[i];
+    for (size_t i = 0; i < values.size() && i < float_values.size(); ++i) if (float_values[i]) g->attrs["value_float_" + std::to_string(i)] = 1;
 
     if (!bar_names.empty()) {
         auto labels = VGroup();
@@ -269,14 +314,13 @@ MobPtr BarChart(const std::vector<double>& values, const std::vector<std::string
 }
 
 // BarChart.change_bar_values: every bar is stretched from its base (flipped when the sign changes); a bar of height 0 is made again.
-void bar_chart_change_values(VMobject& chart, const std::vector<double>& values, bool update_colors) {
+void bar_chart_change_values(VMobject& chart, const std::vector<double>& values, bool update_colors, const std::vector<bool>& float_values) {
     if (chart.type_name != "BarChart" || chart.submobjects.empty() || !chart.attrs.count("chart_ux"))
         throw std::runtime_error("change_bar_values() needs a BarChart");
     auto& a = chart.attrs;
     auto& bars = chart.submobjects[0]->submobjects;
     auto c2p = [&](double x, double y) { return Vec3{a["chart_ox"] + x * a["chart_ux"], a["chart_oy"] + y * a["chart_uy"], 0}; };
     size_t count = (size_t)a["chart_values"];
-    (void)update_colors;  // the colours of the bars stay what the gradient gave them (a made-again bar takes its old colour)
     for (size_t i = 0; i < bars.size() && i < values.size(); ++i) {
         auto& bar = bars[i];
         double chart_val = i < count ? a["value_" + std::to_string(i)] : 0, value = values[i];
@@ -293,17 +337,34 @@ void bar_chart_change_values(VMobject& chart, const std::vector<double>& values,
             auto made = Rectangle(a["bar_width"] * a["chart_ux"], std::abs(value) * a["chart_uy"]);
             made->stroke_width = a["bar_stroke_width"];
             made->fill_opacity = a["bar_fill_opacity"];
-            made->fill_color = bar->fill_color; made->stroke_color = bar->stroke_color;
             made->shift(c2p((double)i + 0.5, 0) - made->get_critical_point(value >= 0 ? DOWN : UP));
             bar = made;
         }
     }
-    for (size_t i = 0; i < values.size(); ++i) a["value_" + std::to_string(i)] = values[i];  // self.values[:len(values)] = values
+    if (update_colors && a.count("bar_colors")) {  // _update_colors: self.bars.set_color_by_gradient(*self.bar_colors); a made-again bar is white without it
+        std::vector<Color> refs((size_t)a["bar_colors"]);
+        for (size_t k = 0; k < refs.size(); ++k) {
+            std::string key = "bar_color_" + std::to_string(k) + "_";
+            refs[k] = Color{a[key + "0"], a[key + "1"], a[key + "2"], 1};
+        }
+        if (refs.size() == 1) chart.submobjects[0]->set_color(refs[0]);
+        else if (!refs.empty()) {
+            std::vector<VMobject*> mobs;
+            for (auto* m : chart.submobjects[0]->family()) if (!m->points.empty()) mobs.push_back(m);
+            auto colors = color_gradient(refs, mobs.size());
+            for (size_t k = 0; k < mobs.size(); ++k) { mobs[k]->fill_color = mobs[k]->stroke_color = colors[k]; }
+        }
+    }
+    for (size_t i = 0; i < values.size(); ++i) {  // self.values[:len(values)] = values
+        a["value_" + std::to_string(i)] = values[i];
+        a.erase("value_float_" + std::to_string(i));
+        if (i < float_values.size() && float_values[i]) a["value_float_" + std::to_string(i)] = 1;
+    }
     a["chart_values"] = std::max<double>((double)count, (double)values.size());
 }
 
 // BarChart.get_bar_labels: the value of every bar, above it (below for a negative one)
-MobPtr bar_chart_labels(const VMobject& chart, const Color* color, double font_size, double buff, bool math_tex) {
+MobPtr bar_chart_labels(const VMobject& chart, const Color* color, double font_size, double buff, const std::string& constructor, const std::function<MobPtr(const std::string&)>& make) {
     if (chart.type_name != "BarChart" || chart.submobjects.empty() || !chart.attrs.count("chart_ux"))
         throw std::runtime_error("get_bar_labels() needs a BarChart");
     auto labels = VGroup();
@@ -311,10 +372,8 @@ MobPtr bar_chart_labels(const VMobject& chart, const Color* color, double font_s
     size_t count = (size_t)chart.attrs.at("chart_values");
     for (size_t i = 0; i < bars.size() && i < count; ++i) {
         double value = chart.attrs.at("value_" + std::to_string(i));
-        char buf[64];
-        if (value == std::floor(value) && std::abs(value) < 1e15) std::snprintf(buf, sizeof buf, "%.0f", value);  // str(value) of an int
-        else std::snprintf(buf, sizeof buf, "%.15g", value);
-        auto label = math_tex ? MathTex({buf}) : Tex({buf});
+        std::string buf = python_number_str(value, value != std::floor(value) || chart.attrs.count("value_float_" + std::to_string(i)));  // str(value)
+        auto label = make ? make(buf) : constructor == "MathTex" ? MathTex({buf}) : constructor == "Text" ? Text(buf) : constructor == "MarkupText" ? MarkupText(buf) : Tex({buf});
         label->set_color(color ? *color : bars[i]->fill_color);
         label->scale(font_size / 48.0);
         label->next_to(*bars[i], value >= 0 ? UP : DOWN, buff);
@@ -403,6 +462,27 @@ std::string field_key(const FieldConfig& c) {
 }
 }  // namespace
 
+// ArrowVectorField.get_vector(point): the arrow of the field at a point (not dimmed by `opacity`, which the constructor sets afterwards)
+static MobPtr field_vector(const FieldConfig& c, const Vec3& point) {
+    Field field(c);
+    Lambda length(c.length_func.empty() ? "lambda norm: 0.45 * sigmoid(norm)" : c.length_func);
+    Vec3 output = field.func.map(point);
+    double norm = output.norm();
+    if (norm != 0) output *= length.number(norm) / norm;
+    auto vect = c.make_vector ? c.make_vector(output) : Vector(output);
+    vect->shift(point);
+    vect->set_color(c.single_color ? c.color : field.color_at(point));
+    return vect;
+}
+MobPtr field_get_vector(const VMobject& field, const Vec3& point) {
+    auto it = field.hidden_parts.find("get_vector");
+    if (it == field.hidden_parts.end() || it->second->updaters.empty()) throw std::runtime_error("get_vector() needs an ArrowVectorField");
+    VMobject out;
+    out.points = {point};
+    (*it->second->updaters[0])(out, 0);
+    return std::make_shared<VMobject>(out);
+}
+
 MobPtr ArrowVectorField(const FieldConfig& c) {
     return cached("ArrowVectorField\n" + field_key(c), [&] {
         Field field(c);
@@ -422,6 +502,13 @@ MobPtr ArrowVectorField(const FieldConfig& c) {
                     g->add(vect);
                 }
         g->set_opacity(c.opacity);
+        // what get_vector() needs later: the configuration, kept as a function on a hidden part (it turns a mobject that holds
+        // the point into the vector there)
+        auto maker = VMobject::make("VMobject");
+        FieldConfig cfg = c;
+        maker->updaters.push_back(std::make_shared<const std::function<void(VMobject&, double)>>(
+            [cfg](VMobject& out, double) { out = *field_vector(cfg, out.points.empty() ? Vec3() : out.points[0]); }));
+        g->hidden_parts["get_vector"] = maker;
         return g;
     });
 }
@@ -482,15 +569,16 @@ struct Pcg64 {
         state_lo = nl;
         step();
     }
-    double random() {
+    uint64_t next() {
         step();
         uint64_t x = state_hi ^ state_lo;
         unsigned rot = (unsigned)(state_hi >> 58);
-        uint64_t out = (x >> rot) | (x << ((64 - rot) & 63));
-        return (double)(out >> 11) * (1.0 / 9007199254740992.0);
+        return (x >> rot) | (x << ((64 - rot) & 63));
     }
+    double random() { return (double)(next() >> 11) * (1.0 / 9007199254740992.0); }
 };
 }  // namespace
+std::function<uint64_t()> numpy_pcg64(uint32_t seed) { auto g = std::make_shared<Pcg64>(seed); return [g] { return g->next(); }; }
 
 MobPtr StreamLines(const FieldConfig& c) {
     return cached("StreamLines\n" + field_key(c), [&] {
@@ -536,6 +624,13 @@ MobPtr StreamLines(const FieldConfig& c) {
                     line->stroke_width = c.stroke_width;
                     line->stroke_opacity = c.opacity;
                     if (c.single_color) line->stroke_color = c.color;
+                    else if (rz.lo != 0 || rz.stop != 0.5 || rz.step != 0.5) {
+                        // np.any(self.z_range != [0, 0.5, 0.5]): set_stroke([pos_to_color(p) for p in line.get_anchors()]), a gradient
+                        std::vector<Color> rows;
+                        for (size_t k = 0; k + 3 < line->points.size(); k += 4)
+                            for (size_t e : {k, k + 3}) { Color col = field->color_at(line->points[e]); col.a = c.opacity; rows.push_back(col); }
+                        if (!rows.empty()) line->set_stroke_rgbas(rows);
+                    }
                     else line->color_field = color_field;
                     g->add(line);
                 }
@@ -566,8 +661,10 @@ struct Isoline {
     std::deque<Cell> cells;
     std::deque<Tri> tris;
     std::map<std::pair<double, double>, Tri*> hanging;
+    double x_base = 0, x_factor = 1, y_base = 0, y_factor = 1;  // plot_implicit_curve: func(x_scale.function(x), y_scale.function(y))
 
-    VP at(double x, double y) const { return {x, y, fn.number(x, y)}; }
+    double value(double x, double y) const { return fn.number(scale_function(x_base, x_factor, x), scale_function(y_base, y_factor, y)); }
+    VP at(double x, double y) const { return {x, y, value(x, y)}; }
     VP midpoint(const VP& a, const VP& b) const { return at((a.x + b.x) / 2, (a.y + b.y) / 2); }
     VP intersect_zero(const VP& p1, const VP& p2) const {
         double denom = p1.val - p2.val, k1 = -p2.val / denom, k2 = p1.val / denom;
@@ -656,8 +753,8 @@ struct Isoline {
     VP edge_dual(const VP& p1, const VP& p2) const {
         if ((p1.val > 0) != (p2.val > 0)) return midpoint(p1, p2);
         const double dt = 0.01;
-        double df1 = fn.number(p1.x * (1 - dt) + p2.x * dt, p1.y * (1 - dt) + p2.y * dt);
-        double df2 = fn.number(p1.x * dt + p2.x * (1 - dt), p1.y * dt + p2.y * (1 - dt));
+        double df1 = value(p1.x * (1 - dt) + p2.x * dt, p1.y * (1 - dt) + p2.y * dt);
+        double df2 = value(p1.x * dt + p2.x * (1 - dt), p1.y * dt + p2.y * (1 - dt));
         if ((df1 > 0) == (df2 > 0)) return midpoint(p1, p2);
         return intersect_zero({p1.x, p1.y, df1}, {p2.x, p2.y, df2});
     }
@@ -715,25 +812,34 @@ struct Isoline {
 }  // namespace
 
 MobPtr ImplicitFunction(const std::string& func, std::vector<double> xr, std::vector<double> yr, int min_depth, int max_quads,
-                        bool use_smoothing) {
+                        bool use_smoothing, const std::array<double, 4>& scaling) {
     if (xr.size() < 2) xr = {-FRAME_X_RADIUS, FRAME_X_RADIUS};
     if (yr.size() < 2) yr = {-FRAME_Y_RADIUS, FRAME_Y_RADIUS};
     if (xr[1] <= xr[0] || yr[1] <= yr[0]) throw std::runtime_error("ImplicitFunction: empty range");
-    std::string key = "ImplicitFunction\n" + func + "\n" + key_of(xr) + key_of(yr) + key_of({(double)min_depth, (double)max_quads, use_smoothing ? 1.0 : 0.0});
+    std::string key = "ImplicitFunction\n" + func + "\n" + key_of(xr) + key_of(yr) + key_of({(double)min_depth, (double)max_quads, use_smoothing ? 1.0 : 0.0}) +
+                      key_of({scaling[0], scaling[1], scaling[2], scaling[3]});
     return cached(key, [&] {
         Lambda fn(func);
         if (fn.arity() != 2) throw std::runtime_error("ImplicitFunction: func must take two arguments (lambda x, y: ...)");
         Isoline iso{fn, (xr[1] - xr[0]) / 1000, (yr[1] - yr[0]) / 1000, {}, {}, {}};
+        iso.x_base = scaling[0]; iso.x_factor = scaling[1]; iso.y_base = scaling[2]; iso.y_factor = scaling[3];
         Cell* root = iso.build_tree(xr[0], yr[0], xr[1], yr[1], std::clamp(min_depth, 0, 10), max_quads);
         iso.inside(root);
         auto m = VMobject::make("ImplicitFunction");
         for (auto& curve : iso.trace()) {
-            if (curve.size() < 2) continue;
+            if (curve.empty()) continue;
+            // start_new_path(curve[0]), add_points_as_corners(curve[1:]): a curve of one point stays as that point, which the
+            // next start_new_path completes to a curve of no length
+            if (m->points.size() % 4 == 1) m->points.insert(m->points.end(), 3, m->points.back());
+            if (curve.size() < 2) { m->points.push_back(curve[0]); continue; }
             VMobject part;
             part.set_points_as_corners(curve);
             m->points.insert(m->points.end(), part.points.begin(), part.points.end());
         }
-        if (use_smoothing) m->make_smooth();
+        if (use_smoothing) {
+            if (m->points.size() % 4 == 1) m->points.pop_back();  // (a last single point is no subpath for change_anchor_mode)
+            m->make_smooth();
+        }
         return m;
     });
 }
@@ -817,6 +923,36 @@ MobPtr LabeledPolygram(const std::vector<std::vector<Vec3>>& vertex_groups, cons
 }
 
 // ------------------------------------------------------------------ Graph, DiGraph
+// A vertex as the key Manim has for it: 1 + 1 is 2, 'a' is a, a tuple (0, 1) stays a tuple (written "(0, 1)")
+std::string graph_key_name(const std::string& text) {
+    size_t a = text.find_first_not_of(" \t\r\n"), b = text.find_last_not_of(" \t\r\n");
+    if (a == std::string::npos) return std::string();
+    std::string t = text.substr(a, b - a + 1);
+    if (t.size() >= 2 && (t[0] == '"' || t[0] == '\'') && t.back() == t[0] && t.find(t[0], 1) == t.size() - 1) return t.substr(1, t.size() - 2);
+    if (t.size() >= 2 && t[0] == '(' && t.back() == ')') {
+        int depth = 0;
+        bool whole = true;  // (1, 2), not (1) + (2)
+        std::vector<std::string> items(1);
+        for (size_t i = 0; i < t.size(); ++i) {
+            char ch = t[i];
+            if (ch == '"' || ch == '\'') { size_t e = t.find(ch, i + 1); if (e == std::string::npos) e = t.size() - 1; items.back() += t.substr(i, e - i + 1); i = e; continue; }
+            if (ch == '(' || ch == '[') { if (depth++ == 0) continue; }
+            else if (ch == ')' || ch == ']') { if (--depth == 0) { if (i + 1 != t.size()) whole = false; continue; } }
+            if (ch == ',' && depth == 1) items.emplace_back(); else items.back() += ch;
+        }
+        if (whole && items.size() > 1) {
+            if (items.back().find_first_not_of(" \t\r\n") == std::string::npos) items.pop_back();  // (1,)
+            std::string r = "(";
+            for (size_t i = 0; i < items.size(); ++i) r += (i ? ", " : "") + graph_key_name(items[i]);
+            return r + ")";
+        }
+    }
+    if (t.find_first_of("+-*/%", 1) != std::string::npos && t.find_first_of("\"'") == std::string::npos) {
+        std::vector<double> v;
+        if (array_value("np.array([" + t + "])", v) && v.size() == 1 && std::isfinite(v[0])) return python_number_text(v[0], v[0] != std::floor(v[0]));
+    }
+    return t;
+}
 namespace {
 // networkx.rescale_layout: centred, the largest coordinate becomes `scale`
 void rescale_layout(std::vector<Vec3>& pos, double scale) {
@@ -825,7 +961,7 @@ void rescale_layout(std::vector<Vec3>& pos, double scale) {
     for (auto& p : pos) mean += p;
     mean = mean / (double)pos.size();
     double lim = 0;
-    for (auto& p : pos) { p -= mean; lim = std::max({lim, std::abs(p.x), std::abs(p.y)}); }
+    for (auto& p : pos) { p -= mean; lim = std::max({lim, std::abs(p.x), std::abs(p.y), std::abs(p.z)}); }
     if (lim > 0) for (auto& p : pos) p *= scale / lim;
 }
 
@@ -875,8 +1011,8 @@ std::vector<std::vector<std::string>> nested_names(const std::string& text) {
 std::vector<std::string> key_parts(const std::string& key) {
     std::string t = trim_text(key);
     std::vector<std::string> out;
-    if (!t.empty() && t[0] == '(') { for (auto& p : list_items(t)) out.push_back(unquote(p)); }
-    else out.push_back(unquote(t));
+    if (!t.empty() && t[0] == '(') { for (auto& p : list_items(t)) out.push_back(graph_key_name(p)); }
+    else out.push_back(graph_key_name(t));
     return out;
 }
 bool same_name(const std::string& a, const std::string& b) {
@@ -913,9 +1049,53 @@ double cfg_num(const GraphConfig& c, const char* key, double fallback) {
     return end == v.c_str() ? fallback : x;
 }
 
+// layout_config={"pos": {1: [0, 0], ...}} or {"dist": {1: {2: 3}}}: the entries of the dict, the keys as vertex names
+std::vector<std::pair<std::string, std::string>> cfg_dict(std::string text) {
+    std::vector<std::pair<std::string, std::string>> out;
+    size_t a = text.find('{'), b = text.rfind('}');
+    if (a == std::string::npos || b == std::string::npos || b < a) return out;
+    for (auto& item : list_items("[" + text.substr(a + 1, b - a - 1) + "]")) {
+        int depth = 0;
+        for (size_t i = 0; i < item.size(); ++i) {
+            char ch = item[i];
+            if (ch == '"' || ch == '\'') { size_t e = item.find(ch, i + 1); if (e == std::string::npos) break; i = e; continue; }
+            if (ch == '(' || ch == '[' || ch == '{') ++depth;
+            else if (ch == ')' || ch == ']' || ch == '}') --depth;
+            else if (ch == ':' && depth == 0) { out.push_back({graph_key_name(item.substr(0, i)), trim_text(item.substr(i + 1))}); break; }
+        }
+    }
+    return out;
+}
+Vec3 cfg_point(const std::string& text) {
+    size_t a = text.find_first_of("[("), b = text.find_last_of("])");
+    if (a == std::string::npos || b == std::string::npos) return {};
+    auto xyz = list_items(text.substr(a, b - a + 1));
+    auto at = [&](size_t i) { return i < xyz.size() ? std::atof(xyz[i].c_str()) : 0.0; };
+    return {at(0), at(1), at(2)};
+}
+bool cfg_3d(const GraphConfig& c) { return cfg_num(c, "dim", 2) == 3; }  // layout_config={"dim": 3}
+
+// numpy's sine or cosine of 32-bit numbers, bit by bit: the last digits of the circular layout, from which kamada_kawai starts
+float numpy_sincos(float x, bool cosine) {
+    const float q = std::nearbyint(x * 0.636619746685028076171875f);
+    float r = std::fma(q, -1.57079601287841796875f, x);
+    r = std::fma(q, -3.1391647326017846e-7f, r);
+    r = std::fma(q, -5.390302529957765e-15f, r);
+    const float r2 = r * r;
+    float c = std::fma(2.4372266125283204e-5f, r2, -1.388652017340064e-3f), s = std::fma(2.8404097065504175e-6f, r2, -1.9856491417158395e-4f);
+    c = std::fma(std::fma(std::fma(c, r2, 4.166661947965622e-2f), r2, -0.5f), r2, 1.0f);
+    s = std::fma(std::fma(s, r2, 8.333397097885609e-3f), r2, -0.16666667163372040f);
+    s = std::fma(s * r2, r, r);
+    const int quadrant = (int)q + (cosine ? 1 : 0);
+    const float v = quadrant & 1 ? c : s;
+    return quadrant & 2 ? -v : v;
+}
 std::vector<Vec3> circular_layout(size_t n, double scale) {
     std::vector<Vec3> pos(n);
-    for (size_t i = 0; i < n; ++i) pos[i] = n == 1 ? Vec3() : Vec3{std::cos(TAU * i / n), std::sin(TAU * i / n), 0};
+    for (size_t i = 0; n > 1 && i < n; ++i) {
+        const float theta = (float)(i * (1.0 / n) * 2 * PI);
+        pos[i] = Vec3{numpy_sincos(theta, true), numpy_sincos(theta, false), 0};
+    }
     rescale_layout(pos, scale);
     return pos;
 }
@@ -982,6 +1162,8 @@ std::vector<Vec3> random_layout(const LayoutInput& in) {
     return pos;
 }
 
+std::vector<size_t> python_set_order(const std::vector<std::string>& names, const std::vector<size_t>& items);
+
 std::vector<Vec3> multipartite_layout(const LayoutInput& in) {
     const GraphConfig& c = *in.cfg;
     if (c.partitions.empty()) throw std::runtime_error("Graph: the partite layout requires partitions parameter to contain the partition of the vertices");
@@ -999,7 +1181,8 @@ std::vector<Vec3> multipartite_layout(const LayoutInput& in) {
     std::vector<Vec3> pos(n);
     double width = (double)layers.size();
     size_t li = 0;
-    for (auto& [key, layer] : layers) {
+    for (auto& [key, members] : layers) {
+        const std::vector<size_t> layer = python_set_order(in.names, members);  // networkx.utils.groups: a side is a set
         double height = (double)layer.size();
         for (size_t j = 0; j < layer.size(); ++j) pos[layer[j]] = Vec3{(double)li - (width - 1) / 2, (double)j - (height - 1) / 2, 0};
         ++li;
@@ -1013,15 +1196,32 @@ std::vector<Vec3> spring_layout(const LayoutInput& in) {
     size_t n = in.names.size();
     std::vector<Vec3> pos(n);
     if (n <= 1) return pos;
+    const bool solid = cfg_3d(*in.cfg);
+    std::vector<std::pair<std::string, std::string>> given;  // pos={1: [0, 0]}: where vertices start; the others in its domain
+    double domain = 1;
+    if (cfg_has(*in.cfg, "pos")) {
+        given = cfg_dict(in.cfg->layout_config.at("pos"));
+        domain = -1e300;
+        for (auto& [name, p] : given) { Vec3 q = cfg_point(p); domain = std::max({domain, q.x, q.y, solid ? q.z : q.x}); }
+        if (domain == 0 || given.empty()) domain = 1;
+    }
+    auto start = [&](auto next) {
+        for (auto& p : pos) { p.x = next() * domain; p.y = next() * domain; if (solid) p.z = next() * domain; }
+    };
     if (cfg_has(*in.cfg, "seed")) {
         LegacyRandom rng((uint32_t)cfg_num(*in.cfg, "seed", 0));
-        for (auto& p : pos) { p.x = rng.rand(); p.y = rng.rand(); }
+        start([&] { return rng.rand(); });
     } else {  // Manim's start is random without a seed; evaluation here must give the same picture every time
         Pcg64 rng(0);
-        for (auto& p : pos) { p.x = rng.random(); p.y = rng.random(); }
+        start([&] { return rng.random(); });
     }
+    if (!given.empty() && cfg_has(*in.cfg, "center")) { Vec3 c = cfg_point(in.cfg->layout_config.at("center")); for (auto& p : pos) p += c; }
+    for (auto& [name, p] : given) for (size_t i = 0; i < n; ++i) if (same_name(name, in.names[i])) pos[i] = cfg_point(p);
+    std::vector<bool> held(n, false);
+    const bool fixed = cfg_has(*in.cfg, "fixed");
+    if (fixed) for (auto& name : list_items(in.cfg->layout_config.at("fixed"))) for (size_t i = 0; i < n; ++i) if (same_name(graph_key_name(name), in.names[i])) held[i] = true;
     int iterations = (int)cfg_num(*in.cfg, "iterations", 50);
-    double threshold = cfg_num(*in.cfg, "threshold", 1e-4), k = cfg_num(*in.cfg, "k", std::sqrt(1.0 / n));
+    double threshold = cfg_num(*in.cfg, "threshold", 1e-4), k = cfg_num(*in.cfg, "k", (fixed ? domain : 1) * std::sqrt(1.0 / n));
     double lox = 1e300, hix = -1e300, loy = 1e300, hiy = -1e300;
     for (auto& p : pos) { lox = std::min(lox, p.x); hix = std::max(hix, p.x); loy = std::min(loy, p.y); hiy = std::max(hiy, p.y); }
     double t = std::max(hix - lox, hiy - loy) * 0.1, dt = t / (iterations + 1);
@@ -1038,123 +1238,379 @@ std::vector<Vec3> spring_layout(const LayoutInput& in) {
         double moved = 0;
         for (size_t i = 0; i < n; ++i) {
             double length = disp[i].norm();
-            if (length < 0.01) length = 0.1;
-            Vec3 step = disp[i] * (t / length);
+            length = std::max(length, 0.01);  // np.clip(length, a_min=0.01)
+            Vec3 step = held[i] ? Vec3() : disp[i] * (t / length);
             pos[i] += step;
             moved += step.dot(step);
         }
         t -= dt;
         if (std::sqrt(moved) / n < threshold) break;
     }
-    rescale_layout(pos, in.scale);
+    if (!fixed) rescale_layout(pos, in.scale);
     return pos;
 }
 
-// the eigenvectors of a symmetric matrix (Jacobi rotations)
-void jacobi_eigen(std::vector<std::vector<double>> a, std::vector<double>& values, std::vector<std::vector<double>>& vectors) {
-    size_t n = a.size();
-    vectors.assign(n, std::vector<double>(n, 0.0));
-    for (size_t i = 0; i < n; ++i) vectors[i][i] = 1;
-    for (int sweep = 0; sweep < 100; ++sweep) {
-        double off = 0;
-        for (size_t i = 0; i < n; ++i) for (size_t j = i + 1; j < n; ++j) off += a[i][j] * a[i][j];
-        if (off < 1e-22) break;
-        for (size_t p = 0; p < n; ++p)
-            for (size_t q = p + 1; q < n; ++q) {
-                if (std::abs(a[p][q]) < 1e-300) continue;
-                double theta = (a[q][q] - a[p][p]) / (2 * a[p][q]);
-                double t = (theta >= 0 ? 1 : -1) / (std::abs(theta) + std::sqrt(theta * theta + 1));
-                double c = 1 / std::sqrt(t * t + 1), s = t * c;
-                for (size_t k = 0; k < n; ++k) {
-                    double akp = a[k][p], akq = a[k][q];
-                    a[k][p] = c * akp - s * akq; a[k][q] = s * akp + c * akq;
-                }
-                for (size_t k = 0; k < n; ++k) {
-                    double apk = a[p][k], aqk = a[q][k];
-                    a[p][k] = c * apk - s * aqk; a[q][k] = s * apk + c * aqk;
-                }
-                for (size_t k = 0; k < n; ++k) {
-                    double vkp = vectors[k][p], vkq = vectors[k][q];
-                    vectors[k][p] = c * vkp - s * vkq; vectors[k][q] = s * vkp + c * vkq;
+// numpy.linalg.eig of a symmetric matrix: LAPACK's dgeev step by step (dgebal, dgehd2, dlahqr, dtrevc), because the sign of an
+// eigenvector is whatever its reflections and rotations leave. values[j] belongs to the column vectors[.][j].
+void lapack_eig(std::vector<std::vector<double>> h, std::vector<double>& values, std::vector<std::vector<double>>& z) {
+    const int n = (int)h.size();
+    const double ulp = 2.220446049250313e-16, safmin = 2.2250738585072014e-308;
+    auto sign = [](double a, double b) { return std::copysign(std::abs(a), b); };
+    auto swap_both = [&](int a, int b) {
+        if (a == b) return;
+        for (int i = 0; i < n; ++i) std::swap(h[i][a], h[i][b]);
+        std::swap(h[a], h[b]);
+    };
+    // dgebal: a row without entries beside the diagonal (a vertex without edges) goes to the end; no scaling when symmetric
+    std::vector<int> moved(n);
+    for (int i = 0; i < n; ++i) moved[i] = i;
+    int ihi = n - 1;
+    for (bool again = true; again && ihi > 0;) {
+        again = false;
+        for (int i = ihi; i >= 0 && ihi > 0; --i) {
+            bool alone = true;
+            for (int j = 0; j <= ihi && alone; ++j) alone = i == j || h[i][j] == 0;
+            if (!alone) continue;
+            moved[ihi] = i;
+            swap_both(i, ihi);
+            again = true;
+            --ihi;
+        }
+    }
+    // dlarfg: the reflection that leaves only the first of the m numbers x
+    auto reflection = [&](double* x, int m) {
+        double norm = 0;
+        for (int i = 1; i < m; ++i) norm = std::hypot(norm, x[i]);
+        if (norm == 0) return 0.0;
+        double beta = -sign(std::hypot(x[0], norm), x[0]), tau = (beta - x[0]) / beta;
+        for (int i = 1; i < m; ++i) x[i] /= x[0] - beta;
+        x[0] = beta;
+        return tau;
+    };
+    // dgehd2 / dorghr: Hessenberg form, z the product of the reflections
+    z.assign(n, std::vector<double>(n, 0.0));
+    for (int i = 0; i < n; ++i) z[i][i] = 1;
+    for (int i = 0; i < ihi; ++i) {
+        const int m = ihi - i;
+        std::vector<double> v(m);
+        for (int k = 0; k < m; ++k) v[k] = h[i + 1 + k][i];
+        double tau = reflection(v.data(), m), beta = v[0];
+        v[0] = 1;
+        if (tau != 0) {
+            for (int r = 0; r <= ihi; ++r) {
+                double sum = 0;
+                for (int k = 0; k < m; ++k) sum += h[r][i + 1 + k] * v[k];
+                for (int k = 0; k < m; ++k) h[r][i + 1 + k] -= tau * sum * v[k];
+            }
+            for (int c = i + 1; c < n; ++c) {
+                double sum = 0;
+                for (int k = 0; k < m; ++k) sum += h[i + 1 + k][c] * v[k];
+                for (int k = 0; k < m; ++k) h[i + 1 + k][c] -= tau * sum * v[k];
+            }
+            for (int r = 0; r < n; ++r) {
+                double sum = 0;
+                for (int k = 0; k < m; ++k) sum += z[r][i + 1 + k] * v[k];
+                for (int k = 0; k < m; ++k) z[r][i + 1 + k] -= tau * sum * v[k];
+            }
+        }
+        h[i + 1][i] = beta;
+        for (int k = 2; k <= m; ++k) h[i + k][i] = 0;
+    }
+    // dlahqr: double shift QR, the rotations go into z
+    const double smlnum = safmin * ((ihi + 1) / ulp);
+    auto H = [&](int r, int c) -> double& { return h[r][c]; };
+    int deflations = 0;
+    for (int i = ihi; i >= 0;) {
+        int l = 0, its = 0;
+        const int most = 30 * std::max(10, ihi + 1);
+        for (; its <= most; ++its) {
+            int k = i;
+            for (; k > l; --k) {
+                double sub = std::abs(H(k, k - 1));
+                if (sub <= smlnum) break;
+                double tst = std::abs(H(k - 1, k - 1)) + std::abs(H(k, k));
+                if (tst == 0) { if (k >= 2) tst += std::abs(H(k - 1, k - 2)); if (k < ihi) tst += std::abs(H(k + 1, k)); }
+                if (sub <= ulp * tst) {
+                    double sup = std::abs(H(k - 1, k)), d = std::abs(H(k, k)), e = std::abs(H(k - 1, k - 1) - H(k, k));
+                    double ab = std::max(sub, sup), ba = std::min(sub, sup), aa = std::max(d, e), bb = std::min(d, e), s = aa + ab;
+                    if (ba * (ab / s) <= std::max(smlnum, ulp * (bb * (aa / s)))) break;
                 }
             }
+            l = k;
+            if (l > 0) H(l, l - 1) = 0;
+            if (l >= i - 1) break;
+            ++deflations;
+            double h11, h21, h12, h22;
+            if (deflations % 20 == 0) {
+                double s = std::abs(H(i, i - 1)) + std::abs(H(i - 1, i - 2));
+                h11 = h22 = 0.75 * s + H(i, i); h12 = -0.4375 * s; h21 = s;
+            } else if (deflations % 10 == 0) {
+                double s = std::abs(H(l + 1, l)) + std::abs(H(l + 2, l + 1));
+                h11 = h22 = 0.75 * s + H(l, l); h12 = -0.4375 * s; h21 = s;
+            } else { h11 = H(i - 1, i - 1); h21 = H(i, i - 1); h12 = H(i - 1, i); h22 = H(i, i); }
+            double s = std::abs(h11) + std::abs(h12) + std::abs(h21) + std::abs(h22), r1 = 0, r2 = 0, im = 0;
+            if (s != 0) {
+                h11 /= s; h21 /= s; h12 /= s; h22 /= s;
+                double tr = (h11 + h22) / 2, det = (h11 - tr) * (h22 - tr) - h12 * h21, disc = std::sqrt(std::abs(det));
+                if (det >= 0) { r1 = r2 = tr * s; im = disc * s; }
+                else { r1 = tr + disc; r2 = tr - disc; r1 = r2 = (std::abs(r1 - h22) <= std::abs(r2 - h22) ? r1 : r2) * s; }
+            }
+            double v[3] = {0, 0, 0};
+            int m = i - 2;
+            for (; m >= l; --m) {
+                double q = std::abs(H(m, m) - r2) + std::abs(im) + std::abs(H(m + 1, m)), h21s = H(m + 1, m) / q;
+                v[0] = h21s * H(m, m + 1) + (H(m, m) - r1) * ((H(m, m) - r2) / q) + im * (im / q);
+                v[1] = h21s * (H(m, m) + H(m + 1, m + 1) - r1 - r2);
+                v[2] = h21s * H(m + 2, m + 1);
+                q = std::abs(v[0]) + std::abs(v[1]) + std::abs(v[2]);
+                for (double& x : v) x /= q;
+                if (m == l) break;
+                double around = std::abs(H(m - 1, m - 1)) + std::abs(H(m, m)) + std::abs(H(m + 1, m + 1));
+                if (std::abs(H(m, m - 1)) * (std::abs(v[1]) + std::abs(v[2])) <= ulp * std::abs(v[0]) * around) break;
+            }
+            for (int c = m; c <= i - 1; ++c) {
+                const int nr = std::min(3, i - c + 1);
+                if (c > m) for (int q = 0; q < nr; ++q) v[q] = H(c + q, c - 1);
+                double tau = reflection(v, nr);
+                if (c > m) { H(c, c - 1) = v[0]; H(c + 1, c - 1) = 0; if (c < i - 1) H(c + 2, c - 1) = 0; }
+                else if (m > l) H(c, c - 1) *= 1 - tau;
+                const double v2 = v[1], v3 = nr == 3 ? v[2] : 0;
+                auto turn = [&](double& a, double& b, double* d) {
+                    double sum = a + v2 * b + (d ? v3 * *d : 0);
+                    a -= sum * tau; b -= sum * (tau * v2);
+                    if (d) *d -= sum * (tau * v3);
+                };
+                for (int j = c; j < n; ++j) turn(H(c, j), H(c + 1, j), nr == 3 ? &H(c + 2, j) : nullptr);
+                for (int j = 0; j <= std::min(c + 3, i); ++j) turn(H(j, c), H(j, c + 1), nr == 3 ? &H(j, c + 2) : nullptr);
+                for (int j = 0; j < n; ++j) turn(z[j][c], z[j][c + 1], nr == 3 ? &z[j][c + 2] : nullptr);
+            }
+        }
+        if (l == i - 1) {  // dlanv2: the last two rows in triangular form
+            double &a = H(i - 1, i - 1), &b = H(i - 1, i), &c = H(i, i - 1), &d = H(i, i), cs = 1, sn = 0;
+            if (c == 0) {}
+            else if (b == 0) { cs = 0; sn = 1; std::swap(a, d); b = -c; c = 0; }
+            else if (a - d != 0 || std::signbit(b) == std::signbit(c)) {
+                double temp = a - d, p = 0.5 * temp, bcmax = std::max(std::abs(b), std::abs(c));
+                double bcmis = std::min(std::abs(b), std::abs(c)) * sign(1, b) * sign(1, c);
+                double scale = std::max(std::abs(p), bcmax), q = (p / scale) * p + (bcmax / scale) * bcmis;
+                if (q >= 4 * ulp / 2) {
+                    q = p + sign(std::sqrt(scale) * std::sqrt(q), p);
+                    a = d + q; d -= (bcmax / q) * bcmis;
+                    double tau = std::hypot(c, q);
+                    cs = q / tau; sn = c / tau; b -= c; c = 0;
+                } else {
+                    double sigma = b + c, tau = std::hypot(sigma, temp);
+                    cs = std::sqrt(0.5 * (1 + std::abs(sigma) / tau)); sn = -(p / (tau * cs)) * sign(1, sigma);
+                    double aa = a * cs + b * sn, bb = -a * sn + b * cs, cc = c * cs + d * sn, dd = -c * sn + d * cs;
+                    a = aa * cs + cc * sn; b = bb * cs + dd * sn; c = -aa * sn + cc * cs; d = -bb * sn + dd * cs;
+                    temp = 0.5 * (a + d); a = d = temp;
+                    if (c != 0 && b == 0) { b = -c; c = 0; std::swap(cs, sn); cs = -cs; }
+                    else if (c != 0 && std::signbit(b) == std::signbit(c)) {
+                        double sab = std::sqrt(std::abs(b)), sac = std::sqrt(std::abs(c));
+                        p = sign(sab * sac, c); tau = 1 / std::sqrt(std::abs(b + c));
+                        a = temp + p; d = temp - p; b -= c; c = 0;
+                        double cs1 = sab * tau, sn1 = sac * tau, old = cs;
+                        cs = old * cs1 - sn * sn1; sn = old * sn1 + sn * cs1;
+                    }
+                }
+            }
+            auto rot = [&](double& x, double& y) { double t = cs * x + sn * y; y = cs * y - sn * x; x = t; };
+            for (int j = i + 1; j < n; ++j) rot(H(i - 1, j), H(i, j));
+            for (int j = 0; j < i - 1; ++j) rot(H(j, i - 1), H(j, i));
+            for (int j = 0; j < n; ++j) rot(z[j][i - 1], z[j][i]);
+        }
+        deflations = 0;
+        i = l - 1;
+        if (its > most) break;  // (does not converge: Manim raises)
     }
     values.resize(n);
-    for (size_t i = 0; i < n; ++i) values[i] = a[i][i];
+    for (int i = 0; i < n; ++i) values[i] = h[i][i];
+    // dtrevc: the eigenvectors of the triangular matrix, by back substitution, times z; dgebak; length 1
+    std::vector<std::vector<double>> out(n, std::vector<double>(n, 0.0));
+    for (int k = n - 1; k >= 0; --k) {
+        std::vector<double> x(n, 0.0);
+        x[k] = 1;
+        const double smin = std::max(ulp * std::abs(values[k]), safmin * (n / ulp));
+        for (int j = 0; j < k; ++j) x[j] = -h[j][k];
+        for (int j = k - 1; j >= 0; --j) {
+            double div = h[j][j] - values[k];
+            if (std::abs(div) < smin) div = smin;
+            x[j] /= div;
+            for (int r = 0; r < j; ++r) x[r] -= x[j] * h[r][j];
+        }
+        double norm = 0;
+        for (int r = 0; r < n; ++r) { for (int j = 0; j <= k; ++j) out[r][k] += z[r][j] * x[j]; norm = std::hypot(norm, out[r][k]); }
+        for (int r = 0; r < n; ++r) out[r][k] /= norm;
+    }
+    for (int i = ihi + 1; i < n; ++i) if (moved[i] != i) std::swap(out[i], out[moved[i]]);
+    z = out;
 }
 
 // networkx.spectral_layout: the eigenvectors of the Laplacian that belong to the two smallest non-zero eigenvalues
-// (their sign is arbitrary in networkx as well)
 std::vector<Vec3> spectral_layout(const LayoutInput& in) {
     size_t n = in.names.size();
     std::vector<Vec3> pos(n);
     if (n <= 2) return pos;  // networkx: no scaling for one or two vertices
-    std::vector<std::vector<double>> L(n, std::vector<double>(n, 0.0));
-    for (auto& e : in.edges) {
-        if (e.first == e.second) continue;
-        L[e.first][e.second] = L[e.second][e.first] = -1;
-    }
-    for (size_t i = 0; i < n; ++i) { double d = 0; for (size_t j = 0; j < n; ++j) if (j != i) d -= L[i][j]; L[i][i] = d; }
+    std::vector<std::vector<double>> A(n, std::vector<double>(n, 0.0)), L(n, std::vector<double>(n, 0.0));
+    for (auto& e : in.edges) { A[e.first][e.second] = 1; if (!in.directed) A[e.second][e.first] = 1; }
+    for (size_t i = 0; i < n; ++i)
+        for (size_t j = 0; j < n; ++j) if (j != i) { L[i][j] = -(in.directed ? A[i][j] + A[j][i] : A[i][j]); L[i][i] -= L[i][j]; }
+    for (auto& row : L) for (double& x : row) x += 0.0;  // no -0
     std::vector<double> values;
     std::vector<std::vector<double>> vectors;
-    jacobi_eigen(L, values, vectors);
+    lapack_eig(L, values, vectors);
     std::vector<size_t> order(n);
     for (size_t i = 0; i < n; ++i) order[i] = i;
     std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return values[a] < values[b]; });
-    for (size_t i = 0; i < n; ++i) { pos[i].x = vectors[i][order[1]]; pos[i].y = vectors[i][order[2]]; }
+    const bool solid = cfg_3d(*in.cfg) && n > 3;
+    for (size_t i = 0; i < n; ++i) { pos[i].x = vectors[i][order[1]]; pos[i].y = vectors[i][order[2]]; if (solid) pos[i].z = vectors[i][order[3]]; }
     rescale_layout(pos, in.scale);
     return pos;
 }
 
-// networkx.kamada_kawai_layout: L-BFGS on the stress energy, started from the circular layout
+// The step length of MINPACK-2's dcsrch / dcstep (More and Thuente), as L-BFGS-B uses it: ftol 1e-3, gtol 0.9, xtol 0.1.
+// `phi(step, slope)` gives the cost at a step. False when no step was found in 20 tries.
+bool more_thuente(double f0, double g0, double& stp, double stpmax, const std::function<double(double, double&)>& phi) {
+    const double ftol = 1e-3, gtol = 0.9, xtol = 0.1;
+    bool brackt = false;
+    int stage = 1;
+    const double gtest = ftol * g0;
+    double width = stpmax, width1 = 2 * width, stx = 0, fx = f0, gx = g0, sty = 0, fy = f0, gy = g0, stmin = 0, stmax = stp + 4 * stp;
+    auto step = [&](double& dx, double& dy, double& vx, double& vy, double fp, double dp) {  // dcstep
+        const double sgnd = dp * (dx / std::abs(dx));
+        double stpf;
+        if (fp > vx) {
+            double theta = 3 * (vx - fp) / (stp - stx) + dx + dp, s = std::max({std::abs(theta), std::abs(dx), std::abs(dp)});
+            double gamma = s * std::sqrt((theta / s) * (theta / s) - (dx / s) * (dp / s));
+            if (stp < stx) gamma = -gamma;
+            double r = ((gamma - dx) + theta) / (((gamma - dx) + gamma) + dp), stpc = stx + r * (stp - stx);
+            double stpq = stx + ((dx / ((vx - fp) / (stp - stx) + dx)) / 2) * (stp - stx);
+            stpf = std::abs(stpc - stx) < std::abs(stpq - stx) ? stpc : stpc + (stpq - stpc) / 2;
+            brackt = true;
+        } else if (sgnd < 0) {
+            double theta = 3 * (vx - fp) / (stp - stx) + dx + dp, s = std::max({std::abs(theta), std::abs(dx), std::abs(dp)});
+            double gamma = s * std::sqrt((theta / s) * (theta / s) - (dx / s) * (dp / s));
+            if (stp > stx) gamma = -gamma;
+            double r = ((gamma - dp) + theta) / (((gamma - dp) + gamma) + dx), stpc = stp + r * (stx - stp);
+            double stpq = stp + (dp / (dp - dx)) * (stx - stp);
+            stpf = std::abs(stpc - stp) > std::abs(stpq - stp) ? stpc : stpq;
+            brackt = true;
+        } else if (std::abs(dp) < std::abs(dx)) {
+            double theta = 3 * (vx - fp) / (stp - stx) + dx + dp, s = std::max({std::abs(theta), std::abs(dx), std::abs(dp)});
+            double gamma = s * std::sqrt(std::max(0.0, (theta / s) * (theta / s) - (dx / s) * (dp / s)));
+            if (stp > stx) gamma = -gamma;
+            double r = ((gamma - dp) + theta) / ((gamma + (dx - dp)) + gamma);
+            double stpc = r < 0 && gamma != 0 ? stp + r * (stx - stp) : stp > stx ? stmax : stmin;
+            double stpq = stp + (dp / (dp - dx)) * (stx - stp);
+            if (brackt) {
+                stpf = std::abs(stpc - stp) < std::abs(stpq - stp) ? stpc : stpq;
+                double edge = stp + 0.66 * (sty - stp);
+                stpf = stp > stx ? std::min(edge, stpf) : std::max(edge, stpf);
+            } else {
+                stpf = std::abs(stpc - stp) > std::abs(stpq - stp) ? stpc : stpq;
+                stpf = std::max(stmin, std::min(stmax, stpf));
+            }
+        } else if (brackt) {
+            double theta = 3 * (fp - vy) / (sty - stp) + dy + dp, s = std::max({std::abs(theta), std::abs(dy), std::abs(dp)});
+            double gamma = s * std::sqrt((theta / s) * (theta / s) - (dy / s) * (dp / s));
+            if (stp > sty) gamma = -gamma;
+            double r = ((gamma - dp) + theta) / (((gamma - dp) + gamma) + dy);
+            stpf = stp + r * (sty - stp);
+        } else stpf = stp > stx ? stmax : stmin;
+        if (fp > vx) { sty = stp; vy = fp; dy = dp; }
+        else {
+            if (sgnd < 0) { sty = stx; vy = vx; dy = dx; }
+            stx = stp; vx = fp; dx = dp;
+        }
+        stp = stpf;
+    };
+    for (int tries = 0; tries < 20; ++tries) {
+        double g = 0, f = phi(stp, g), ft = f0 + stp * gtest;
+        if (stage == 1 && f <= ft && g >= 0) stage = 2;
+        if (f <= ft && std::abs(g) <= gtol * -g0) return true;
+        if (brackt && (stp <= stmin || stp >= stmax)) return true;                       // (warnings: the step is taken)
+        if (brackt && stmax - stmin <= xtol * stmax) return true;
+        if (stp == stpmax && f <= ft && g <= gtest) return true;
+        if (stp == 0 && (f > ft || g >= gtest)) return true;
+        if (stage == 1 && f <= fx && f > ft) {
+            double vx = fx - stx * gtest, vy = fy - sty * gtest, dx = gx - gtest, dy = gy - gtest;
+            step(dx, dy, vx, vy, f - stp * gtest, g - gtest);
+            fx = vx + stx * gtest; fy = vy + sty * gtest; gx = dx + gtest; gy = dy + gtest;
+        } else step(gx, gy, fx, fy, f, g);
+        if (brackt) {
+            if (std::abs(sty - stx) >= 0.66 * width1) stp = stx + 0.5 * (sty - stx);
+            width1 = width;
+            width = std::abs(sty - stx);
+            stmin = std::min(stx, sty); stmax = std::max(stx, sty);
+        } else { stmin = stp + 1.1 * (stp - stx); stmax = stp + 4 * (stp - stx); }
+        stp = std::min(std::max(stp, 0.0), stpmax);
+        if (brackt && (stp <= stmin || stp >= stmax || stmax - stmin <= xtol * stmax)) stp = stx;
+    }
+    return false;
+}
+
+// networkx.kamada_kawai_layout: the stress energy, from the circular layout, minimised like scipy's L-BFGS-B without bounds
 std::vector<Vec3> kamada_kawai_layout(const LayoutInput& in) {
     size_t n = in.names.size();
+    const bool solid = cfg_3d(*in.cfg);
     std::vector<Vec3> pos = circular_layout(n, 1);
-    if (n <= 1) return pos;
+    if (n == 0) return pos;
+    if (solid) { Pcg64 rng(0); for (auto& p : pos) { p.x = rng.random(); p.y = rng.random(); p.z = rng.random(); } }  // (random in networkx)
+    if (cfg_has(*in.cfg, "pos"))
+        for (auto& [name, p] : cfg_dict(in.cfg->layout_config.at("pos"))) for (size_t i = 0; i < n; ++i) if (same_name(name, in.names[i])) pos[i] = cfg_point(p);
     std::vector<std::vector<double>> dist(n, std::vector<double>(n, 1e6));
-    std::vector<std::vector<size_t>> adj(n);
-    for (auto& e : in.edges) { adj[e.first].push_back(e.second); if (!in.directed) adj[e.second].push_back(e.first); }
-    for (size_t s = 0; s < n; ++s) {
-        std::deque<size_t> q{s};
-        dist[s][s] = 0;
-        while (!q.empty()) {
-            size_t u = q.front(); q.pop_front();
-            for (size_t v : adj[u]) if (dist[s][v] > 5e5) { dist[s][v] = dist[s][u] + 1; q.push_back(v); }
+    if (cfg_has(*in.cfg, "dist")) {  // the wanted distances {1: {2: 1}}; a pair that is not in it stays at 1e6
+        for (auto& [a, row] : cfg_dict(in.cfg->layout_config.at("dist")))
+            for (auto& [b, d] : cfg_dict(row))
+                for (size_t i = 0; i < n; ++i) for (size_t j = 0; j < n; ++j) if (same_name(a, in.names[i]) && same_name(b, in.names[j])) dist[i][j] = std::atof(d.c_str());
+    } else {
+        std::vector<std::vector<size_t>> adj(n);
+        for (auto& e : in.edges) { adj[e.first].push_back(e.second); if (!in.directed) adj[e.second].push_back(e.first); }
+        for (size_t s = 0; s < n; ++s) {
+            std::deque<size_t> q{s};
+            dist[s][s] = 0;
+            while (!q.empty()) {
+                size_t u = q.front(); q.pop_front();
+                for (size_t v : adj[u]) if (dist[s][v] > 5e5) { dist[s][v] = dist[s][u] + 1; q.push_back(v); }
+            }
         }
     }
     std::vector<std::vector<double>> inv(n, std::vector<double>(n));
     for (size_t i = 0; i < n; ++i) for (size_t j = 0; j < n; ++j) inv[i][j] = 1.0 / (dist[i][j] + (i == j ? 1e-3 : 0.0));
     const double meanweight = 1e-3;
-    auto cost = [&](const std::vector<double>& x, std::vector<double>& grad) {
+    const size_t dim = solid ? 3 : 2;
+    using Numbers = std::vector<double>;
+    auto cost = [&](const Numbers& x, Numbers& grad) {
         double c = 0;
-        grad.assign(2 * n, 0.0);
+        grad.assign(dim * n, 0.0);
         for (size_t i = 0; i < n; ++i)
             for (size_t j = 0; j < n; ++j) {
                 if (i == j) continue;
-                double dx = x[2 * i] - x[2 * j], dy = x[2 * i + 1] - x[2 * j + 1];
-                double sep = std::hypot(dx, dy), off = sep * inv[i][j] - 1.0;
+                double delta[3] = {0, 0, 0}, sq = 0;
+                for (size_t a = 0; a < dim; ++a) { delta[a] = x[dim * i + a] - x[dim * j + a]; sq += delta[a] * delta[a]; }
+                double sep = std::sqrt(sq), off = sep * inv[i][j] - 1.0;
                 c += 0.5 * off * off;
                 if (sep == 0) continue;
                 double f = inv[i][j] * off / sep;
-                grad[2 * i] += dx * f; grad[2 * i + 1] += dy * f;
-                grad[2 * j] -= dx * f; grad[2 * j + 1] -= dy * f;
+                for (size_t a = 0; a < dim; ++a) { grad[dim * i + a] += delta[a] * f; grad[dim * j + a] -= delta[a] * f; }
             }
-        double sx = 0, sy = 0;
-        for (size_t i = 0; i < n; ++i) { sx += x[2 * i]; sy += x[2 * i + 1]; }
-        c += 0.5 * meanweight * (sx * sx + sy * sy);
-        for (size_t i = 0; i < n; ++i) { grad[2 * i] += meanweight * sx; grad[2 * i + 1] += meanweight * sy; }
+        for (size_t a = 0; a < dim; ++a) {
+            double sum = 0;
+            for (size_t i = 0; i < n; ++i) sum += x[dim * i + a];
+            c += 0.5 * meanweight * sum * sum;
+            for (size_t i = 0; i < n; ++i) grad[dim * i + a] += meanweight * sum;
+        }
         return c;
     };
-    std::vector<double> x(2 * n), g, xn, gn;
-    for (size_t i = 0; i < n; ++i) { x[2 * i] = pos[i].x; x[2 * i + 1] = pos[i].y; }
+    Numbers x(dim * n), g;
+    for (size_t i = 0; i < n; ++i) { x[dim * i] = pos[i].x; x[dim * i + 1] = pos[i].y; if (solid) x[dim * i + 2] = pos[i].z; }
     double f = cost(x, g);
-    std::vector<std::vector<double>> S, Y;
-    auto dotp = [](const std::vector<double>& a, const std::vector<double>& b) { double s = 0; for (size_t i = 0; i < a.size(); ++i) s += a[i] * b[i]; return s; };
-    for (int iter = 0; iter < 1000; ++iter) {
-        double gmax = 0;
-        for (double v : g) gmax = std::max(gmax, std::abs(v));
-        if (gmax < 1e-5) break;
-        std::vector<double> d = g, alpha(S.size());  // two-loop recursion
+    std::vector<Numbers> S, Y;  // the last ten steps and changes of the gradient
+    auto dotp = [](const Numbers& a, const Numbers& b) { double s = 0; for (size_t i = 0; i < a.size(); ++i) s += a[i] * b[i]; return s; };
+    auto largest = [](const Numbers& a) { double m = 0; for (double v : a) m = std::max(m, std::abs(v)); return m; };
+    const double eps = 2.220446049250313e-16, ftol = 2.2204460492503131e-9;
+    for (int iter = 0; iter < 15000 && largest(g) > 1e-5; ++iter) {
+        Numbers d = g, alpha(S.size());  // two-loop recursion
         for (size_t i = S.size(); i-- > 0;) {
             alpha[i] = dotp(S[i], d) / dotp(Y[i], S[i]);
             for (size_t k = 0; k < d.size(); ++k) d[k] -= alpha[i] * Y[i][k];
@@ -1165,26 +1621,31 @@ std::vector<Vec3> kamada_kawai_layout(const LayoutInput& in) {
             for (size_t k = 0; k < d.size(); ++k) d[k] += S[i][k] * (alpha[i] - beta);
         }
         for (double& v : d) v = -v;
-        double slope = dotp(g, d);
-        if (slope >= 0) { S.clear(); Y.clear(); d = g; for (double& v : d) v = -v; slope = -dotp(g, g); }
-        double step = S.empty() ? std::min(1.0, 1.0 / std::max(gmax, 1e-12)) : 1.0, fn = f;
-        int tries = 0;
-        for (; tries < 40; ++tries) {
-            xn = x;
-            for (size_t k = 0; k < x.size(); ++k) xn[k] += step * d[k];
+        const double slope = dotp(g, d);
+        double step = iter == 0 ? std::min(1.0 / std::sqrt(dotp(d, d)), 1e10) : 1.0, fn = f, gd = slope;
+        Numbers xn = x, gn = g;
+        bool found = slope < 0 && more_thuente(f, slope, step, 1e10, [&](double t, double& at) {
+            for (size_t k = 0; k < x.size(); ++k) xn[k] = x[k] + t * d[k];
             fn = cost(xn, gn);
-            if (fn <= f + 1e-4 * step * slope) break;
-            step *= 0.5;
+            at = gd = dotp(gn, d);
+            return fn;
+        });
+        if (!found) {  // begin again with the steepest descent, or give up when it was that
+            if (S.empty()) break;
+            S.clear(); Y.clear();
+            continue;
         }
-        if (tries == 40) break;
-        std::vector<double> s(x.size()), y(x.size());
-        for (size_t k = 0; k < x.size(); ++k) { s[k] = xn[k] - x[k]; y[k] = gn[k] - g[k]; }
-        if (dotp(s, y) > 1e-12) { S.push_back(s); Y.push_back(y); if (S.size() > 10) { S.erase(S.begin()); Y.erase(Y.begin()); } }
-        double drop = f - fn;
+        Numbers s(x.size()), y(x.size());
+        for (size_t k = 0; k < x.size(); ++k) { s[k] = step * d[k]; y[k] = gn[k] - g[k]; }
+        const double drop = f - fn, most = std::max({std::abs(f), std::abs(fn), 1.0});
         x = xn; g = gn; f = fn;
-        if (drop <= 2.2e-9 * std::max(std::abs(f), 1.0)) break;
+        if (largest(g) <= 1e-5 || drop <= ftol * most) break;
+        if ((gd - slope) * step > eps * -slope * step) {
+            S.push_back(s); Y.push_back(y);
+            if (S.size() > 10) { S.erase(S.begin()); Y.erase(Y.begin()); }
+        }
     }
-    for (size_t i = 0; i < n; ++i) pos[i] = Vec3{x[2 * i], x[2 * i + 1], 0};
+    for (size_t i = 0; i < n; ++i) pos[i] = Vec3{x[dim * i], x[dim * i + 1], solid ? x[dim * i + 2] : 0};
     rescale_layout(pos, in.scale);
     return pos;
 }
@@ -1279,6 +1740,10 @@ std::vector<Vec3> tree_layout(const LayoutInput& in) {
     if (cfg_has(c, "vertex_spacing")) {
         auto sp = list_items(c.layout_config.at("vertex_spacing"));
         if (sp.size() >= 2) { sfx = std::atof(sp[0].c_str()); sfy = std::atof(sp[1].c_str()); }
+    } else if (c.layout_scale_pair.size() >= 2) {  // scale=(3, 2): each direction to its own size (None, nan here: as it is)
+        double s0 = c.layout_scale_pair[0], s1 = c.layout_scale_pair[1];
+        sfx = !std::isnan(s0) && width > 0 ? 2 * s0 / width : 1;
+        sfy = !std::isnan(s1) && height > 0 ? 2 * s1 / height : 1;
     } else if (width > 0 || height > 0) sfx = sfy = 2 * in.scale / std::max(width, height);
     std::vector<Vec3> out(n);
     for (auto& [v, p] : pos) out[v] = Vec3{(p.first - center.x) * sfx, (p.second - center.y) * sfy, 0};
@@ -1361,6 +1826,23 @@ struct PySet {
     }
     int first() const { for (auto& e : table) if (e.state == 1) return e.key; return -1; }
 };
+
+// The order Python goes through set(items) in. Only for whole numbers: the hash of a string is another one at every run
+// of Python, so those keep the order they were added in.
+std::vector<size_t> python_set_order(const std::vector<std::string>& names, const std::vector<size_t>& items) {
+    std::vector<int64_t> hashes(names.size(), 0);
+    for (size_t k : items) {
+        char* end = nullptr;
+        const long long v = std::strtoll(names[k].c_str(), &end, 10);
+        if (names[k].empty() || *end) return items;
+        hashes[k] = v == -1 ? -2 : (int64_t)v;
+    }
+    PySet set(&hashes);
+    for (size_t k : items) set.add((int)k);
+    std::vector<size_t> out;
+    for (auto& e : set.table) if (e.state == 1) out.push_back((size_t)e.key);
+    return out;
+}
 
 struct PlanarEmbedding {
     struct Half { int cw = -1, ccw = -1; };
@@ -1984,8 +2466,9 @@ MobPtr graph_item(const VMobject& g, const std::string& key) {
     auto parts = key_parts(key);
     size_t n = info->vertices.size();
     long vi = -1, ei = -1;
-    if (parts.size() == 1) for (size_t i = 0; i < n && vi < 0; ++i) if (same_name(info->vertices[i], parts[0])) vi = (long)i;
-    if (parts.size() == 2)
+    const std::string whole = graph_key_name(key);  // (a vertex may be a tuple itself)
+    for (size_t i = 0; i < n && vi < 0; ++i) if (same_name(info->vertices[i], whole)) vi = (long)i;
+    if (vi < 0 && parts.size() == 2)
         for (size_t i = 0; i < info->edges.size() && ei < 0; ++i)
             if (same_name(info->edges[i].first, parts[0]) && same_name(info->edges[i].second, parts[1])) ei = (long)i;
     if (info->part == 1) {
@@ -2038,7 +2521,6 @@ void graph_update_edges(VMobject& g) {
         for (auto it = edge.submobjects.begin(); it != edge.submobjects.end(); ++it)
             if (is_arrow_tip(**it)) { tip = *it; edge.submobjects.erase(it); break; }
         Vec3 dir = (v.get_center() - u.get_center()).normalized();
-        if (dir.norm() == 0) { edge.points = Line(u.get_center(), v.get_center())->points; if (tip) edge.add(tip); continue; }
         edge.points = Line(boundary_point(u, dir), boundary_point(v, -dir))->points;
         if (tip) add_tip(edge, tip, false);
     }
@@ -2064,16 +2546,19 @@ void graph_style(VMobject& m, const GraphKwargs& kw, const char* what) {
 }
 // the Dot (or LabeledDot) of a vertex, at the origin; `kw` are its vertex_config options
 MobPtr graph_make_vertex(const GraphConfig& c, const std::string& name, const GraphKwargs& kw) {
-    bool any_labels = c.labels || !c.label_mobjects.empty();
+    for (auto& [k, m] : c.vertex_mobjects) if (m && same_name(k, name)) return m;  // self.vertices.update(vertex_mobjects)
+    bool any_labels = c.labels || !c.label_mobjects.empty() || !c.label_built.empty();
+    if (!c.vertex_type.empty() && c.vertex_type != "Dot" && c.make && !(any_labels && c.vertex_type == "LabeledDot")) return c.make(c.vertex_type, kw, nullptr, nullptr);
     MobPtr label;
     auto lm = c.label_mobjects.find(name);
-    if (lm != c.label_mobjects.end()) {
+    for (auto& [k, m] : c.label_built) if (m && same_name(k, name)) label = m;
+    if (label) {}
+    else if (lm != c.label_mobjects.end()) {
         const auto& spec = lm->second;
         label = spec[0] == "Text" ? Text(spec[1]) : spec[0] == "Tex" ? Tex({spec[1]}) : MathTex({spec[1]});
         if (!spec[2].empty()) label->set_color(parse_color(spec[2]));
     } else if (c.labels) {
-        label = MathTex({name});
-        label->set_color(c.label_fill_color);
+        label = MathTex({name}, 48, "align*", " ", {}, {}, c.label_fill_color);  // MathTex(v, color=label_fill_color)
     }
     double radius = kw.count("radius") ? graph_number(kw.at("radius")) : -1;
     MobPtr dot;
@@ -2104,10 +2589,18 @@ MobPtr graph_make_edge(const GraphConfig& c, const VMobject& du, const VMobject&
     double buff = kw.count("buff") ? graph_number(kw.at("buff")) : 0, path_arc = kw.count("path_arc") ? graph_number(kw.at("path_arc")) : 0;
     Vec3 a = du.get_center(), b = dv.get_center();
     Vec3 dir = (b - a).normalized();
-    bool arrow = c.directed && dir.norm() != 0;
+    bool arrow = c.directed;  // (a loop (v, v): the direction is zero, get_boundary_point gives the first point of the vertex for both ends)
     // DiGraph: from the rim of one vertex to the rim of the other (Mobject.get_boundary_point), then Line.add_tip()
-    MobPtr edge = arrow ? Line(boundary_point(du, dir), boundary_point(dv, -dir), buff, path_arc) : Line(a, b, buff, path_arc);
-    graph_style(*edge, kw, "edge_config");
+    MobPtr edge;
+    if (!c.edge_type.empty() && c.edge_type != "Line" && c.make) {  // edge_type(start=, end=, z_index=-1, **edge_config)
+        Vec3 from = arrow ? boundary_point(du, dir) : a, to = arrow ? boundary_point(dv, -dir) : b;
+        GraphKwargs with = kw;
+        if (!with.count("z_index")) with["z_index"] = "-1";  // (the class decides what of it reaches its parts: the dashes of a DashedLine)
+        edge = c.make(c.edge_type, with, &from, &to);
+    } else {
+        edge = arrow ? Line(boundary_point(du, dir), boundary_point(dv, -dir), buff, path_arc) : Line(a, b, buff, path_arc);
+        graph_style(*edge, kw, "edge_config");
+    }
     if (!kw.count("z_index")) edge->z_index = -1;  // only the line: the tip stays on layer 0
     if (arrow) {
         std::string shape;
@@ -2136,7 +2629,12 @@ std::vector<Vec3> graph_layout(const GraphConfig& c, const std::vector<std::stri
     LayoutInput in;
     in.names = names; in.edges = edges; in.directed = c.directed; in.scale = c.layout_scale; in.cfg = &c;
     const std::string& l = c.layout;
-    if (l == "circular") pos = circular_layout(n, c.layout_scale);
+    // layout_scale=(3, 1.5): networkx' rescale_layout multiplies each column by its own factor (pos *= scale / lim); the tree
+    // layout reads the tuple itself, shell and random cannot work with one (Manim raises)
+    const bool pair_scale = c.layout_scale_pair.size() >= 2 && l != "tree";
+    if (pair_scale && (l == "shell" || l == "random")) throw std::runtime_error("Graph: the " + l + " layout needs a number as layout_scale");
+    if (pair_scale) in.scale = 1;
+    if (l == "circular") pos = circular_layout(n, in.scale);
     else if (l == "shell") pos = shell_layout(in);
     else if (l == "spring") pos = spring_layout(in);
     else if (l == "spiral") pos = spiral_layout(in);
@@ -2147,6 +2645,15 @@ std::vector<Vec3> graph_layout(const GraphConfig& c, const std::vector<std::stri
     else if (l == "kamada_kawai") pos = kamada_kawai_layout(in);
     else if (l == "planar") pos = planar_layout(in);
     else throw std::runtime_error("Graph: the layout '" + l + "' is not available in the C++ engine (circular, kamada_kawai, partite, planar, random, shell, spectral, spiral, spring, tree or a dict of positions)");
+    if (pair_scale && !(l == "spring" && cfg_has(c, "fixed")))
+        for (auto& q : pos) { q.x *= c.layout_scale_pair[0]; q.y *= c.layout_scale_pair[1]; if (c.layout_scale_pair.size() > 2) q.z *= c.layout_scale_pair[2]; }
+    if (cfg_has(c, "center") && l != "tree") {  // layout_config={"center": [1, 1]}: networkx adds it after the scaling (random: before Manim's own)
+        Vec3 center = cfg_point(c.layout_config.at("center"));
+        const bool free = l != "spring" || !cfg_has(c, "fixed") || n <= 1;  // spring with fixed vertices stays as it is
+        if (l == "spectral" && n == 2) pos[1] = center * 2;
+        else if (free) for (auto& q : pos) q += l == "random" ? center * (2 * c.layout_scale) : center;
+    }
+    if (l == "partite" && cfg_has(c, "align") && unquote(c.layout_config.at("align")) == "horizontal") for (auto& q : pos) std::swap(q.x, q.y);  // pos[:, ::-1]
     return pos;
 }
 std::vector<std::pair<size_t, size_t>> graph_edge_indices(const GraphInfo& info) {
@@ -2195,6 +2702,8 @@ std::vector<GraphNewVertex> graph_create_vertices(const VMobject& g, const Graph
         vc.labels = c.labels;
         vc.label_fill_color = c.label_fill_color;
         vc.label_mobjects = c.label_mobjects;
+        vc.label_built = c.label_built;
+        vc.vertex_type = c.vertex_type; vc.make = c.make; vc.vertex_mobjects = c.vertex_mobjects;  // (of the call: Manim's default is Dot again)
         // _create_vertex: the graph's default_vertex_config, then the options of the call
         auto own = c.vertex_config.find(name);
         vc.default_vertex_config = merged(base.default_vertex_config, own != c.vertex_config.end() ? own->second : c.default_vertex_config);
@@ -2251,6 +2760,7 @@ std::vector<MobPtr> graph_add_edges(VMobject& g, const GraphConfig& c) {
         long u = graph_vertex_index(*info, e.first), v = graph_vertex_index(*info, e.second);
         GraphConfig ec;  // _add_edge: Line(start, end, z_index=-1, **edge_config), the graph's default_edge_config updated by the call
         ec.directed = false;  // Manim's default edge_type is Line, also in a DiGraph: no tip
+        ec.edge_type = c.edge_type; ec.make = c.make;
         GraphConfig base = info->config ? *info->config : GraphConfig();
         auto own = c.edge_config.find(e);
         ec.default_edge_config = merged(merged(base.default_edge_config, c.default_edge_config), own != c.edge_config.end() ? own->second : GraphKwargs());
@@ -2366,59 +2876,48 @@ MobPtr Graph(const GraphConfig& c) {
 namespace {
 using Curve = std::array<Vec3, 4>;
 
-// Non-zero winding number of p in the closed shape (the curves as polylines)
-bool inside(const std::vector<Curve>& shape, const Vec3& p) {
-    int winding = 0;
-    const int N = 24;
-    for (auto& c : shape) {
-        Vec3 prev = c[0];
-        for (int k = 1; k <= N; ++k) {
-            Vec3 q = k == N ? c[3] : bezier(c[0], c[1], c[2], c[3], (double)k / N);
-            double cross = (q.x - prev.x) * (p.y - prev.y) - (p.x - prev.x) * (q.y - prev.y);
-            if (prev.y <= p.y) { if (q.y > p.y && cross > 0) ++winding; }
-            else if (q.y <= p.y && cross < 0) --winding;
-            prev = q;
-        }
+void box(const Curve& c, double& x0, double& y0, double& x1, double& y1);
+void halves(const Curve& c, Curve& l, Curve& r);
+// Winding number of the closed curves around p (Skia's paths are filled by the non-zero rule, the direction counts). A curve
+// counts as its chord wherever p is outside the box of its control points, and is halved where p is inside.
+int curve_winding(const Curve& c, const Vec3& p, int depth) {
+    double x0, y0, x1, y1;
+    box(c, x0, y0, x1, y1);
+    if (p.y < y0 || p.y >= y1 || p.x > x1) return 0;
+    if (p.x < x0 || depth > 48 || std::max(x1 - x0, y1 - y0) < 1e-13) {
+        const Vec3 &a = c[0], &b = c[3];
+        double cross = (b.x - a.x) * (p.y - a.y) - (p.x - a.x) * (b.y - a.y);
+        if (a.y <= p.y) return b.y > p.y && (p.x < x0 || cross > 0) ? 1 : 0;
+        return b.y <= p.y && (p.x < x0 || cross < 0) ? -1 : 0;
     }
-    return winding != 0;
+    Curve l, r;
+    halves(c, l, r);
+    return curve_winding(l, p, depth + 1) + curve_winding(r, p, depth + 1);
+}
+int winding(const std::vector<Curve>& shape, const Vec3& p) {
+    int w = 0;
+    for (auto& c : shape) w += curve_winding(c, p, 0);
+    return w;
 }
 
-
-// Skia's fix_winding: every outer loop runs counter-clockwise and every hole clockwise (nesting depth by the even-odd
-// rule), so the keep / reverse rules below do not depend on how the operands were drawn.
-std::vector<Curve> closed_curves(const VMobject& m) {
-    std::vector<std::vector<Curve>> loops;
-    // only the mobject's own points are read (boolean_ops.py:_convert_vmobject_to_skia_path): a VGroup, Text or MathTex is an empty path,
+// The path Manim hands to Skia (boolean_ops.py:_convert_vmobject_to_skia_path): the mobject's own points, every subpath a
+// contour (Skia closes an open one when it fills). `first`: where each contour starts (pathops' keep_starting_points).
+std::vector<Curve> closed_curves(const VMobject& m, std::vector<Vec3>* first = nullptr) {
+    std::vector<Curve> out;
+    // only the mobject's own points are read: a VGroup, Text or MathTex is an empty path,
     // and one non-finite point makes the whole path a single zero point
     for (auto& pt : m.points) if (!std::isfinite(pt.x) || !std::isfinite(pt.y) || !std::isfinite(pt.z)) return {};
     for (auto& sp : m.subpaths()) {
-        std::vector<Curve> loop;
-        for (size_t i = 0; i + 3 < sp.size(); i += 4) loop.push_back({sp[i], sp[i + 1], sp[i + 2], sp[i + 3]});
-        if (sp.size() >= 4 && !approx(sp.back(), sp.front()))
-            loop.push_back({sp.back(), lerp(sp.back(), sp.front(), 1.0 / 3), lerp(sp.back(), sp.front(), 2.0 / 3), sp.front()});
-        if (!loop.empty()) loops.push_back(std::move(loop));
+        if (sp.size() < 4) continue;
+        if (first) first->push_back(sp[0]);
+        size_t begin = out.size();
+        for (size_t i = 0; i + 3 < sp.size(); i += 4) out.push_back({sp[i], sp[i + 1], sp[i + 2], sp[i + 3]});
+        if (!approx(sp.back(), sp.front()))
+            out.push_back({sp.back(), lerp(sp.back(), sp.front(), 1.0 / 3), lerp(sp.back(), sp.front(), 2.0 / 3), sp.front()});
+        // every curve starts exactly where the one before ends (a gap of 1e-16 would let a winding number slip through)
+        for (size_t i = begin; i < out.size(); ++i) out[i][3] = out[i + 1 < out.size() ? i + 1 : begin][0];
     }
-    std::vector<Curve> out;
-    for (size_t i = 0; i < loops.size(); ++i) {
-        double area = 0;  // shoelace over the curves as polylines
-        for (auto& c : loops[i]) {
-            Vec3 prev = c[0];
-            for (int k = 1; k <= 8; ++k) {
-                Vec3 q = bezier(c[0], c[1], c[2], c[3], k / 8.0);
-                area += prev.x * q.y - q.x * prev.y;
-                prev = q;
-            }
-        }
-        int depth = 0;
-        for (size_t j = 0; j < loops.size(); ++j)
-            if (j != i && inside(loops[j], loops[i][0][0] * 0.999 + bezier(loops[i][0][0], loops[i][0][1], loops[i][0][2], loops[i][0][3], 0.5) * 0.001)) ++depth;
-        bool want_ccw = depth % 2 == 0;
-        if (std::abs(area) > 1e-12 && (area > 0) != want_ccw) {
-            std::reverse(loops[i].begin(), loops[i].end());
-            for (auto& c : loops[i]) c = {c[3], c[2], c[1], c[0]};
-        }
-        out.insert(out.end(), loops[i].begin(), loops[i].end());
-    }
+    for (auto& c : out) for (auto& q : c) q.z = 0;  // (Skia's points are 2D)
     return out;
 }
 void box(const Curve& c, double& x0, double& y0, double& x1, double& y1) {
@@ -2477,123 +2976,195 @@ double curve_distance(const Curve& c, const Vec3& p, double* t_out = nullptr) {
     if (t_out) *t_out = t;
     return d;
 }
-double shape_distance(const std::vector<Curve>& shape, const Vec3& p) {
-    double best = 1e300;
-    for (auto& c : shape) {
-        double x0, y0, x1, y1;
-        box(c, x0, y0, x1, y1);
-        double dx = std::max({x0 - p.x, 0.0, p.x - x1}), dy = std::max({y0 - p.y, 0.0, p.y - y1});
-        if (std::hypot(dx, dy) >= best) continue;
-        best = std::min(best, curve_distance(c, p));
-    }
-    return best;
-}
 Vec3 curve_tangent(const Curve& c, double t) {
     Vec3 d = (c[1] - c[0]) * (3 * (1 - t) * (1 - t)) + (c[2] - c[1]) * (6 * (1 - t) * t) + (c[3] - c[2]) * (3 * t * t);
     if (d.norm() < 1e-12) d = c[3] - c[0];
     return d.normalized();
 }
 
-// op: 0 union, 1 intersection, 2 difference, 3 exclusion
-std::vector<Curve> boolean_curves(const std::vector<Curve>& A, const std::vector<Curve>& B, int op) {
-    if (op == 3) {  // exclusion: what is in A only, and what is in B only
-        auto out = boolean_curves(A, B, 2), other = boolean_curves(B, A, 2);
-        out.insert(out.end(), other.begin(), other.end());
-        return out;
+// op: 0 union, 1 intersection, 2 difference, 3 exclusion. What pathops does with the paths (operations.py): union is
+// Simplify of all contours in one path (filled where the winding numbers of all operands together are not 0, so two shapes
+// drawn in opposite directions leave their overlap empty), the others are Op(one, two) with each path filled by the
+// non-zero rule. Afterwards fix_winding turns outer contours counter-clockwise and holes clockwise, and
+// keep_starting_points lets a contour start at the first point of an operand that is one of its vertices.
+// Every curve is cut where another one crosses it (curves of the same operand too: a shape that crosses itself), a piece
+// stays when the result is filled on exactly one side of it, and the pieces are joined into contours.
+// Not Skia's: which contour comes first, and where a contour starts that has no first point of an operand on it.
+struct BoolResult { std::vector<Curve> curves; std::vector<Vec3> first; };
+BoolResult boolean_curves(const std::vector<std::vector<Curve>>& groups, const std::vector<Vec3>& first_points, int op) {
+    struct Piece { Curve c; int group = 0; double key = 0; bool line = false; size_t src = 0; double t0 = 0, t1 = 1; bool rev = false; };
+    std::vector<Curve> all;
+    std::vector<int> group_of;
+    for (size_t g = 0; g < groups.size(); ++g)
+        for (auto& c : groups[g]) {
+            double len = (c[1] - c[0]).norm() + (c[2] - c[1]).norm() + (c[3] - c[2]).norm();
+            if (len < 1e-9) continue;  // (the closing curve of length 0 of an earlier result)
+            all.push_back(c);
+            group_of.push_back((int)g);
+        }
+    std::vector<size_t> next_of(all.size());  // the curve that follows in the same contour
+    for (size_t i = 0, begin = 0; i < all.size(); ++i) {
+        bool last = i + 1 == all.size() || group_of[i + 1] != group_of[i] || !(all[i + 1][0] == all[i][3]);
+        next_of[i] = last ? begin : i + 1;
+        if (last) begin = i + 1;
     }
-    std::vector<std::vector<double>> cut_a(A.size()), cut_b(B.size());
-    for (size_t i = 0; i < A.size(); ++i)
-        for (size_t j = 0; j < B.size(); ++j) {
+    std::vector<std::vector<double>> cuts(all.size());
+    for (size_t i = 0; i < all.size(); ++i)
+        for (size_t j = i + 1; j < all.size(); ++j) {
+            double ax0, ay0, ax1, ay1, bx0, by0, bx1, by1;
+            box(all[i], ax0, ay0, ax1, ay1);
+            box(all[j], bx0, by0, bx1, by1);
+            if (ax1 < bx0 || bx1 < ax0 || ay1 < by0 || by1 < ay0) continue;
             std::vector<std::pair<double, double>> hits;
             int budget = 6000;
-            intersect(A[i], 0, 1, B[j], 0, 1, hits, budget);
-            if (budget < 0) {  // overlapping curves (a shared edge): cut each where the other one starts and ends
+            intersect(all[i], 0, 1, all[j], 0, 1, hits, budget);
+            if (budget < 0) {  // overlapping or touching curves (a shared edge): cut each where the other one starts and ends
                 const double on = 1e-6;
                 double t;
                 for (int e : {0, 3}) {
-                    if (curve_distance(A[i], B[j][e], &t) < on) { cut_a[i].push_back(t); cut_b[j].push_back((double)(e == 3)); }
-                    if (curve_distance(B[j], A[i][e], &t) < on) { cut_b[j].push_back(t); cut_a[i].push_back((double)(e == 3)); }
+                    if (curve_distance(all[i], all[j][e], &t) < on) cuts[i].push_back(t);
+                    if (curve_distance(all[j], all[i][e], &t) < on) cuts[j].push_back(t);
                 }
                 continue;
             }
-            for (auto& h : hits) { cut_a[i].push_back(h.first); cut_b[j].push_back(h.second); }
+            for (auto& h : hits) { cuts[i].push_back(h.first); cuts[j].push_back(h.second); }
         }
-    auto pieces = [](const std::vector<Curve>& shape, std::vector<std::vector<double>>& cuts) {
-        std::vector<Curve> out;
-        for (size_t i = 0; i < shape.size(); ++i) {
-            auto& ts = cuts[i];
-            ts.push_back(0); ts.push_back(1);
-            std::sort(ts.begin(), ts.end());
-            double from = 0;
-            for (double t : ts) {
-                if (t - from < 1e-6) continue;
-                if (1 - t < 1e-6) t = 1;
-                Curve piece;
-                partial_bezier(shape[i].data(), from, t, piece.data());
-                if (from == 0) piece[0] = shape[i][0];
-                if (t == 1) piece[3] = shape[i][3];
-                out.push_back(piece);
-                from = t;
-            }
+    auto is_line = [](const Curve& c) {
+        Vec3 d = c[3] - c[0];
+        double n = d.norm();
+        if (n < 1e-12) return false;
+        for (int k : {1, 2}) {
+            Vec3 e = c[k] - c[0];
+            if (std::abs(d.x * e.y - d.y * e.x) / n > 1e-9) return false;
         }
-        return out;
+        return true;
     };
-    std::vector<Curve> kept;
+    std::vector<Piece> pieces;
+    for (size_t i = 0; i < all.size(); ++i) {
+        // Where two curves only touch, the hits spread along them (they stay closer than the search can tell apart): one cut
+        // in the middle of such a run, and none when the run reaches an end of the curve.
+        std::vector<double> ts{0};
+        std::sort(cuts[i].begin(), cuts[i].end());
+        auto at = [&](double t) { return bezier(all[i][0], all[i][1], all[i][2], all[i][3], t); };
+        for (size_t k = 0; k < cuts[i].size();) {
+            size_t e = k;
+            while (e + 1 < cuts[i].size() && (at(cuts[i][e + 1]) - at(cuts[i][e])).norm() < 1e-4) ++e;
+            bool at_end = (at(cuts[i][k]) - all[i][0]).norm() < 1e-6 || (at(cuts[i][e]) - all[i][3]).norm() < 1e-6;
+            if (!at_end) ts.push_back(cuts[i][(k + e) / 2]);
+            k = e + 1;
+        }
+        ts.push_back(1);
+        double from = 0;
+        for (double t : ts) {
+            if (t - from < 1e-9) continue;
+            if (1 - t < 1e-9) t = 1;
+            Piece piece;
+            partial_bezier(all[i].data(), from, t, piece.c.data());
+            if (from == 0) piece.c[0] = all[i][0];
+            if (t == 1) piece.c[3] = all[i][3];
+            piece.group = group_of[i];
+            piece.key = (double)i + from;
+            piece.src = i; piece.t0 = from; piece.t1 = t;
+            piece.line = is_line(all[i]);
+            if (piece.line) { piece.c[1] = lerp(piece.c[0], piece.c[3], 1.0 / 3); piece.c[2] = lerp(piece.c[0], piece.c[3], 2.0 / 3); }
+            pieces.push_back(piece);
+            from = t;
+        }
+    }
+    auto filled = [&](const Vec3& p) {
+        if (op == 0) { int w = 0; for (auto& g : groups) w += winding(g, p); return w != 0; }
+        bool a = winding(groups[0], p) != 0, b = winding(groups[1], p) != 0;
+        return op == 1 ? a && b : op == 2 ? a && !b : a != b;
+    };
     auto reversed = [](const Curve& c) { return Curve{c[3], c[2], c[1], c[0]}; };
-    // A piece that runs along the other outline (a shared edge) has no inside / outside. Skia resolves it by the sides
-    // the two interiors are on: the same side keeps the edge once (union, intersection) or drops it (difference); opposite
-    // sides drop it (union, intersection) or keep the edge of A (difference).
-    enum Where { Outside, Inside, SameSide, OppositeSide };
-    auto classify = [](const Curve& piece, const std::vector<Curve>& own, const std::vector<Curve>& other) {
-        Vec3 mid = bezier(piece[0], piece[1], piece[2], piece[3], 0.5);
-        if (shape_distance(other, mid) < 1e-6) {
-            Vec3 tan = curve_tangent(piece, 0.5), left{-tan.y, tan.x, 0};
-            const double d = 1e-5;
-            return inside(own, mid + left * d) == inside(other, mid + left * d) ? SameSide : OppositeSide;
-        }
-        return inside(other, mid) ? Inside : Outside;
-    };
-    for (auto& piece : pieces(A, cut_a)) {
-        Where w = classify(piece, A, B);
-        bool keep = w == SameSide ? op != 2 : w == OppositeSide ? op == 2 : (op == 1) == (w == Inside);  // union and difference keep the part of A outside B
-        if (keep) kept.push_back(piece);
+    const double same = 1e-6;
+    std::vector<Piece> kept;
+    std::vector<Vec3> mids;
+    for (auto& piece : pieces) {
+        Vec3 mid = bezier(piece.c[0], piece.c[1], piece.c[2], piece.c[3], 0.5);
+        bool twice = false;  // the same edge of two shapes (or twice in one): it is looked at once
+        for (size_t k = 0; k < kept.size() && !twice; ++k)
+            twice = (mids[k] - mid).norm() < same && (((kept[k].c[0] - piece.c[0]).norm() < same && (kept[k].c[3] - piece.c[3]).norm() < same) ||
+                                                       ((kept[k].c[0] - piece.c[3]).norm() < same && (kept[k].c[3] - piece.c[0]).norm() < same));
+        if (twice) continue;
+        Vec3 tan = curve_tangent(piece.c, 0.5), left{-tan.y, tan.x, 0};
+        const double d = 1e-5;
+        bool on_left = filled(mid + left * d), on_right = filled(mid - left * d);
+        if (on_left == on_right) continue;  // inside or outside on both sides (also every contour without an area: a Line)
+        if (!on_left) { piece.c = reversed(piece.c); piece.key = -piece.key; piece.rev = true; }  // the filled side is on the left: outlines counter-clockwise, holes clockwise
+        kept.push_back(piece);
+        mids.push_back(mid);
     }
-    for (auto& piece : pieces(B, cut_b)) {
-        Where w = classify(piece, B, A);
-        if (w == SameSide || w == OppositeSide) continue;
-        bool in = w == Inside;
-        if (op == 0 && !in) kept.push_back(piece);
-        else if (op == 1 && in) kept.push_back(piece);
-        else if (op == 2 && in) kept.push_back(reversed(piece));
-    }
-    // join the pieces into closed loops
-    std::vector<Curve> out;
-    std::vector<bool> used(kept.size(), false);
-    const double tol = 1e-4;
+    // (pieces that were dropped as "the same edge" may have been the ones kept the other way round: the first of them decides)
+    // join the pieces into closed contours; where several continue, the one that turns left most (each area gets its own contour)
+    BoolResult out;
+    std::vector<bool> used(kept.size(), false), first_used(first_points.size(), false);
+    const double tol = 1e-5;
     for (size_t first = 0; first < kept.size(); ++first) {
         if (used[first]) continue;
         used[first] = true;
-        size_t loop_begin = out.size();
-        out.push_back(kept[first]);
+        std::vector<Piece> loop{kept[first]};
         for (;;) {
-            Vec3 end = out.back()[3];
-            if (approx(end, out[loop_begin][0], tol)) break;
+            Vec3 end = loop.back().c[3];
+            if ((end - loop[0].c[0]).norm() < tol) break;
+            Vec3 in = curve_tangent(loop.back().c, 1);
             size_t best = kept.size();
-            bool flip = false;
-            double best_d = tol;
+            double best_turn = -1e9;
+            const Piece& cur = loop.back();
             for (size_t k = 0; k < kept.size(); ++k) {
-                if (used[k]) continue;
-                double d0 = (kept[k][0] - end).norm(), d1 = (kept[k][3] - end).norm();
-                if (d0 < best_d) { best_d = d0; best = k; flip = false; }
-                if (d1 < best_d) { best_d = d1; best = k; flip = true; }
+                if (used[k] || (kept[k].c[0] - end).norm() >= tol) continue;
+                // where two contours only touch, each one goes on along itself (a hole that touches the outline stays a contour)
+                const Piece& q = kept[k];
+                bool goes_on = q.rev == cur.rev && (!cur.rev ? (q.src == cur.src ? q.t0 == cur.t1 : cur.t1 == 1 && q.t0 == 0 && next_of[cur.src] == q.src)
+                                                             : (q.src == cur.src ? q.t1 == cur.t0 : cur.t0 == 0 && q.t1 == 1 && next_of[q.src] == cur.src));
+                if (goes_on) { best = k; break; }
+                Vec3 o = curve_tangent(kept[k].c, 0);
+                double turn = std::atan2(in.x * o.y - in.y * o.x, in.x * o.x + in.y * o.y);
+                if (turn > PI - 1e-7) turn = -PI;  // (straight back is the last choice)
+                if (turn > best_turn) { best_turn = turn; best = k; }
             }
             if (best == kept.size()) break;
             used[best] = true;
-            Curve next = flip ? reversed(kept[best]) : kept[best];
-            next[0] = end;
-            out.push_back(next);
+            loop.push_back(kept[best]);
+            loop.back().c[0] = end;
         }
-        if (approx(out.back()[3], out[loop_begin][0], tol)) out.back()[3] = out[loop_begin][0];
+        if ((loop.back().c[3] - loop[0].c[0]).norm() >= tol) continue;  // (did not close: not a contour)
+        loop.back().c[3] = loop[0].c[0];
+        // Skia's path writer joins lines that go on straight (also over the start of the contour)
+        auto straight_on = [](const Piece& a, const Piece& b) {
+            if (!a.line || !b.line) return false;
+            Vec3 d = a.c[3] - a.c[0], e = b.c[3] - b.c[0];
+            return std::abs(d.x * e.y - d.y * e.x) <= 1e-9 * d.norm() * e.norm() && d.x * e.x + d.y * e.y > 0;
+        };
+        for (size_t turns = 0; turns < loop.size() && loop.size() > 1 && straight_on(loop.back(), loop[0]); ++turns) std::rotate(loop.rbegin(), loop.rbegin() + 1, loop.rend());
+        std::vector<Piece> merged;
+        for (auto& piece : loop) {
+            if (!merged.empty() && straight_on(merged.back(), piece)) {
+                Piece& m = merged.back();
+                m.c[3] = piece.c[3];
+                m.c[1] = lerp(m.c[0], m.c[3], 1.0 / 3); m.c[2] = lerp(m.c[0], m.c[3], 2.0 / 3);
+            } else merged.push_back(piece);
+        }
+        // keep_starting_points: the first point of an operand (those of the first operand first) that is a vertex of the contour
+        bool restarted = false;
+        for (size_t f = 0; f < first_points.size() && !restarted; ++f)
+            for (size_t k = 0; k < merged.size() && !restarted && !first_used[f]; ++k)
+                if (std::abs(merged[k].c[0].x - first_points[f].x) < same && std::abs(merged[k].c[0].y - first_points[f].y) < same) {
+                    std::rotate(merged.begin(), merged.begin() + k, merged.end());
+                    restarted = first_used[f] = true;  // (a second contour through the same point keeps its own start)
+                }
+        if (!restarted && (op == 1 || op == 2)) {  // (seen in Skia's results: such a contour starts with the pieces of the second shape)
+            size_t at = merged.size();
+            for (size_t k = 0; k < merged.size(); ++k)
+                if (merged[k].group == 1 && (at == merged.size() || merged[k].key < merged[at].key)) at = k;
+            if (at < merged.size()) std::rotate(merged.begin(), merged.begin() + at, merged.end());
+        }
+        out.first.push_back(merged[0].c[0]);
+        for (auto& piece : merged) out.curves.push_back(piece.c);
+        // _convert_skia_path_to_vmobject: CLOSE is add_line_to(start). A contour that pathops wrote again from a first point
+        // has no line back to its start, so that is the closing side; every other contour ends at its start already and
+        // gets a line of length 0.
+        if (!(restarted && merged.back().line)) out.curves.push_back({merged[0].c[0], merged[0].c[0], merged[0].c[0], merged[0].c[0]});
     }
     return out;
 }
@@ -2604,10 +3175,22 @@ MobPtr BooleanOperation(const std::string& op_name, const std::vector<const VMob
     if (op < 0) throw std::runtime_error("unknown boolean operation " + op_name);
     if (shapes.size() < 2) throw std::runtime_error(op_name + ": at least 2 mobjects needed");
     if (op >= 2 && shapes.size() != 2) throw std::runtime_error(op_name + " takes exactly 2 mobjects");
-    auto result = closed_curves(*shapes[0]);
-    for (size_t i = 1; i < shapes.size(); ++i) result = boolean_curves(result, closed_curves(*shapes[i]), op);
+    BoolResult result;
+    if (op == 0) {  // union(paths): all of them in one path
+        std::vector<std::vector<Curve>> groups;
+        std::vector<Vec3> first;
+        for (auto* shape : shapes) groups.push_back(closed_curves(*shape, &first));
+        result = boolean_curves(groups, first, op);
+    } else {  // Intersection: the result so far with the next one
+        result.curves = closed_curves(*shapes[0], &result.first);
+        for (size_t i = 1; i < shapes.size(); ++i) {
+            std::vector<Vec3> first = result.first;
+            auto next = closed_curves(*shapes[i], &first);
+            result = boolean_curves({result.curves, next}, first, op);
+        }
+    }
     auto m = VMobject::make(op_name);
-    for (auto& c : result) m->points.insert(m->points.end(), c.begin(), c.end());
+    for (auto& c : result.curves) m->points.insert(m->points.end(), c.begin(), c.end());
     return m;
 }
 
@@ -2680,8 +3263,9 @@ MobPtr PointCloudDot(const Vec3& center, double radius, double stroke_width, dou
     for (int i = 0; i < rings; ++i) {
         double r = eps + i * eps;
         int n = (int)(TAU * (r + eps) / eps);
+        const double step = n > 1 ? TAU / (n - 1) : 0;  // np.linspace: k * step, the last one the end itself
         for (int k = 0; k < n; ++k) {
-            double theta = n > 1 ? TAU * k / (n - 1) : 0;
+            double theta = n > 1 && k == n - 1 ? TAU : k * step;
             m->points.push_back(Vec3(r * std::cos(theta), r * std::sin(theta), 0) + center);
         }
     }
@@ -2768,7 +3352,7 @@ Vec3 number_to_point(const VMobject& line, double x) {
     line_ends(line, s, e);
     double lo = attr(line, "x_min"), hi = attr(line, "x_max", 1);
     x = axis_inverse(line, x);  // scaling.inverse_function
-    return lerp(s, e, hi == lo ? 0 : (x - lo) / (hi - lo));
+    return np_interpolate(s, e, hi == lo ? 0 : (x - lo) / (hi - lo));  // interpolate(start, end, alpha) = (1 - alpha) * start + alpha * end
 }
 
 double point_to_number(const VMobject& line, const Vec3& p) {
@@ -2776,14 +3360,15 @@ double point_to_number(const VMobject& line, const Vec3& p) {
     line_ends(line, s, e);
     Vec3 u = (e - s).normalized();
     double full = (e - s).dot(u);
-    return axis_function(line, lerp(attr(line, "x_min"), attr(line, "x_max", 1), full == 0 ? 0 : (p - s).dot(u) / full));
+    const double t = full == 0 ? 0 : (p - s).dot(u) / full;
+    return axis_function(line, (1 - t) * attr(line, "x_min") + t * attr(line, "x_max", 1));  // interpolate(), to the last bit (get_area compares it)
 }
 
 Vec3 coords_to_point(const VMobject& cs, double x, double y, double z) {
     const VMobject& xa = need_axis(cs, 0);
     Vec3 origin = number_to_point(xa, origin_shift(xa)), p = number_to_point(xa, x);
-    if (auto* ya = axis_of(cs, 1); ya && !std::isnan(y)) p = p + number_to_point(*ya, y) - origin;
-    if (auto* za = axis_of(cs, 2); za && !std::isnan(z)) p = p + number_to_point(*za, z) - origin;
+    if (auto* ya = axis_of(cs, 1); ya && !std::isnan(y)) p = p + (number_to_point(*ya, y) - origin);  // points += axis.n2p(nums) - origin
+    if (auto* za = axis_of(cs, 2); za && !std::isnan(z)) p = p + (number_to_point(*za, z) - origin);
     return p;
 }
 
@@ -2795,40 +3380,32 @@ Vec3 point_to_coords(const VMobject& cs, const Vec3& p) {
     return out;
 }
 
-// c2p is affine: the frame is taken once, so a graph does not hold on to the axes.
-// With a LogBase / LinearBase(scale_factor) axis it is not (n2p goes through the scaling): the axes are kept as they are then.
+// c2p with the ends and the range of each axis read once, so a graph does not hold on to the axes. The arithmetic is that of
+// number_to_point, term by term: the points are Manim's to the last bit (get_area and p2c compare them).
 struct CoordFrame {
-    Vec3 o, ex, ey, ez;
-    bool scaled = false;
-    struct Axis { bool present = false; Vec3 s, d; double lo = 0, base = 0, factor = 1; };
+    struct Axis { bool present = false; Vec3 s, e; double lo = 0, hi = 1, base = 0, factor = 1; };
     Axis axis[3];
-    Vec3 origin_point;
+    Vec3 origin;
     explicit CoordFrame(const VMobject& cs) {
         for (int dim = 0; dim < 3; ++dim)
             if (auto* a = axis_of(cs, dim)) {
                 Axis& r = axis[dim];
-                Vec3 s, e;
-                line_ends(*a, s, e);
-                double lo = attr(*a, "x_min"), hi = attr(*a, "x_max", 1);
-                r.present = true; r.s = s; r.lo = lo; r.d = hi == lo ? Vec3{0, 0, 0} : (e - s) / (hi - lo);
+                r.present = true;
+                line_ends(*a, r.s, r.e);
+                r.lo = attr(*a, "x_min"); r.hi = attr(*a, "x_max", 1);
                 r.base = attr(*a, "nl_scale_base"); r.factor = attr(*a, "nl_scale_factor", 1);
-                scaled |= r.base > 0 || r.factor != 1;
             }
-        if (scaled) { origin_point = number_to_point(*axis_of(cs, 0), origin_shift(*axis_of(cs, 0))); return; }
-        o = coords_to_point(cs, 0, 0, 0);
-        ex = coords_to_point(cs, 1, 0, 0) - o;
-        ey = coords_to_point(cs, 0, 1, 0) - o;
-        ez = coords_to_point(cs, 0, 0, 1) - o;
+        const VMobject& xa = need_axis(cs, 0);
+        origin = number_to_point(xa, origin_shift(xa));
     }
     Vec3 n2p(int dim, double v) const {
         const Axis& r = axis[dim];
-        return r.s + r.d * (scale_inverse(r.base, r.factor, v) - r.lo);
+        return np_interpolate(r.s, r.e, r.hi == r.lo ? 0 : (scale_inverse(r.base, r.factor, v) - r.lo) / (r.hi - r.lo));
     }
     Vec3 at(double x, double y, double z = 0) const {
-        if (!scaled) return o + ex * x + ey * y + ez * z;
         Vec3 p = n2p(0, x);
-        if (axis[1].present && !std::isnan(y)) p = p + n2p(1, y) - origin_point;
-        if (axis[2].present && !std::isnan(z)) p = p + n2p(2, z) - origin_point;
+        if (axis[1].present) p = p + (n2p(1, y) - origin);
+        if (axis[2].present) p = p + (n2p(2, z) - origin);
         return p;
     }
 };
@@ -2889,13 +3466,14 @@ MobPtr axes_plot(const MobPtr& cs_ptr, const std::function<double(double)>& f, c
     return g;
 }
 
-MobPtr axes_plot_parametric(const MobPtr& cs_ptr, const std::string& function, const std::vector<double>& t_range, bool use_smoothing) {
+MobPtr axes_plot_parametric(const MobPtr& cs_ptr, const std::string& function, const std::vector<double>& t_range, bool use_smoothing,
+                            const std::vector<double>& discontinuities, double dt) {
     const VMobject& cs = *cs_ptr;
     Lambda f(function);
     CoordFrame frame(cs);
     bool three = axis_of(cs, 2) != nullptr;
     auto g = ParametricCurve([frame, f, three](double t) { Vec3 p = f.point(t); return frame.at(p.x, p.y, three ? p.z : 0); },
-                             t_range.empty() ? std::vector<double>{0, 1} : t_range, use_smoothing);
+                             t_range.empty() ? std::vector<double>{0, 1} : t_range, use_smoothing, discontinuities, dt);
     g->curve = std::make_shared<const std::function<Vec3(double)>>([cs_ptr, f, three](double t) {
         Vec3 p = f.point(t);
         return coords_to_point(*cs_ptr, p.x, p.y, three ? p.z : 0);
@@ -2904,12 +3482,13 @@ MobPtr axes_plot_parametric(const MobPtr& cs_ptr, const std::string& function, c
     return g;
 }
 
-MobPtr axes_plot_polar(const MobPtr& cs_ptr, const std::string& r_func, const std::vector<double>& theta_range, bool use_smoothing) {
+MobPtr axes_plot_polar(const MobPtr& cs_ptr, const std::string& r_func, const std::vector<double>& theta_range, bool use_smoothing,
+                       const std::vector<double>& discontinuities, double dt) {
     const VMobject& cs = *cs_ptr;
     Lambda f(r_func);
     CoordFrame frame(cs);
     auto g = ParametricCurve([frame, f](double th) { double r = f.number(th); return frame.at(r * std::cos(th), r * std::sin(th)); },
-                             theta_range.empty() ? std::vector<double>{0, TAU} : theta_range, use_smoothing);
+                             theta_range.empty() ? std::vector<double>{0, TAU} : theta_range, use_smoothing, discontinuities, dt);
     g->curve = std::make_shared<const std::function<Vec3(double)>>([cs_ptr, f](double th) {
         double r = f.number(th);
         return coords_to_point(*cs_ptr, r * std::cos(th), r * std::sin(th));
@@ -2920,9 +3499,18 @@ MobPtr axes_plot_polar(const MobPtr& cs_ptr, const std::string& r_func, const st
 
 MobPtr axes_plot_implicit(const VMobject& cs, const std::string& func, int min_depth, int max_quads, bool use_smoothing) {
     const VMobject &xa = need_axis(cs, 0), &ya = need_axis(cs, 1);
-    auto g = ImplicitFunction(func, {attr(xa, "x_min"), attr(xa, "x_max")}, {attr(ya, "x_min"), attr(ya, "x_max")}, min_depth, max_quads, use_smoothing);
-    CoordFrame frame(cs);
-    g->apply_points([&](const Vec3& p) { return frame.at(p.x, p.y); });
+    auto g = ImplicitFunction(func, {attr(xa, "x_min"), attr(xa, "x_max")}, {attr(ya, "x_min"), attr(ya, "x_max")}, min_depth, max_quads, use_smoothing,
+                              {attr(xa, "nl_scale_base"), attr(xa, "nl_scale_factor", 1), attr(ya, "nl_scale_base"), attr(ya, "nl_scale_factor", 1)});
+    // graph.stretch(get_x_unit_size(), 0, about_point=ORIGIN).stretch(get_y_unit_size(), 1, about_point=ORIGIN).shift(get_origin()):
+    // the curve does not follow a rotation of the axes
+    auto unit_size = [](const VMobject& axis) {  // get_length() / (x_range[1] - x_range[0])
+        Vec3 s, e;
+        line_ends(axis, s, e);
+        return (e - s).norm() / (attr(axis, "x_max") - attr(axis, "x_min"));
+    };
+    double ux = unit_size(xa), uy = unit_size(ya);
+    Vec3 origin = coords_to_point(cs, 0, 0);
+    g->apply_points([&](const Vec3& p) { return Vec3{p.x * ux, p.y * uy, p.z} + origin; });
     return g;
 }
 
@@ -2939,7 +3527,7 @@ MobPtr axes_plot_line_graph(const VMobject& cs, const std::vector<double>& x, co
             lo = attr(line, "x_min"); hi = attr(line, "x_max", 1);
             base = attr(line, "nl_scale_base"); factor = attr(line, "nl_scale_factor", 1);
         }
-        Vec3 at(double v) const { v = scale_inverse(base, factor, v); return lerp(s, e, hi == lo ? 0 : (v - lo) / (hi - lo)); }
+        Vec3 at(double v) const { v = scale_inverse(base, factor, v); return np_interpolate(s, e, hi == lo ? 0 : (v - lo) / (hi - lo)); }
     };
     const VMobject& xa = need_axis(cs, 0);
     const VMobject *ya = axis_of(cs, 1), *za = axis_of(cs, 2);
@@ -2949,8 +3537,8 @@ MobPtr axes_plot_line_graph(const VMobject& cs, const std::vector<double>& x, co
     for (size_t i = 0; i < x.size(); ++i) {
         double zi = z.empty() ? 0 : z[i];
         Vec3 origin = ex.at(origin_shift(xa)), p = ex.at(x[i]);
-        if (ya && !std::isnan(y[i])) p = p + ey.at(y[i]) - origin;
-        if (za && !std::isnan(zi)) p = p + ez.at(zi) - origin;
+        if (ya && !std::isnan(y[i])) p = p + (ey.at(y[i]) - origin);
+        if (za && !std::isnan(zi)) p = p + (ez.at(zi) - origin);
         vertices.push_back(p);
     }
     auto dict = VMobject::make("VDict");
@@ -3038,7 +3626,8 @@ MobPtr axes_get_area(const VMobject& cs, const VMobject& graph, const std::vecto
 }
 
 MobPtr axes_riemann_rectangles(const VMobject& cs, const VMobject& graph, const RiemannConfig& c, const VMobject* bounded) {
-    if (!graph.curve) throw std::runtime_error("get_riemann_rectangles needs a graph made by axes.plot(...)");
+    // with an x_range any mobject will do (input_to_graph_point searches it); without one Manim reads graph.t_min
+    if (!graph.curve && c.x_range.size() < 2) throw std::runtime_error("get_riemann_rectangles needs a graph made by axes.plot(...), or an x_range");
     if (c.dx == 0) throw std::runtime_error("get_riemann_rectangles: dx must not be 0");  // numpy: ZeroDivisionError; a negative dx is an empty or reversed arange
     double lo, hi;
     if (c.x_range.size() >= 2) { lo = c.x_range[0]; hi = c.x_range[1]; }
@@ -3049,11 +3638,14 @@ MobPtr axes_riemann_rectangles(const VMobject& cs, const VMobject& graph, const 
     auto colors = color_gradient(c.colors.empty() ? std::vector<Color>{C("BLUE"), C("GREEN")} : c.colors, (size_t)n);
     auto group = VGroup();
     const VMobject* ya = axis_of(cs, 1);
+    // _origin_shift(self.y_range): of the range as written, not of the scaled one (a LogBase axis from 1 has its base line at "1")
+    double y_origin = !ya ? 0 : attr(*ya, "x_min") > 0 ? attr(*ya, "x_min") : attr(*ya, "x_max") < 0 ? attr(*ya, "x_max") : 0;
+    double delta = (lo + c.dx) - lo;  // numpy fills arange with first + k * (second - first)
     for (long k = 0; k < n; ++k) {
-        double x = lo + k * c.dx;
+        double x = lo + k * delta;
         double sample = c.input_sample_type == "right" ? x + c.dx : c.input_sample_type == "center" ? x + 0.5 * c.dx : x;
         Vec3 graph_point = input_to_graph_point(cs, sample, graph);
-        double y_point = bounded ? need_function(*bounded)(x) : ya ? origin_shift(*ya) : 0;
+        double y_point = bounded ? need_function(*bounded)(x) : y_origin;
         Vec3 p1 = coords_to_point(cs, x, y_point), p2 = coords_to_point(cs, x + c.width_scale_factor * c.dx, y_point);
         Vec3 mn{std::min({p1.x, p2.x, graph_point.x}), std::min({p1.y, p2.y, graph_point.y}), 0};
         Vec3 mx{std::max({p1.x, p2.x, graph_point.x}), std::max({p1.y, p2.y, graph_point.y}), 0};
@@ -3085,7 +3677,10 @@ MobPtr axes_graph_label(const VMobject& cs, const VMobject& graph, const MobPtr&
     } else point = input_to_graph_point(cs, x_val, graph);
     next_to_point(*m, point, direction, buff);
     shift_onto_screen(*m);
-    if (dot) m->add(make_dot ? make_dot(point) : Dot(point));
+    if (dot) {
+        m->add(make_dot ? make_dot(point) : Dot(point));
+        m->submobjects.back()->attrs["part_dot"] = 1;  // label_object.dot
+    }
     return m;
 }
 
@@ -3109,6 +3704,13 @@ MobPtr axes_axis_labels(const VMobject& cs, const MobPtr& x_label, const MobPtr&
     return g;
 }
 
+Vec3 axes_axis_projection(const VMobject& cs, int index, const Vec3& point) {
+    Vec3 s, e;
+    line_ends(need_axis(cs, index), s, e);
+    Vec3 u = (e - s).normalized();
+    return s + u * (point - s).dot(u);
+}
+
 MobPtr axes_line_to_point(const VMobject& cs, int index, const Vec3& point, bool dashed, double dash_length, double dashed_ratio, double buff,
                           double path_arc) {
     const VMobject& axis = need_axis(cs, index);
@@ -3120,17 +3722,21 @@ MobPtr axes_line_to_point(const VMobject& cs, int index, const Vec3& point, bool
     return line;
 }
 
-MobPtr axes_vertical_lines_to_graph(const VMobject& cs, const VMobject& graph, const std::vector<double>& x_range, int num_lines) {
+MobPtr axes_vertical_lines_to_graph(const VMobject& cs, const VMobject& graph, const std::vector<double>& x_range, int num_lines,
+                                    const AxisLineMaker& line) {
     const VMobject& xa = need_axis(cs, 0);
     double lo = x_range.size() >= 2 ? x_range[0] : attr(xa, "x_min"), hi = x_range.size() >= 2 ? x_range[1] : attr(xa, "x_max");
     auto g = VGroup();
-    for (int i = 0; i < num_lines; ++i)
-        g->add(axes_line_to_point(cs, 0, input_to_graph_point(cs, num_lines > 1 ? lo + (hi - lo) * i / (num_lines - 1.0) : lo, graph)));
+    double step = num_lines > 1 ? (hi - lo) / (num_lines - 1.0) : 0;  // np.linspace: k * step + start, and the last one is stop itself
+    for (int i = 0; i < num_lines; ++i) {
+        Vec3 point = input_to_graph_point(cs, num_lines > 1 && i == num_lines - 1 ? hi : i * step + lo, graph);
+        g->add(line ? line(point) : axes_line_to_point(cs, 0, point));
+    }
     return g;
 }
 
 MobPtr axes_T_label(const VMobject& cs, double x_val, const VMobject& graph, const MobPtr& label, const Color* label_color,
-                    double triangle_size, const Color& triangle_color, const Color& line_color, bool dashed) {
+                    double triangle_size, const Color& triangle_color, const Color& line_color, bool dashed, const AxisLineMaker& maker) {
     auto group = VGroup();
     auto triangle = RegularPolygon(3, 1, PI / 2);
     triangle->stroke_width = 0;
@@ -3143,8 +3749,9 @@ MobPtr axes_T_label(const VMobject& cs, double x_val, const VMobject& graph, con
         t->next_to(*triangle, DOWN);
         group->add(t);
     }
-    auto line = axes_line_to_point(cs, 0, input_to_graph_point(cs, x_val, graph), dashed);
-    for (auto* m : line->family()) m->stroke_color = m->fill_color = line_color;
+    Vec3 on_graph = input_to_graph_point(cs, x_val, graph);
+    auto line = maker ? maker(on_graph) : axes_line_to_point(cs, 0, on_graph, dashed);
+    if (!maker) for (auto* m : line->family()) m->stroke_color = m->fill_color = line_color;
     group->add(triangle);
     group->add(line);
     return group;
@@ -3160,10 +3767,12 @@ MobPtr axes_secant_slope_group(const VMobject& cs, double x, const VMobject& gra
     df_line->set_color(c.dy_line_color ? *c.dy_line_color : graph.get_color());
     group->add(dx_line);
     group->add(df_line);
+    dx_line->attrs["part_dx_line"] = 1;  // group.dx_line, group.df_line... (object_part finds them by these marks)
+    df_line->attrs["part_df_line"] = 1;
     auto labels = VGroup();
     MobPtr dxl, dfl;
-    if (c.dx_label) { dxl = c.dx_label; labels->add(dxl); group->add(dxl); }
-    if (c.dy_label) { dfl = c.dy_label; labels->add(dfl); group->add(dfl); }
+    if (c.dx_label) { dxl = c.dx_label; labels->add(dxl); group->add(dxl); dxl->attrs["part_dx_label"] = 1; }
+    if (c.dy_label) { dfl = c.dy_label; labels->add(dfl); group->add(dfl); dfl->attrs["part_df_label"] = 1; }
     if (!labels->submobjects.empty()) {
         double max_width = 0.8 * dx_line->width(), max_height = 0.8 * df_line->height();
         if (labels->width() > max_width && labels->width() > 1e-12) labels->scale(max_width / labels->width());
@@ -3177,6 +3786,7 @@ MobPtr axes_secant_slope_group(const VMobject& cs, double x, const VMobject& gra
         secant->set_color(c.secant_line_color);
         double len = (p2 - p1).norm();
         if (len > 1e-12) secant->scale(c.secant_line_length / len);
+        secant->attrs["part_secant_line"] = 1;
         group->add(secant);
     }
     return group;

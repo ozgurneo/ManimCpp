@@ -14,19 +14,28 @@ How the engine works and what it does to match Manim. Read the part you touch be
   again and again. Kept are the object entries a Python expression parses to, and the mobject an expression builds when it
   reads nothing but its own text (`redraw_is_pure`: no object of the scene, no `self`, file or random number; a result with
   updaters, a target or a warning is not kept). A hit is handed out as a copy. Emptied by `Registry::rebuild` and above 256 MB.
-  The exact render still costs (frames)² / 2 updater passes.
+  Asking for one frame after the other costs (frames)² / 2 updater passes (`frame`, the exact playback cache). The exact video
+  does not: see the next point.
+- **The exact video uses one pass where that is the same.** `EvalInfo::one_pass` (after an evaluation of the whole timeline) says
+  that `each_picture` gives exactly what `evaluate(p, time)` gives for every frame: the scene has updaters, so both play every
+  frame, and has none of what the two treat differently (a TracedPath, a frozen wait with something that follows the time
+  itself, a camera that turns to a mobject, a play shorter than a frame). `export_video` then takes the path of the fast render.
+  Otherwise it evaluates per frame, but a wait of which all frames are the same (`EvalInfo::step_frozen`) once. A new
+  difference between `picture()` and the end of `evaluate` must be added to `one_pass`; tests/test_core.cpp compares the two.
+- **`EvalOptions::only_picture`** (exact video, `frame`) stops at t. Without it the later steps are built too, for their durations
+  and for the editor (it knows their objects). An object of a later step may change earlier ones (`VGroup(a, b).arrange()`),
+  so the contents of every mobject are kept when t is reached and put back after the last step (`keep_at_t`).
+- **`TraceMemo`** (`EvalOptions::traces`): a TracedPath needs its point at every frame before; the threads of an export and of
+  the exact playback cache evaluate each of those once and share them.
 - **The fast render: one pass.** `EvalOptions::each_picture` (`manimcpp render --fast`, "Fast render" in the editor) makes ONE
   evaluation (t = 1e18) hand out every video frame on the way: `picture()` in `evaluate` does what the end of the function
   does for the one time t (camera at that moment from the camera at the start of the step, foreground order, moving mobjects,
   camera frame, time updaters, traces), but on a copy (`picture_copy`: the family without updaters / target / saved state;
   `view_of` and `moving_from` point at the copies), so other threads can draw it while the evaluation goes on. A wait that
   writes frozen frames gives one picture with `repeat`. The scene is evaluated frame by frame (as with updaters) also when it
-  has none. Where it is NOT the exact render: (1) an animation whose frame depends on the frame before (Wiggle: the centre is
-  read from the mobject as the last frame left it) in a scene without updaters, which the exact render moves to time t in one
-  go; playing every frame is what Manim does; (2) a TracedPath has one sample per frame handed out, not one per 1/fps of the
-  time axis, and does not change during a frozen wait; (3) objects of later steps are not built yet. Any change to the end
-  of `evaluate` must be made in `picture()` too. Check: render with and without `--fast --encoder cpu` and compare the files
-  (15 of the 16 test scenes are byte-identical, the other is (1)).
+  has none. The pictures are those of the exact render ([matching-manim.md](matching-manim.md), "Exact and fast render"). Any change to
+  the end of `evaluate` must be made in `picture()` too. Check: `manimcpp fastcheck scene.py [folder]`, which compares every
+  frame without a video in between.
 - **A text that changes in every frame** (`always_redraw(lambda: Text(f"{tracker.get_value():.1f}"))`) is a new string each
   time, so the cache of outlines in `Text` does not help and Pango lays it out. `build_text` keeps one recording surface and
   one Pango context for all texts: making a context per text was 1.2 ms of the 1.4 ms, and half of the time of playing such a
@@ -141,7 +150,9 @@ How the engine works and what it does to match Manim. Read the part you touch be
   that has an updater anywhere is evaluated frame by frame (`stepping` in `evaluate`): per frame the animations are interpolated, then
   the updaters of every scene mobject run, with `dt = 0` on the first frame of a play / wait and once more after a play, as in Manim.
   The mobject of a running animation is suspended, but the copies the animation interpolates between keep their updaters
-  (`Animation::update_mobjects`), which is why an animated mobject still follows its updater in Manim.
+  (`Animation::update_mobjects`), which is why an animated mobject still follows its updater in Manim. Not an `always_redraw`:
+  its updater is `lambda _: mob.become(func())`, which draws the original again also when a copy is updated, so the copies
+  stay as they were at the start (a FadeIn fades; checked against Manim's video of SSOCTfull, whose first second creates them).
 - **Coordinate systems.** `NumberLine` and the axes of `Axes` / `ThreeDAxes` / `NumberPlane` carry `attrs` `x_min`, `x_max`, `x_step`;
   `coords_to_point` / `point_to_coords` (graphing.h) are computed from where the axis lines are now, so they stay right after the axes are
   moved. A graph made by `axes.plot` keeps its function (`VMobject::curve`, `underlying_function`), which `get_area`, the Riemann
@@ -224,6 +235,16 @@ How the engine works and what it does to match Manim. Read the part you touch be
   setting covers (it is no longer applied to the whole family afterwards). `disable_ligatures` turns ligatures off in Pango and builds
   Manim's `_gen_chars` list: one submobject per character of the original text, an invisible zero-radius Dot for each whitespace.
   `line_spacing=-1` is the default (1.3 lines); any other value gives `1 + line_spacing`. `Paragraph` takes `line_spacing` too.
+- **New formulas are compiled several at a time** (`prepare_formulas` in project.cpp, called wherever a project has been opened).
+  Outside Windows `run_in_dir` (tex.cpp) starts the commands with `posix_spawn`, not `std::system`: macOS lets only one
+  thread at a time inside `std::system`, which made the eight threads wait for each other (16 formulas on an M1: 9.6 s
+  with `system`, 2.4 s without).
+  LaTeX and dvisvgm take about a second for each. A `TexRecorder` (tex.h) makes `compile` write down a formula that is not in
+  `media/Tex` and give an empty one; an evaluation at t = 0 under it builds every object, the later steps included, so it finds
+  them all; `compile_all` then makes them on up to 8 threads. Windows: 16 new formulas 18 s -> 4.9 s. If a new cache keeps mobjects
+  that can contain formulas, it must do nothing while `TexRecorder::current()` is set, as `redrawn` does. Formulas that only
+  appear while the timeline plays (`always_redraw` with a new text) are still compiled one by one; digits are not: when numbers
+  change in the scene, all ten are made.
 - **MathTex parts.** `VMobject::tex_matches` keeps every string and isolated substring with the compiled glyphs it covers (glyph
   leaves carry `attrs["tex_glyph"]`, so the match survives later edits such as BulletedList's dots). `set_color_by_tex`,
   `set_opacity_by_tex` and `set_color_by_tex_to_color_map` compare exactly, as Manim does (`MathTex("x^2")` has no part "x" unless it
@@ -248,6 +269,10 @@ How the engine works and what it does to match Manim. Read the part you touch be
   `to_original_color` restores the colour kept in `attrs["orig_color_r/g/b"]` (the `color` argument, else the class's own colour).
 
 ## Matching Manim
+
+The audit of December 2026 (every class and function of Manim 0.22.1 against the engine, numbers and pixels) has a file of
+its own, [matching-manim.md](matching-manim.md), sorted by area. Read the area there first; where the list below says
+something else, that file is right.
 
 - **Text glyphs and TeX strings.** Every glyph of `Text` / `MarkupText` ends with Manim's closing curve (a zero-length curve when the contour was closed already, `manim_close_glyph`), so curve counts match when morphing. `MarkupText` handles `<gradient offset="a,b">` and the deprecated `<color col=>` like Manim (colours first, then gradients). `MathTex` runs `_modify_special_strings` on the joined string (`\left` / `\right` counts, filler, stray `array`). `index_labels(mobject)` is a native object.
 - **Matching Manim.** Things that were wrong once and are easy to get wrong again: default `rate_func` is `smooth`
@@ -347,7 +372,7 @@ is a live starred item; `sq.side_length = 3` is `scale(3 / sq.side_length)`; `La
   mobject without points. `copy()` also copies `target` and `saved_state`. `insert(index, mobject)`, `update(dt, recursive)` and
   `x.always.method(...)` (importer: one `add_updater(..., call_updater=True)` per call) exist; an updater's second lambda parameter must be
   called `dt`. The camera splits and closes subpaths with `approx2d_rel` (x, y, `atol + 1e-5 * |b|`); `ImageMobject.set_resampling_algorithm`
-  picks the Cairo filter (`attrs["resampling_algorithm"]`, PIL's numbers); point clouds use `Camera.adjusted_thickness`. The exporter marks
+  picks PIL's filter, nearest / bilinear / bicubic (`attrs["resampling_algorithm"]`, PIL's numbers); point clouds use `Camera.adjusted_thickness`. The exporter marks
   its empty-timeline `self.wait()` with `# manimcpp: empty timeline`; only that marker makes the importer drop the wait.
 
 - **Colours and shapes (shapes-colours audit).** `Color::to_hex` truncates like `ManimColor.to_hex` (`to_hex_nearest` rounds, for folded

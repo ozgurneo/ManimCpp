@@ -1,23 +1,28 @@
 // Basic checks of the engine against values measured in Manim CE.
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "core/expr.h"
 #include "core/geometry.h"
 #include "core/graphing.h"
+#include "core/image_file.h"
 #include "core/svg.h"
 #include "core/three_d.h"
 #include "core/tex.h"
 #include "core/animation.h"
 #include "core/rate_functions.h"
 #include "model/manim_api.h"
+#include "model/manimized.h"
 #include "model/project.h"
+#include "model/py_run.h"
 #include "model/registry.h"
 
 using namespace mc;
@@ -29,7 +34,19 @@ static int failures = 0;
     } while (0)
 static bool near(double a, double b, double tol = 1e-3) { return std::abs(a - b) < tol; }
 
+// The scenes of the audit against Manim (tests/audit/<area>.inc, one file per area). `body` is the body of construct(),
+// each line indented by 8 spaces. Imports it and evaluates it at time t; false when the importer refuses the script.
+static bool audit_scene(const std::string& body, mc::Project& pr, mc::EvalInfo& info, double t = 0, std::vector<std::string>* notes = nullptr) {
+    pr = mc::Project();
+    info = mc::EvalInfo();
+    std::vector<std::string> said;
+    if (!mc::Project::from_python("from manim import *\n\nclass A(Scene):\n    def construct(self):\n" + body, pr, notes ? notes : &said)) return false;
+    mc::evaluate(pr, t, &info);
+    return true;
+}
+
 int main() {
+    struct Flush { ~Flush() { std::fflush(stdout); } } flush;  // before the libraries shut down: what is printed was lost there now and then
     manim_api().load(find_data_file("manim_api.json"));
     Registry::get().rebuild();
     // The formulas of these tests are kept, compiled, in tests/cache (and the code colours next to them), so the tests
@@ -166,7 +183,7 @@ int main() {
             "        s = Square(side_length=3).move_to(2 * RIGHT + UP)\n"
             "        t = Text('Hi', font_size=72)\n"
             "        self.add(s)\n"
-            "        d = Dot().add_n_more_submobjects(2)\n"
+            "        d = Dot().apply_over_attr_arrays(2)\n"
             "        # intro\n"
             "        self.play(Write(t), s.animate(run_time=2).rotate(PI / 2),\n"
             "                  run_time=1.5)\n"
@@ -179,7 +196,7 @@ int main() {
         CHECK(Project::from_python(hand, h, &notes));
         CHECK(h.scene_name == "Demo" && h.background == "#101010");
         CHECK(h.object("s") && h.object("t") && h.object("c"));
-        CHECK(!h.object("d"));  // .add_n_more_submobjects() is not a method the editor has: the line is kept as Python
+        CHECK(!h.object("d"));  // .apply_over_attr_arrays() is not a method the editor has: the line is kept as Python
         if (h.object("c")) {
             auto& c = *h.object("c");
             CHECK(near(c.params["radius"].get<double>(), 2.0));
@@ -330,7 +347,7 @@ int main() {
             auto display = zi.objects["zoomed_display"];
             auto zf = zi.objects["zoomed_frame"];
             CHECK(display && display->view_of == zf && near(zf->width(), 1.8, 1e-6) && near(zf->height(), 0.3, 1e-6));
-            CHECK(after.mobjects.size() == 3 && after.mobjects.back() == display);  // frame and display are in front
+            CHECK(after.mobjects.size() == 5 && after.mobjects.back() == display);  // in front (add_foreground_mobjects lists both twice: Scene.add(*new, *foreground))
             auto cam = zp.camera(320, 180);
             Frame f(320, 180);
             render_mobjects(f, after.mobjects, cam);
@@ -519,8 +536,9 @@ int main() {
         Scene sc;
         Blink bl(sq2, 0.5, 0.5, 2);
         CHECK(near(bl.run_time, 2.5));
+        bl.add_to_scene(sc);
         bl.setup_scene(sc);
-        CHECK(sc.contains(sq2));  // Scene.play adds the mobject of an animation that is not an introducer
+        CHECK(sc.in_family(sq2.get()));  // Scene.play adds the mobject of an animation that is not an introducer
         bl.begin();
         bl.interpolate(0.3);      // 0.75 s: off
         CHECK(sq2->stroke_opacity == 0);
@@ -662,7 +680,7 @@ int main() {
         CHECK(near(both->width(), 1.0) && near(both->get_center().x, 0.5) && both->subpaths().size() == 1);
         CHECK(near(BooleanOperation("Union", {a.get(), b.get()})->width(), 3.0));
         auto diff = BooleanOperation("Difference", {a.get(), b.get()});
-        CHECK(near(diff->width(), 2.0) && diff->num_curves() == 6);
+        CHECK(near(diff->width(), 2.0) && diff->num_curves() == 7);  // Manim: the 6 sides and the line of length 0 that CLOSE adds (the contour starts at a crossing)
         CHECK(BooleanOperation("Exclusion", {a.get(), b.get()})->subpaths().size() == 2);
         double radius = 0;
         Vec3 pole = polylabel({{{-2, -1, 0}, {2, -1, 0}, {2, 1, 0}, {-2, 1, 0}}}, 0.01, &radius);
@@ -940,7 +958,9 @@ int main() {
         CHECK(near(sq_x(2.999).y, 0.0, 0.01) && near(sq_x(2.999).x, -2.0));  // ApplyFunction
         CHECK(near(sq_x(3.999).x, 2.0, 0.01));                               // UpdateFromAlphaFunc at its end
         CHECK(info.step_duration.size() == 5 && near(info.step_duration[4], 0.5 * 2 / 3 + 0.5 * 2 / 4));   // ChangeSpeed's run time follows from the speeds
-        CHECK(near(sq_x(4.6).y, 1.0) && info.warnings.empty());
+        // np.piecewise answers in the type of its argument: the rate function gives the whole number 1 at the end, so 0.9999999999999999 becomes 0
+        // and the square ends where it began (measured in Manim: y = 0)
+        CHECK(near(sq_x(4.6).y, 0.0) && info.warnings.empty());
     }
 
     // LaTeX classes, when latex and dvisvgm are installed (values from Manim 0.22.1)
@@ -984,7 +1004,11 @@ int main() {
             CHECK(near(chart->submobjects[0]->submobjects[1]->height(), 4.0, 0.05) && near(chart->submobjects[0]->submobjects[0]->width(), 0.6, 0.05));
             auto polar = PolarPlane();
             CHECK(polar_add_coordinates(*polar) && polar->submobjects.size() == 5);
-            CHECK(polar->submobjects[4]->submobjects[0]->submobjects.size() == 20);
+            // coordinate_labels = VGroup(r_mobs, a_mobs), and r_mobs is the x axis itself (add_numbers returns the line): Manim 0.22.1
+            CHECK(polar->submobjects[4]->submobjects.size() == 2 && polar->submobjects[4]->submobjects[0] == polar->submobjects[2]);
+            CHECK(polar->submobjects[4]->submobjects[1]->submobjects.size() == 20);
+            auto polar_copy = polar->copy();  // (a copy keeps the axis as one mobject)
+            CHECK(polar_copy->submobjects[4]->submobjects[0] == polar_copy->submobjects[2] && polar_copy->submobjects[2] != polar->submobjects[2]);
             CHECK(near(LabeledPolygram({{{-2, -1, 0}, {2, -1, 0}, {2, 1, 0}, {-2, 1, 0}}}, "A")->submobjects[0]->get_center().y, 0, 0.02));
             bool threw = false;
             try { MathTex({"\\notacommand"}); } catch (std::exception&) { threw = true; }
@@ -1146,8 +1170,9 @@ int main() {
         CHECK(info.python_only_objects == 0 && info.warnings.empty());
         CHECK(info.objects["trace"]->num_curves() == 1 && near(info.objects["trace"]->height(), 0));
         evaluate(pr, 1.5, &info);
-        // one sample per frame; the dot has moved up by 3
-        CHECK(info.objects["trace"]->num_curves() == 46 && near(info.objects["trace"]->height(), 3) && near(info.objects["trace"]->stroke_width, 4));
+        // TracedPath.update_path is an updater: a line per call. Manim 0.22.1 has 192 points at the frame of 1.5 s (30 frames of
+        // the play, the update after it, the one before the wait, 16 frames of the wait); the dot has moved up by 3
+        CHECK(info.objects["trace"]->num_curves() == 48 && near(info.objects["trace"]->height(), 3) && near(info.objects["trace"]->stroke_width, 4));
         auto& copies = info.objects["boundary"]->submobjects;
         // 1.5 s minus the two frames the updaters lose: the second colour is being drawn, the first fades
         CHECK(copies.size() == 2 && near(copies[0]->stroke_width, 3) && copies[0]->stroke_color == parse_color("BLUE_B"));
@@ -1820,7 +1845,7 @@ int main() {
         CHECK(param("a", "color") == "#FC6255");  // "red" is RED
         CHECK(param("b", "color").is_string() && param("b", "color") != "#236B8E");  // BLUE_E.darker(0.3)
         CHECK(param("c", "color") == "#336699");
-        CHECK(param("d", "color") == "#FF8000");   // floats are 0..1
+        CHECK(param("d", "color") == "#FFFF80000000");   // floats are 0..1 (16 bits a channel, what Cairo takes)
         CHECK(param("e", "color") == "#FF8800");
         CHECK(param("f", "color") == "#AA9399");
         CHECK(param("g", "color").is_string());
@@ -2034,9 +2059,11 @@ int main() {
                 CHECK(near(o["z"]->get_center().x, want.x, 1e-6) && near(o["z"]->get_center().y, want.y, 1e-6));
                 Vec3 w2 = coords_to_point(*o["cp"], 1, 3);
                 CHECK(near(o["z2"]->get_center().x, w2.x, 1e-6) && near(o["z2"]->get_center().y, w2.y, 1e-6));
-                MobPtr nums;  // the imaginary axis numbers carry the unit i
-                for (auto& sm : axis_of(*o["cp"], 1)->submobjects) if (sm->attrs.count("is_numbers")) nums = sm;
-                CHECK(nums && !nums->submobjects.empty() && nums->submobjects[0]->attr_text == "i");
+                // ComplexPlane.add_coordinates() adds ONE group to the plane (x numbers, then the imaginary ones with the unit i);
+                // the axes get nothing (Manim 0.22.1: 5 submobjects, 14 + 8 numbers)
+                auto& cps = o["cp"]->submobjects;
+                CHECK(cps.size() == 5 && cps[4]->submobjects.size() == 22 && cps[2]->submobjects.empty() && cps[3]->submobjects.empty());
+                CHECK(cps.size() == 5 && cps[4]->submobjects.size() == 22 && cps[4]->submobjects[13]->attr_text.empty() && cps[4]->submobjects[14]->attr_text == "i");
             } else CHECK(false);
             CHECK(o.count("labels") && o["labels"]->submobjects.size() == 2);
         }
@@ -2194,7 +2221,7 @@ int main() {
         if (sh.size() == 5) {
             CHECK(near(sh[0].mob->fill_color.r, 1) && near(sh[0].mob->fill_color.g, 0));
             CHECK(near(sh[1].mob->fill_color.r, 1) && near(sh[1].mob->fill_color.g, 0x8c / 255.0, 0.01));
-            CHECK(near(sh[1].mob->stroke_color.b, 1) && near(sh[1].mob->stroke_opacity, 0.5) && near(sh[1].mob->stroke_width, 2));
+            CHECK(near(sh[1].mob->stroke_color.b, 1) && near(sh[1].mob->stroke_opacity, 128 / 255.0) && near(sh[1].mob->stroke_width, 2));
             CHECK(near(sh[2].mob->fill_color.g, 0.5, 0.01));
             CHECK(near(sh[3].mob->stroke_width, 3));  // 1 * sqrt(|det|) of scale(3)
             CHECK(near(sh[4].mob->fill_opacity, 0x88 / 255.0, 0.01));
@@ -2271,7 +2298,9 @@ int main() {
         CHECK(near(fi.objects["a"]->stroke_opacity, 0.25, 1e-3));  // linear, not smooth on smooth
         evaluate(fd, 1.5, &fi);
         double tip_h = Arrow(LEFT, 3 * RIGHT)->submobjects[0]->height();
-        CHECK(near(fi.objects["arrow"]->submobjects[0]->height(), tip_h, 1e-6));  // the tip keeps its size (Arrow.scale)
+        // Arrow.scale(0) puts the tip back full size but pointing LEFT (position_tip of a line without length), so half way
+        // the tip has turned flat: as wide as ever in x, no height (measured in Manim)
+        CHECK(near(fi.objects["arrow"]->submobjects[0]->height(), 0, 1e-6) && near(fi.objects["arrow"]->submobjects[0]->width(), 0, 1e-6) && tip_h > 0.3);
         evaluate(fd, 2.5, &fi);
         CHECK(fi.warnings.empty() && fi.objects["sq"]->width() < 2 && fi.objects["sq"]->get_center().y > 0.3);  // GrowFromPoint towards a mobject
 
@@ -2290,10 +2319,10 @@ int main() {
         CHECK(gs.steps.size() >= 10 && gs.steps[0].group && gs.steps[0].group_rate_func == "smooth" && near(gs.steps[0].lag_ratio, 0.5));
         CHECK(!gs.steps[0].anims[0].params.contains("extra_kwargs") || gs.steps[0].anims[0].params["extra_kwargs"] == "");
         CHECK(gs.steps[1].kind == StepKind::Wait && near(gs.steps[1].duration, 2) && gs.steps[1].frozen_frame == 1);
-        CHECK(gs.steps[2].frozen_frame == 0 && gs.steps[3].kind == StepKind::Wait && near(gs.steps[3].duration, 3));
+        CHECK(gs.steps[2].frozen_frame == 0 && gs.steps[3].kind == StepKind::Wait && near(gs.steps[3].duration, 1.0 / 30) && near(gs.steps[3].max_duration, 3));  // (True after the first frame)
         EvalInfo gi;
         Scene gsc = evaluate(gs, 100, &gi);
-        CHECK(near(gi.total, 1.5 + 2 + 1 + 3));
+        CHECK(near(gi.total, 1.5 + 2 + 1 + 1.0 / 30));
         CHECK(gsc.mobjects.size() == 1 && gsc.mobjects[0] == gi.objects["a"]);  // clear, then replace(c, a)
         std::string gpy = gs.to_python();
         CHECK(gpy.find("LaggedStart(FadeOut(a), FadeOut(b), lag_ratio=0.5, rate_func=rate_functions.smooth)") != std::string::npos);
@@ -2479,7 +2508,9 @@ int main() {
             CHECK(near(o["d5"]->get_center().x, 1) && near(o["d5"]->get_center().y, 2));               // (1, 0) + (0, 2) + (0, 0)
             CHECK(near(o["d6"]->get_center().x, 0) && near(o["d6"]->get_center().y, 0));               // projection onto the y axis
             CHECK(near(o["s"]->get_center().y, 2, 1e-6) && near(o["s"]->get_center().x, 0, 1e-6));     // point_at_angle(PI / 2)
-            CHECK(near(o["d7"]->get_center().x, 3, 1e-6) && near(o["d7"]->get_center().y, 0, 1e-6));   // get_arc_center after move_arc_center_to([3, 0, 0])
+            // d7 was made before a.move_arc_center_to([3, 0, 0]) and d8 after it: statements count in the script's order, as in Manim
+            CHECK(near(o["d7"]->get_center().x, 1, 1e-6) && near(o["d7"]->get_center().y, 1, 1e-6));
+            CHECK(near(o["d8"]->get_center().x, 3, 1e-6) && near(o["d8"]->get_center().y, 0, 1e-6));
             Vec3 arc_c;
             CHECK(arc_center_of(*Arc(2, 0, PI / 2, 9, Vec3(1, 1, 0)), arc_c) && near(arc_c.x, 1, 1e-9) && near(arc_c.y, 1, 1e-9));
             CHECK(near(o["c1"]->get_center().x, 4, 1e-6) && near(o["c1"]->get_center().y, 2, 1e-6));   // arc_center on a Circle
@@ -2735,7 +2766,9 @@ int main() {
                 auto fam = m->family_with_points();
                 return fam.empty() ? 0.0 : (fam[0]->points.back() - fam[0]->points.front()).norm();
             };
-            CHECK(info.objects["l0"] && info.objects["l1"] && dash_len(info.objects["l1"]) > dash_len(info.objects["l0"]) + 1e-3);
+            // Manim: 7 dashes of 0.0476 and 13 of 0.0462 (the line is 0.6666666666666672 long, so ceil(len / 0.05 * 0.9) is 13, not 12)
+            CHECK(info.objects["l0"] && info.objects["l1"] && info.objects["l0"]->submobjects.size() == 7 &&
+                  (info.objects["l1"]->submobjects.size() == 13 || info.objects["l1"]->submobjects.size() == 12) && near(dash_len(info.objects["l0"]), 0.047619, 1e-5));
             auto l2 = info.objects["l2"];
             CHECK(l2 && near(l2->family_with_points()[0]->stroke_color.r, 1.0, 0.05) && l2->family_with_points()[0]->stroke_color.g < 0.5);
             auto lab = info.objects["lab"];
@@ -2780,7 +2813,7 @@ int main() {
             auto pp = info.objects["pp"], cp = info.objects["cp"];
             CHECK(pp && near(pp->submobjects[1]->family().back()->stroke_width, 4) && near(pp->submobjects[0]->family().back()->stroke_width, 2) &&
                   near(pp->submobjects[1]->family().back()->stroke_color.r, parse_color("RED").r));
-            CHECK(pp && pp->submobjects.back()->submobjects.size() == 1 && pp->submobjects.back()->submobjects[0]->submobjects.size() == 2);
+            CHECK(pp && pp->submobjects.back()->submobjects.size() == 2 && pp->submobjects.back()->submobjects[1]->submobjects.size() == 2);  // VGroup(x_axis, a_mobs)
             CHECK(cp && cp->submobjects.back()->submobjects.size() == 3);
         }
         {   // ThreeDAxes(axis_config, z_axis_config), get_z_axis_label(rotation=0), plot_surface(colorscale=...)
@@ -2986,11 +3019,12 @@ int main() {
             auto sl = StreamLines([] { FieldConfig c; c.func = "lambda pos: np.array([0, 0, 0])"; c.x_range = {-6, 6, 0.3}; c.y_range = {0, 0, 1}; return c; }());
             CHECK(sl->submobjects.size() == 42);
         }
-        {   // NumberPlane / ComplexPlane / PolarPlane are made smooth again after apply_function
+        {   // NumberPlane / ComplexPlane / PolarPlane are NOT made smooth after apply_function (Manim 0.22.1: VMobject.__init__ resets
+            // make_smooth_after_applying_functions to False); the numbers are Manim's
             auto plane = NumberPlane();
             plane->apply_function([](const Vec3& p) { return Vec3(p.x, p.y + 0.3 * std::sin(p.x), p.z); });
             auto& line = plane->submobjects[1]->submobjects[0];
-            CHECK(line->points.size() >= 4 && approx(line->points[1], lerp(line->points[0], line->points[3], 1.0 / 3), 1e-6));
+            CHECK(line->points.size() >= 4 && approx(line->points[0], Vec3(-7.11111111, -0.22095899, 0), 1e-6) && approx(line->points[1], Vec3(-2.37037037, 0.76550402, 0), 1e-6));
         }
         {   // camera.auto_zoom(animate=False) at once, activate_zooming(animate=True): the display comes with the second play
             Project pr; EvalInfo info;
@@ -3120,7 +3154,7 @@ int main() {
                 if (pr.steps[i].kind == StepKind::Play) { (play1 < 0 ? play1 : play2) = nf; ++k; }
                 if (pr.steps[i].kind == StepKind::Wait) (wait1 < 0 ? wait1 : wait2) = nf;
             }
-            CHECK(play1 == (int)std::ceil(0.51 * pr.fps - 1e-6) && wait1 == (int)std::floor(0.51 * pr.fps + 1e-6) && play2 == 1 && wait2 == 0);
+            CHECK(play1 == (int)std::ceil(0.51 * pr.fps - 1e-6) && wait1 == (int)std::floor(0.51 * pr.fps + 1e-6) && play2 == 1 && wait2 == 1);  // (wait(0.01): validate_run_time makes it one frame)
         }
     }
 
@@ -3273,7 +3307,7 @@ int main() {
         try { Star(5, 1, -1, 2, TAU / 4); } catch (std::exception&) { threw = true; }
         CHECK(!threw);
         // ManimColor.to_hex truncates; a colour name that does not exist is an error; "0x" hex
-        { Color half{0.5, 0.5, 0.5, 1}; CHECK(half.to_hex() == "#7F7F7F" && half.to_hex_nearest() == "#808080"); }
+        { Color half{0.5, 0.5, 0.5, 1}; CHECK(half.to_hex() == "#7F7F7F" && half.to_hex_nearest() == "#800080008000"); }
         threw = false;
         try { parse_color("NOT_A_COLOUR"); } catch (std::exception&) { threw = true; }
         CHECK(threw && near(parse_color("0xFF0000").r, 1, 1e-9) && near(parse_color("red").r, parse_color("RED").r, 1e-9));
@@ -3548,21 +3582,387 @@ int main() {
             CHECK(approx(bd->get_center(), coords_to_point(*bax, 1, 1), 1e-9));  // a statement on another object, read the general way
             CHECK(approx(bprobe->get_center(), coords_to_point(*bax, 2, 0), 1e-9));  // a value of a part that is named with a dot
         }
-        std::string where = (std::filesystem::temp_directory_path() / "manimcpp_test_baked.json").string();
+        std::string where = (std::filesystem::temp_directory_path() / ("manimcpp_test_baked_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".json")).string();
         CHECK(bp.save(where));  // the table goes into the project file
         std::ifstream saved(where);
         std::stringstream text;
         text << saved.rdbuf();
         CHECK(text.str().find("\"test_table\"") != std::string::npos);
         saved.close();
-        std::filesystem::remove(where);
+        { std::error_code ec; std::filesystem::remove(where, ec); }  // (a virus scanner may still read it)
     }
+
+    // the video export: one evaluation that hands out every picture gives what one evaluation per frame gives
+    {
+        const std::string head = "from manim import *\nclass P(ThreeDScene):\n    def construct(self):\n";
+        const std::string body = head +
+            "        t = ValueTracker(0)\n        sq = Square()\n        d = always_redraw(lambda: Dot([t.get_value(), 1, 0]))\n"
+            "        self.add(sq, d)\n        self.play(t.animate.set_value(2), run_time=0.71)\n"
+            "        self.begin_ambient_camera_rotation(rate=0.3)\n        self.wait(0.4)\n        self.stop_ambient_camera_rotation()\n"
+            "        g = VGroup(sq).move_to(LEFT)\n        self.wait(0.5)\n";
+        Project pr;
+        CHECK(Project::from_python(body, pr));
+        EvalInfo all;
+        evaluate(pr, 1e18, &all);
+        CHECK(all.one_pass && all.step_frozen.size() == all.step_frames.size() && all.step_frozen.back());
+        auto exact = [](const Vec3& a, const Vec3& b) { return a.x == b.x && a.y == b.y && a.z == b.z; };
+        EvalOptions one, single;
+        single.only_picture = true;
+        int pictures = 0, wrong = 0;
+        one.each_picture = [&](double when, Scene& s, int, const EvalInfo&) {
+            ++pictures;
+            Scene e = evaluate(pr, when, nullptr, single);
+            bool same = s.mobjects.size() == e.mobjects.size() && s.camera.theta == e.camera.theta;
+            for (size_t i = 0; same && i < e.mobjects.size(); ++i) {
+                auto a = s.mobjects[i]->family(), b = e.mobjects[i]->family();
+                same = a.size() == b.size();
+                for (size_t k = 0; same && k < a.size(); ++k) {
+                    same = a[k]->points.size() == b[k]->points.size();
+                    for (size_t n = 0; same && n < a[k]->points.size(); ++n) same = exact(a[k]->points[n], b[k]->points[n]);
+                }
+            }
+            wrong += !same;
+        };
+        evaluate(pr, 1e18, nullptr, one);
+        CHECK(pictures == 22 + 12 + 1 && wrong == 0);
+
+        // a group of a later step that arranges earlier objects: not before its time, and the editor knows it all the same
+        for (std::string updater : {"", "        a.add_updater(lambda m: m.set_opacity(0.5))\n"}) {
+            Project ar;
+            CHECK(Project::from_python(head + "        a = Square()\n        b = Circle().shift(RIGHT * 3)\n" + updater +
+                                       "        self.add(a, b)\n        self.play(a.animate.shift(UP))\n        self.wait(1)\n"
+                                       "        g = VGroup(a, b).arrange(DOWN)\n        self.play(FadeOut(g))\n        self.wait(1)\n", ar));
+            for (double t : {0.0, 0.5, 1.5, 2.5}) {
+                EvalInfo full, part;
+                Scene s = evaluate(ar, t, &full), q = evaluate(ar, t, &part, single);
+                CHECK(s.mobjects.size() == q.mobjects.size() && near(full.total, 4, 1e-9) && full.objects.count("g"));
+                for (auto id : {"a", "b"}) CHECK(exact(full.objects[id]->get_center(), part.objects[id]->get_center()));
+                if (t < 2) CHECK(near(full.objects["b"]->get_center().x, 3, 1e-9));
+            }
+        }
+
+        // without updaters a frame is reached in one go: an evaluation per frame. A TracedPath is an updater that takes dt
+        // (TracedPath.update_path): every frame is played, the wait is not a frozen one, and one pass gives the same
+        Project plain, traced;
+        CHECK(Project::from_python(head + "        self.play(Create(Square()))\n", plain));
+        evaluate(plain, 1e18, &all);
+        CHECK(!all.one_pass);
+        CHECK(Project::from_python(head + "        d = Dot()\n        p = TracedPath(d.get_center)\n        self.add(d, p)\n"
+                                          "        self.play(d.animate.shift(RIGHT))\n        self.wait(1)\n", traced));
+        evaluate(traced, 1e18, &all);
+        CHECK(all.one_pass && !all.step_frozen.back());
+        EvalOptions shared;  // (EvalOptions::traces is not used any more: the points are the same with it)
+        shared.only_picture = true;
+        shared.traces = std::make_shared<TraceMemo>();
+        for (double t : {0.5, 1.5, 0.8}) {
+            EvalInfo a, b;
+            evaluate(traced, t, &a);
+            evaluate(traced, t, &b, shared);
+            auto &x = a.objects["p"]->points, &y = b.objects["p"]->points;
+            bool same = x.size() == y.size() && !x.empty();
+            for (size_t n = 0; same && n < x.size(); ++n) same = exact(x[n], y[n]);
+            CHECK(same);
+        }
+        evaluate(traced, 1e18, &all);
+        CHECK(all.objects["p"]->points.size() == 252);  // Manim 0.22.1: 60 frames, and the updates after the play, before and after the wait
+    }
+
+    // a group filled in a loop after t: the later LaggedStart over its parts counts in the total at every t, without a warning.
+    // The parts are counted while always_redraw objects are there, whose names (ax) are not reported as unknown
+    {
+        Project late;
+        std::vector<std::string> kept, typos;
+        std::string err;
+        CHECK(Project::from_python(
+            "from manim import *\nclass A(Scene):\n    def construct(self):\n        ax = Axes()\n        t = ValueTracker(0)\n"
+            "        c = always_redraw(lambda: ax.plot_line_graph([0, 1], [0, t.get_value()], add_vertex_dots=False))\n        self.add(c)\n"
+            "        self.play(t.animate.set_value(1))\n        g = VGroup()\n        for i in range(3):\n            k = Dot()\n"
+            "            k.shift(i * RIGHT)\n            g.add(k)\n        self.play(LaggedStart(*[FadeIn(q) for q in g], lag_ratio=0.5))\n        self.wait()\n",
+            late, &kept, &err, &typos));
+        CHECK(kept.empty() && typos.empty());
+        for (double when : {0.0, 0.5, 1.5, 9.0}) {
+            EvalInfo info;
+            evaluate(late, when, &info);
+            CHECK(std::abs(info.total - 4) < 1e-9 && info.warnings.empty());
+        }
+    }
+
+    // FadeIn of an always_redraw object fades, alone and in a group; it is drawn again once the animation is over
+    for (std::string shown : {"c", "VGroup(c)"}) {
+        Project fade;
+        CHECK(Project::from_python("from manim import *\nclass A(Scene):\n    def construct(self):\n        t = ValueTracker(1)\n"
+                                   "        c = always_redraw(lambda: Circle(radius=t.get_value()))\n        g = " + shown + "\n"
+                                   "        self.play(FadeIn(g))\n        self.play(t.animate.set_value(2))\n        self.wait()\n", fade));
+        EvalInfo half, after;
+        evaluate(fade, 0.5, &half);
+        evaluate(fade, 2.5, &after);
+        CHECK(std::abs(half.objects["c"]->stroke_opacity - 0.5) < 0.05);
+        CHECK(std::abs(after.objects["c"]->stroke_opacity - 1) < 1e-9 && std::abs(after.objects["c"]->width() - 4) < 1e-6);
+    }
+
+    // a script run without Python (py_run.cpp): the text it is flattened to is flatten_manim.py's (tools/compare_flatten.py
+    // compares whole scenes, where there is a Python)
+    {
+        const std::string script = R"PY(from manim import *
+import math
+
+INK = "#123456"
+
+def label(text, size=20, color=INK, **kwargs):
+    return Text(text, font_size=96, color=color, **kwargs).scale(size / 96)
+
+class Pair(VGroup):
+    def __init__(self, a, b, gap=1.0):
+        super().__init__(a, b)
+        self.gap = gap
+        b.next_to(a, RIGHT, buff=gap)
+
+class A(Scene):
+    def construct(self):
+        x = np.linspace(0, 2, 5)
+        y = x ** 2 - 0.5
+        ax = Axes(x_range=[0, 2, 1])
+        dots = VGroup(*[Dot(ax.c2p(a, b)) for a, b in zip(x[1:4:2], y[y > 0])])
+        pair = Pair(label(f"{y.max():.2f}", 24), *[Square()], gap=math.floor(2.7))
+        t = ValueTracker(0)
+        line = VMobject()
+        def redraw(mob, k=2):
+            v = t.get_value()
+            mob.set_points_as_corners(ax.c2p(np.column_stack([x, np.clip(y * v, None, k)])))
+        line.add_updater(redraw)
+        ring = Circle().add_updater(lambda m: m.move_to([t.get_value(), 0, 0]))
+        self.play(LaggedStart(*[FadeIn(d, shift=UP) for d in dots], lag_ratio=0.1), t.animate.set_value(1), run_time=0.1)
+        if len(pair) == 2 and pair.gap == 2:
+            self.play(*map(FadeOut, self.mobjects))
+)PY";
+        FlatScript flat;
+        std::string why;
+        CHECK(run_script(script, "test.py", "", flat, why));
+        auto has = [&](const char* line) { return flat.code.find(std::string("        ") + line + "\n") != std::string::npos; };
+        CHECK(has("axes_1 = Axes(x_range=[0, 2, 1])"));
+        CHECK(has("dot_1 = Dot(axes_1.c2p(0.5, 0.5))") && has("dot_2 = Dot(axes_1.c2p(1.5, 1.75))") && has("v_group_1 = VGroup(dot_1, dot_2)") == false && has("vgroup_1 = VGroup(dot_1, dot_2)"));
+        CHECK(has("text_1 = Text(\"3.50\", font_size=96, color=\"#123456\")") && has("text_1.scale(0.25)"));
+        CHECK(has("square_1.next_to(text_1, [1.0, 0.0, 0.0], buff=2)"));
+        CHECK(has("circle_1.add_updater(lambda mob: mob.move_to([value_tracker_1.get_value(), 0, 0]))"));
+        CHECK(has("self.play(LaggedStart(FadeIn(dot_1, shift=[0.0, 1.0, 0.0]), FadeIn(dot_2, shift=[0.0, 1.0, 0.0]), lag_ratio=0.1), value_tracker_1.animate.set_value(1), run_time=0.1)"));
+        CHECK(has("group_1 = Group()") && has("self.play(FadeOut(group_1), FadeOut(value_tracker_1), FadeOut(dot_1), FadeOut(dot_2))"));
+        CHECK(flat.notes.empty() && flat.tables.size() == 1);
+        if (!flat.tables.empty()) {
+            auto& table = flat.tables[0].second;
+            CHECK(table.keys.size() >= 3 && table.keys.back() == 1 && table.keys.size() == table.rows.size());
+            CHECK(table.rows.back() == "(mob.set_points_as_corners([axes_1.c2p(0.0, -0.5), axes_1.c2p(0.5, -0.25), axes_1.c2p(1.0, 0.5), axes_1.c2p(1.5, 1.75), axes_1.c2p(2.0, 2.0)]))");
+        }
+        // what it does not know, and an error of the script: said, and left to Python
+        CHECK(!run_script("from manim import *\nfrom scipy import stats\nclass A(Scene):\n    def construct(self):\n        self.add(Text(str(stats.zscore([1, 2]))))\n", "", "", flat, why) &&
+              why.find("line 5") != std::string::npos && why.find("scipy") != std::string::npos);
+        CHECK(!run_script("from manim import *\nclass A(Scene):\n    def construct(self):\n        x = [1, 2][5]\n", "", "", flat, why) && why.find("IndexError") != std::string::npos);
+        // the camera's colour is written down (a text a script keeps on an object is not)
+        CHECK(run_script("from manim import *\nclass A(Scene):\n    def construct(self):\n        self.camera.background_color = RED\n        d = Dot()\n        d.tag = \"x\"\n        self.add(d)\n", "", "", flat, why) &&
+              flat.code.find("self.camera.background_color = RED") != std::string::npos && flat.code.find("tag") == std::string::npos);
+        // tables made side by side; an updater that remembers its calls, for another one too, is worked out in the usual order
+        for (bool remembers : {false, true}) {
+            const std::string two = std::string("from manim import *\nimport numpy as np\nclass A(Scene):\n    def construct(self):\n"
+                "        t = ValueTracker(0)\n        seen = []\n        a, b = Dot(), Dot()\n"
+                "        def f(m):\n            v = float(np.sin(t.get_value()))\n") + (remembers ? "            seen.append(v)\n" : "") +
+                "            m.move_to([v, len(seen), 0])\n"
+                "        def g(m):\n            m.move_to([float(np.cos(t.get_value())), len(seen), 0])\n"
+                "        a.add_updater(f)\n        b.add_updater(g)\n        self.add(a, b)\n        self.play(t.animate.set_value(1), run_time=0.5)\n";
+            FlatScript made;
+            CHECK(run_script(two, "", "", made, why) && made.tables.size() == 2);
+            if (made.tables.size() != 2) continue;
+            auto &first = made.tables[0].second, &second = made.tables[1].second;
+            if (remembers) {  // called at every frame, as Manim does: the first call has one value, g sees what f added
+                bool all = first.rows.size() == second.rows.size() && first.rows.size() >= 15;
+                for (size_t k = 0; all && k < first.rows.size(); ++k)
+                    for (auto* t : {&first, &second}) all &= t->rows[k].find(", " + std::to_string(k + 1) + ",") != std::string::npos;
+                CHECK(all);
+                continue;
+            }
+            const std::string calls = std::to_string(first.keys.size() + 1);  // (once to see what it reads, then every value)
+            CHECK((first.rows.back().find(", " + calls + ",") != std::string::npos) == remembers);
+            CHECK((second.rows.front().find(", " + calls + ",") != std::string::npos) == remembers);
+        }
+        CHECK(!run_script("from manim import *\nclass A(Scene):\n    def construct(self)\n        pass\n", "", "", flat, why));
+        CHECK(!run_script("from manim import *\ndef f(n): return f(n + 1)\nclass A(Scene):\n    def construct(self):\n        f(0)\n", "", "", flat, why));
+        // functions that call themselves, on a thread as in the editor (its stack is 512 KB on macOS). The importer comes before
+        // the runner: it must get past them, and say so, because its note is what makes the runner start
+        std::thread([&] {
+            const std::string scene = "class A(Scene):\n    def construct(self):\n        self.add(Dot([f(3), 0, 0]))\n        self.wait(1)\n";
+            const std::string factorial = "from manim import *\ndef f(n):\n    return 1 if n <= 1 else n * f(n - 1)\n" + scene;
+            for (const std::string& text : {factorial, "from manim import *\ndef f(n):\n    return f(n + 1) + 1\n" + scene,
+                                            "from manim import *\ndef g(n):\n    return f(n + 1)\ndef f(n):\n    return g(n + 1)\n" + scene,
+                                            "from manim import *\ndef f(n):\n    m = n + 1\n    if m < 0:\n        return 0\n    return f(m) + 1\n" + scene}) {
+                Project q;
+                std::vector<std::string> said;
+                Project::from_python(text, q, &said);
+                CHECK(!said.empty());
+                CHECK(run_script(text, "", "", flat, why) == (text == factorial));
+                if (text == factorial) CHECK(flat.code.find("Dot([6, 0, 0])") != std::string::npos);
+                else CHECK(why.find("very deeply") != std::string::npos);
+            }
+            // brackets in brackets: read up to a limit, given up (not crashed) beyond it
+            for (int deep : {50, 95, 150, 1000, 20000}) {
+                const std::string in = std::string((size_t)deep, '('), out((size_t)deep, ')');
+                Project q;
+                std::vector<std::string> said;
+                Project::from_python("from manim import *\nclass A(Scene):\n    def construct(self):\n        d = Dot([" + in + "2" + out + ", 0, 0])\n        e = Dot([np.sum(" + in +
+                                     "np.ones(3)" + out + "), 0, 0])\n        self.add(d, e)\n        self.wait(1)\n", q, &said);
+                bool read = true;
+                try { Lambda f("lambda x: " + in + "x" + out); } catch (const std::exception&) { read = false; }
+                // The limits are a number of levels and an amount of stack (stack_used in core/math.h). In an optimised build the
+                // number decides; a Debug build needs more stack for a level and may give up sooner, but never reads beyond it
+                const bool in_brackets = run_script("from manim import *\nclass A(Scene):\n    def construct(self):\n        self.add(Dot([" + in + "2" + out + ", 0, 0]))\n", "", "", flat, why);
+                const std::string signs((size_t)deep, '-');  // (here the running goes as deep as the reading)
+                const bool in_signs = run_script("from manim import *\nclass A(Scene):\n    def construct(self):\n        self.add(Dot([" + signs + "2, 0, 0]))\n", "", "", flat, why);
+#ifdef NDEBUG
+                CHECK(read == (deep < 100));
+                CHECK(in_brackets == (deep <= 50));
+                CHECK(in_signs == (deep <= 50));
+#else
+                CHECK(!read || deep < 100);
+                CHECK(!in_brackets || deep <= 50);
+                CHECK(!in_signs || deep <= 50);
+#endif
+            }
+        }).join();
+    }
+
+    // the block of a manimized script (tools/manimize.py): unpacked, and only while the text above it is unchanged
+    {
+        const std::string above = "from manim import *\n"
+                                  "\n"
+                                  "\n"
+                                  "class A(Scene):\n"
+                                  "    def construct(self):\n"
+                                  "        t = ValueTracker(0)\n";
+        const std::string block = "\n\n# >>> manimcpp: ...\n# 1 56ab800c\n"
+            "# eNpdUE1vwjAM/StWLqRTqQoSFyQO/ICdNu0CVZUmZspoU5S4rAzx3+eEbTAc5eO9Zz9bOYug0WEQSziLdToJR+KH2Pm+g04524Ht\n"
+            "# Dr0neNq6uHSrQoC1fImV2XLrgMPgDnTvAvlBkwzY7n6VGGqEFaxHDDK7kcTcm2oHfPVK79HL8k7UUXzumw9ku3u+UMbUw8Eo4opW\n"
+            "# dY1R0PXNEmSj9mjkJI1sv9BMCQNNcqDiHak+xk4y47iZxTGjn9SP5KFVJ0lFtOJGRfgzmGU5+MHVZDtczfjNcr0bnF611qHyj0af\n"
+            "# yqb5RQ6CVNP+fPX/IRO1x1PUNmUOs4qz1Zhy+Y61xr5bSjo3nUddD/6YMjabVMN7XrJwBXyUVUQRJnBVFryn80VVVZcLm7ierh6i\n"
+            "# dwgRCRYu33zVn0w=\n"
+            "# <<< manimcpp\n";
+        std::string code, windows;
+        std::vector<std::string> kept;
+        CHECK(read_manimized(above + block, "", code, kept) && kept.size() == 1 && code.find("class A(Scene)") != std::string::npos);
+        for (char c : above + block) windows += c == '\n' ? "\r\n" : std::string(1, c);
+        CHECK(read_manimized(windows, "A", code, kept));
+        CHECK(read_manimized("\xEF\xBB\xBF" + windows, "A", code, kept));
+        CHECK(!read_manimized(above + "        self.wait()\n" + block, "", code, kept));
+        CHECK(!read_manimized(above + block, "B", code, kept));
+        CHECK(!read_manimized(above, "", code, kept));
+        std::string damaged = block;
+        damaged[block.size() / 2] = damaged[block.size() / 2] == 'A' ? 'B' : 'A';
+        CHECK(!read_manimized(above + damaged, "", code, kept));
+        Project made;
+        CHECK(read_manimized(above + block, "", code, kept) && Project::from_python(code, made));
+        EvalInfo info;
+        evaluate(made, 1.5, &info);  // the second row: (0, 0), (1, 1.5), (2, -0.25) on the axes
+        CHECK(info.warnings.empty() && info.objects["c"]->points.size() == 8);
+        CHECK((info.objects["c"]->points[3] - coords_to_point(*info.objects["ax"], 1, 1.5)).norm() < 1e-9);
+        CHECK((info.objects["c"]->points[7] - coords_to_point(*info.objects["ax"], 2, -0.25)).norm() < 1e-9);
+        for (std::string bad : {"", "x", "\x78\x9c", "\x78\x9c\xff\xff\xff\xff\xff\xff"}) {
+            bool threw = false;
+            try { zlib_inflate(bad); } catch (std::exception&) { threw = true; }
+            CHECK(threw);
+        }
+    }
+
+    // which formulas a scene needs is found out without LaTeX: they are written down, not compiled
+    {
+        TexRecorder recorder(true);
+        MathTex({"never_{compiled}"});
+        CHECK(recorder.wanted.size() == 1 && recorder.wanted[0].what == "never_{compiled}" && recorder.wanted[0].compiler == "latex");
+        {
+            TexRecorder inner(false);
+            MathTex({"never_{compiled}^2"});
+            CHECK(inner.wanted.size() == 1 && recorder.wanted.size() == 1 && TexRecorder::current() == &inner);
+        }
+        CHECK(TexRecorder::current() == &recorder);
+        DecimalNumber(1);
+        CHECK(!recorder.digits);  // all ten digits were asked for (those that are compiled already are not written down)
+    }
+    CHECK(TexRecorder::current() == nullptr);
 
     // API-driven classes exist when the API file is present
     if (manim_api().loaded) {
         CHECK(Registry::get().mobject("MathTex") != nullptr);
         CHECK(Registry::get().animation("Circumscribe") != nullptr);
     }
+
+    // the audit against Manim, one file per area. Each in a function of its own: in a Debug build main() would need 600 KB of stack for all
+    [&] {
+#include "audit/arcs.inc"
+    }();
+    [&] {
+#include "audit/lines.inc"
+    }();
+    [&] {
+#include "audit/polygons.inc"
+    }();
+    [&] {
+#include "audit/mobject_place.inc"
+    }();
+    [&] {
+#include "audit/mobject_state.inc"
+    }();
+    [&] {
+#include "audit/vmobject.inc"
+    }();
+    [&] {
+#include "audit/text.inc"
+    }();
+    [&] {
+#include "audit/tex.inc"
+    }();
+    [&] {
+#include "audit/axes.inc"
+    }();
+    [&] {
+#include "audit/planes.inc"
+    }();
+    [&] {
+#include "audit/graphs_data.inc"
+    }();
+    [&] {
+#include "audit/three_d.inc"
+    }();
+    [&] {
+#include "audit/images_points.inc"
+    }();
+    [&] {
+#include "audit/creation.inc"
+    }();
+    [&] {
+#include "audit/transform.inc"
+    }();
+    [&] {
+#include "audit/indication.inc"
+    }();
+    [&] {
+#include "audit/scene_timing.inc"
+    }();
+    [&] {
+#include "audit/animate_updaters.inc"
+    }();
+    [&] {
+#include "audit/cameras.inc"
+    }();
+    [&] {
+#include "audit/renderer.inc"
+    }();
+    [&] {
+#include "audit/utils.inc"
+    }();
+    [&] {
+#include "audit/fast_mode.inc"
+    }();
+    [&] {
+#include "audit/importer_runner.inc"
+    }();
+    [&] {
+#include "audit/gallery.inc"
+    }();
 
     std::printf(failures ? "%d test(s) failed\n" : "all tests passed\n", failures);
     return failures ? 1 : 0;

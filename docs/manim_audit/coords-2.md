@@ -1,6 +1,6 @@
 # coords-2: mobject/graphing/coordinate_systems.py lines 1200-2400
 
-Compared Manim 0.22.1 `CoordinateSystem` (graph helpers: get_area, riemann rectangles, derivative graphs, secant slope group, T label, graph label) and `Axes` (init, `_create_axis`, `coords_to_point`, `plot_line_graph`) with `src/core/graphing.*` and the Axes / graph-helper entries of `src/model/registry.cpp`. Eleven differences were reported by the first reader. 9 are confirmed, 2 are uncertain (one of them is the second half of a combined finding), 0 are refuted. Manim's side is from the source only; our side was reproduced with `manimcpp import` / `info` for the importer and builder warnings, and read in the code for the geometry. Test scripts: `C:/Users/Özgür Eroglu/AppData/Local/Temp/claude/s/651214373286/scratchpad/audit/coords-2-verify/` (a.py, b.py, c.py).
+Compared Manim 0.22.1 `CoordinateSystem` (graph helpers: get_area, riemann rectangles, derivative graphs, secant slope group, T label, graph label) and `Axes` (init, `_create_axis`, `coords_to_point`, `plot_line_graph`) with `src/core/graphing.*` and the Axes / graph-helper entries of `src/model/registry.cpp`. Eleven differences were reported by the first reader. 9 are confirmed, 2 are uncertain (one of them is the second half of a combined finding), 0 are refuted. Manim's side is from the source only; our side was reproduced with `manimcpp import` / `info` for the importer and builder warnings, and read in the code for the geometry.
 
 ## Confirmed
 

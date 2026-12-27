@@ -1,20 +1,36 @@
 #include "tex.h"
 
-#include <cstring>
+#include <algorithm>
+#include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <future>
+#include <iterator>
 #include <map>
+#include <memory>
 #include <mutex>
+#include <random>
 #include <set>
 #include <sstream>
 #include <stdexcept>
+#include <thread>
+
+#ifndef _WIN32
+#include <cerrno>
+#include <spawn.h>
+#include <sys/wait.h>
+extern char** environ;
+#endif
 
 #include "expr.h"
 #include "geometry.h"
 #include "svg.h"
+#include "tex_fonts.h"
 
 namespace mc {
 
@@ -39,7 +55,18 @@ int run_in_dir(const std::string& dir, const std::string& command) {
 #ifdef _WIN32
     return std::system(("\"cd /d \"" + dir + "\" && " + command + " >NUL 2>&1\"").c_str());
 #else
-    return std::system(("cd '" + dir + "' && " + command + " >/dev/null 2>&1").c_str());
+    // Not std::system: on macOS it lets only one thread at a time run a command, so formulas that are compiled on
+    // eight threads (compile_all) were compiled one after the other all the same. posix_spawn starts the same shell
+    // with the same line and has no such lock; the value returned is what system() returns (0: the command succeeded).
+    std::string line = "cd '" + dir + "' && " + command + " >/dev/null 2>&1";
+    char sh[] = "sh", c[] = "-c";
+    char* argv[] = {sh, c, &line[0], nullptr};
+    pid_t pid = 0;
+    if (posix_spawn(&pid, "/bin/sh", nullptr, nullptr, argv, environ) != 0) return -1;
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0)
+        if (errno != EINTR) return -1;
+    return status;
 #endif
 }
 
@@ -49,6 +76,88 @@ std::string read_file(const fs::path& p) {
     ss << f.rdbuf();
     return ss.str();
 }
+
+// A suffix no other thread or process uses, for files that are being written.
+std::string unique_suffix() {
+    static const std::string process = [] {
+        std::random_device rd;
+        return hash16(std::to_string(rd()) + " " + std::to_string(rd()) + " " +
+                      std::to_string(std::chrono::system_clock::now().time_since_epoch().count()));
+    }();
+    static std::atomic<unsigned> next{0};
+    return "_tmp" + process + "n" + std::to_string(next++);
+}
+
+// Gives a finished file its final name, in one step: another thread or process sees the whole file or none. On Windows this
+// fails while a program (a virus scanner, a reader of the old file) has one of them open, so it is tried a few times.
+bool publish_file(const fs::path& from, const fs::path& to) {
+    std::error_code ec;
+    for (int i = 0; i < 7; ++i) {  // about 1.3 s in all: a scanner has much to do when several formulas are compiled at once
+        if (i) std::this_thread::sleep_for(std::chrono::milliseconds(10 << i));
+        fs::rename(from, to, ec);
+        if (!ec) return true;
+    }
+    fs::remove(from, ec);
+    return false;
+}
+
+// Writes a file that other threads or processes may be reading; nothing happens when it has this text already.
+void write_shared_file(const fs::path& path, const std::string& text) {
+    std::error_code ec;
+    if (fs::exists(path, ec) && read_file(path) == text) return;
+    fs::path tmp = path;
+    tmp += unique_suffix();
+    { std::ofstream f(tmp, std::ios::binary); f << text; }
+    publish_file(tmp, path);
+}
+
+// Results made once per key and shared by the threads. A key is made outside the lock, by the first thread that asks for it;
+// the others that want the same key wait for that one, all other keys go on. The results are shared pointers, so clearing a
+// full cache takes nothing away from a thread that still uses one. What `make` throws goes to everyone waiting and is not kept.
+template <class T>
+class OnceCache {
+public:
+    explicit OnceCache(size_t limit) : limit_(limit) {}
+    template <class Make>
+    std::shared_ptr<const T> get(const std::string& key, Make make) {
+        std::promise<std::shared_ptr<const T>> promise;
+        std::shared_future<std::shared_ptr<const T>> found;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            auto it = entries_.find(key);
+            if (it != entries_.end()) found = it->second;
+            else {
+                if (entries_.size() >= limit_)  // the entries in the making stay: nobody may start them a second time
+                    for (auto e = entries_.begin(); e != entries_.end();)
+                        e = e->second.wait_for(std::chrono::seconds(0)) == std::future_status::ready ? entries_.erase(e) : std::next(e);
+                entries_.emplace(key, promise.get_future().share());
+            }
+        }
+        if (found.valid()) return found.get();
+        try {
+            std::shared_ptr<const T> value = std::make_shared<const T>(make());
+            promise.set_value(value);
+            return value;
+        } catch (...) {
+            {
+                std::lock_guard<std::mutex> lock(mu_);
+                entries_.erase(key);
+            }
+            promise.set_exception(std::current_exception());
+            throw;
+        }
+    }
+
+    bool has(const std::string& key) {
+        std::lock_guard<std::mutex> lock(mu_);
+        return entries_.count(key) > 0;
+    }
+
+private:
+    const size_t limit_;
+    std::mutex mu_;
+    std::map<std::string, std::shared_future<std::shared_ptr<const T>>> entries_;
+};
 
 // The first error of a LaTeX log ("! Undefined control sequence." plus the line it points at).
 std::string first_tex_error(const fs::path& log) {
@@ -87,54 +196,105 @@ struct Compiled {
     std::string error;
 };
 
+// The SVG of a tex source: from tex_directory(), or made there with LaTeX and dvisvgm. Everything the programs write gets a
+// name of its own (-jobname), so the same formula can be compiled by two processes at once; the .svg gets its name when complete.
+std::string compiled_svg(const std::string& key, const std::string& source, const std::string& what, const std::string& compiler,
+                         const std::string& format) {
+    fs::path dir = fs::u8path(tex_directory());
+    fs::create_directories(dir);
+    const std::string name = hash16(key);
+    const fs::path svg = dir / (name + ".svg");
+    if (fs::exists(svg)) return read_file(svg);
+    if (format != ".dvi" && format != ".xdv") throw std::runtime_error("output_format " + format + " is not supported (only .dvi and .xdv)");
+    for (char ch : compiler)
+        if (!std::isalnum((unsigned char)ch)) throw std::runtime_error("unknown tex_compiler '" + compiler + "'");
+    write_shared_file(dir / (name + ".tex"), source);
+    const std::string d = fs::absolute(dir).u8string(), job = name + unique_suffix();
+    const fs::path dvi = dir / (job + format), made = dir / (job + ".svg"), log = dir / (job + ".log");
+    std::error_code ec;
+    // tex_file_writing.tex_compilation_command
+    std::string flags = compiler == "xelatex" ? (format == ".xdv" ? "-no-pdf " : "") : "-output-format=" + format.substr(1) + " ";
+    // "Emergency stop" as the first error is a file LaTeX could not open. MiKTeX says it now and then, for one of its own files,
+    // when many run at once (4 of about 400 scripts drawn by four programs): once more, then it is an error.
+    for (int again = 0; again < 2; ++again) {
+        run_in_dir(d, compiler + " -interaction=batchmode " + flags + "-halt-on-error -jobname=" + job + " " + name + ".tex");
+        if (fs::exists(dvi) || first_tex_error(log).find("Emergency stop") == std::string::npos) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    }
+    if (!fs::exists(dvi)) {
+        std::string err = first_tex_error(log);
+        if (fs::exists(log, ec)) publish_file(log, dir / (name + ".log"));  // kept, to look the error up
+        for (auto ext : {".aux", ".pdf"}) fs::remove(dir / (job + ext), ec);
+        throw std::runtime_error(err.empty() ? "LaTeX did not run (is `" + compiler + "` on PATH?): " + what : "LaTeX:" + err + " in " + what);
+    }
+    run_in_dir(d, "dvisvgm --page=1 --no-fonts --verbosity=0 --output=" + job + ".svg " + job + format);
+    for (auto ext : {".dvi", ".xdv", ".aux", ".log"}) fs::remove(dir / (job + ext), ec);
+    for (auto ext : {".aux", ".log"}) fs::remove(dir / (name + ext), ec);  // of an earlier failure
+    if (!fs::exists(made)) throw std::runtime_error("dvisvgm did not write an SVG (is `dvisvgm` on PATH?): " + what);
+    std::string text = read_file(made);
+    publish_file(made, svg);
+    return text;
+}
+
 // tex source -> outlines. Errors are remembered too, so a broken formula is not compiled for every frame.
-const Compiled& compile(const std::string& source, const std::string& what, const std::string& compiler = "latex",
-                        const std::string& format = ".dvi") {
-    static std::mutex mu;
-    static std::map<std::string, Compiled> cache;
-    std::lock_guard<std::mutex> lock(mu);
+std::shared_ptr<const Compiled> compile(const std::string& source, const std::string& what, const std::string& compiler = "latex",
+                                        const std::string& format = ".dvi") {
+    static OnceCache<Compiled> cache(2048);
     const bool plain = compiler == "latex" && format == ".dvi";
     const std::string key = plain ? source : compiler + "\n" + format + "\n" + source;
-    auto it = cache.find(key);
-    if (it != cache.end()) return it->second;
-    Compiled c;
-    try {
-        fs::path dir = fs::u8path(tex_directory());
-        fs::create_directories(dir);
-        std::string name = hash16(key);
-        fs::path tex = dir / (name + ".tex"), svg = dir / (name + ".svg"), dvi = dir / (name + format);
-        if (!fs::exists(svg)) {
-            if (format != ".dvi" && format != ".xdv") throw std::runtime_error("output_format " + format + " is not supported (only .dvi and .xdv)");
-            for (char ch : compiler)
-                if (!std::isalnum((unsigned char)ch)) throw std::runtime_error("unknown tex_compiler '" + compiler + "'");
-            { std::ofstream f(tex, std::ios::binary); f << source; }
-            std::string d = fs::absolute(dir).u8string();
-            // tex_file_writing.tex_compilation_command
-            std::string flags = compiler == "xelatex" ? (format == ".xdv" ? "-no-pdf " : "") : "-output-format=" + format.substr(1) + " ";
-            run_in_dir(d, compiler + " -interaction=batchmode " + flags + "-halt-on-error " + name + ".tex");
-            if (!fs::exists(dvi)) {
-                std::string err = first_tex_error(dir / (name + ".log"));
-                throw std::runtime_error(err.empty() ? "LaTeX did not run (is `" + compiler + "` on PATH?): " + what : "LaTeX:" + err + " in " + what);
-            }
-            run_in_dir(d, "dvisvgm --page=1 --no-fonts --verbosity=0 --output=" + name + ".svg " + name + format);
-            std::error_code ec;
-            for (auto ext : {".dvi", ".xdv", ".aux", ".log"}) fs::remove(dir / (name + ext), ec);
-            if (!fs::exists(svg)) throw std::runtime_error("dvisvgm did not write an SVG (is `dvisvgm` on PATH?): " + what);
+    if (auto* recorder = TexRecorder::current()) {
+        std::error_code ec;
+        if (!cache.has(key) && !fs::exists(fs::u8path(tex_directory()) / (hash16(key) + ".svg"), ec)) {
+            recorder->wanted.push_back({source, what, compiler, format});
+            return std::make_shared<const Compiled>();
         }
-        c.shapes = parse_svg(read_file(svg));
-        auto all = VMobject::make("VGroup");
-        for (auto& s : c.shapes) all->add(s.mob);
-        all->rotate(PI, RIGHT);  // SVG's y axis points down
-        for (auto& s : c.shapes) for (auto& p : s.mob->points) p.z = 0;
-        c.center = all->get_center();
-        all->move_to(ORIGIN);
-    } catch (std::exception& e) {
-        c.shapes.clear();
-        c.error = e.what();
     }
-    if (cache.size() >= 2048) cache.clear();
-    return cache[key] = std::move(c);
+    return cache.get(key, [&] {
+        Compiled c;
+        try {
+            c.shapes = parse_svg(compiled_svg(key, source, what, compiler, format));
+            auto all = VMobject::make("VGroup");
+            for (auto& s : c.shapes) all->add(s.mob);
+            all->rotate(PI, RIGHT);  // SVG's y axis points down
+            for (auto& s : c.shapes) for (auto& p : s.mob->points) p.z = 0;
+            c.center = all->get_center();
+            all->move_to(ORIGIN);
+        } catch (std::exception& e) {
+            c.shapes.clear();
+            c.error = e.what();
+        }
+        return c;
+    });
 }
+
+}  // namespace
+
+static thread_local TexRecorder* t_recorder = nullptr;
+TexRecorder::TexRecorder(bool all_digits) : digits(all_digits), before_(t_recorder) { t_recorder = this; }
+TexRecorder::~TexRecorder() { t_recorder = before_; }
+TexRecorder* TexRecorder::current() { return t_recorder; }
+
+void compile_all(const std::vector<TexRequest>& formulas) {
+    std::vector<const TexRequest*> todo;
+    std::set<std::string> seen;
+    for (auto& f : formulas) if (seen.insert(f.compiler + "\n" + f.format + "\n" + f.source).second) todo.push_back(&f);
+    if (todo.empty()) return;
+    std::atomic<size_t> next{0};
+    auto work = [&] {  // (compile keeps the error of a formula that is wrong; nothing is thrown for it)
+        for (size_t i; (i = next++) < todo.size();) {
+            try { compile(todo[i]->source, todo[i]->what, todo[i]->compiler, todo[i]->format); } catch (...) {}
+        }
+    };
+    const size_t n = std::min<size_t>({todo.size(), std::max(1u, std::thread::hardware_concurrency()), 8});
+    std::vector<std::thread> pool;
+    for (size_t k = 1; k < n; ++k) {
+        try { pool.emplace_back(work); } catch (std::exception&) { break; }
+    }
+    work();
+    for (auto& t : pool) t.join();
+}
+
+namespace {
 
 // MathTex._split_double_braces: "{{ a }} + {{ b }}" is three strings
 std::vector<std::string> split_double_braces(const std::string& t) {
@@ -267,19 +427,24 @@ MobPtr build(const std::vector<std::string>& strings, double font_size, const st
     }
     std::string shown;
     for (size_t i = 0; i < parts.size(); ++i) shown += (i ? sep : "") + parts[i];
-    const Compiled& c = compile(tex_source(modified_expression(joined), environment, tpl), shown, tpl.tex_compiler, tpl.output_format);
+    const std::shared_ptr<const Compiled> compiled =  // held to the end: the cache may drop it meanwhile
+        compile(tex_source(modified_expression(joined), environment, tpl), shown, tpl.tex_compiler, tpl.output_format);
+    const Compiled& c = *compiled;
     if (!c.error.empty()) throw std::runtime_error(c.error);
 
     auto m = VMobject::make(type);
     m->tex_string = shown;
-    m->fill_opacity = 1;
+    // SVGMobject(fill_opacity=None, stroke_opacity=None): the formula itself has its colour, but nothing visible; get_color() reads it
+    m->fill_color = m->stroke_color = base_color;
+    m->fill_opacity = m->stroke_opacity = 0;
     m->stroke_width = 0;
     std::vector<MobPtr> glyphs;
     for (auto& s : c.shapes) {
         auto g = s.mob->copy();
         if (layout && !layout->should_center) g->shift(c.center);  // SVGMobject(should_center=False)
         // SingleStringMathTex.init_colors: what LaTeX left black takes the colour of the mobject (`color`, white by default)
-        if (g->fill_color == Color{0, 0, 0, 1}) g->fill_color = g->stroke_color = base_color;
+        // (color=BLACK: init_colors keeps the stroke colour the glyph had, white, because `stroke_color or color` is not reached)
+        if (g->fill_color == Color{0, 0, 0, 1}) { g->fill_color = base_color; g->stroke_color = base_color == Color{0, 0, 0, 1} ? Color{1, 1, 1, 1} : base_color; }
         g->attrs["tex_glyph"] = (double)glyphs.size();  // which glyph of the compiled formula this is (set_color_by_tex finds it again)
         glyphs.push_back(g);
     }
@@ -290,8 +455,8 @@ MobPtr build(const std::vector<std::string>& strings, double font_size, const st
     for (size_t i = 0; i < parts.size(); ++i) {
         auto part = VMobject::make("MathTexPart");
         part->tex_string = parts[i];
-        part->fill_opacity = 1;
-        part->stroke_width = 0;
+        part->fill_opacity = 0;  // (a plain VMobject: white, stroke width 4; no keyword reaches it)
+        part->stroke_width = 4;
         for (size_t k = 0; k < glyphs.size(); ++k) if (in_group(k, id_of((int)i, false))) part->add(glyphs[k]);
         m->add(part);
     }
@@ -314,6 +479,7 @@ MobPtr build(const std::vector<std::string>& strings, double font_size, const st
     if (layout && layout->organize_left_to_right)  // _organize_submobjects_left_to_right: sort by the x of the centres
         std::stable_sort(m->submobjects.begin(), m->submobjects.end(),
                          [](const MobPtr& a, const MobPtr& b) { return a->get_center().x < b->get_center().x; });
+    m->sheen_direction = {-1, -1, 0};  // SVGMobject.generate_mobject: flip(RIGHT) turns the sheen direction of the mobject and its glyphs (DL)
     return m;
 }
 
@@ -379,11 +545,61 @@ bool python_string_literal(const std::string& text, std::string& out) {
     return any;
 }
 
+#include "tex_font_templates.inc"
+
 TexTemplate parse_tex_template(const std::string& expression) {
     std::string e = expression;
     size_t a = e.find_first_not_of(" \t\r\n"), b = e.find_last_not_of(" \t\r\n");
     if (a == std::string::npos) throw std::runtime_error("empty tex_template");
     e = e.substr(a, b - a + 1);
+    {   // TexTemplate().add_to_preamble(r"..."), TexTemplateLibrary.ctex.copy().add_to_document(...): the last call, on what stands before it
+        int depth = 0;
+        size_t dot = std::string::npos;
+        for (size_t k = 0; k < e.size(); ++k) {
+            std::string skipped;
+            const bool prefix = (e[k] == 'r' || e[k] == 'R') && k + 1 < e.size() && (e[k + 1] == '"' || e[k + 1] == '\'') && (k == 0 || !std::isalnum((unsigned char)e[k - 1]));
+            if (e[k] == '"' || e[k] == '\'' || prefix) { size_t after = k; if (!read_py_literal(e, after, skipped)) break; k = after - 1; continue; }
+            if (e[k] == '(' || e[k] == '[') ++depth;
+            else if (e[k] == ')' || e[k] == ']') --depth;
+            else if (e[k] == '.' && depth == 0) for (const char* m : {"add_to_preamble", "add_to_document", "copy"}) {
+                size_t p = k + 1;
+                while (p < e.size() && std::isspace((unsigned char)e[p])) ++p;
+                const size_t n = std::char_traits<char>::length(m);
+                if (e.compare(p, n, m) == 0 && p + n < e.size() && e[p + n] == '(') dot = k;
+            }
+        }
+        if (dot != std::string::npos) {
+            TexTemplate t = parse_tex_template(e.substr(0, dot));
+            size_t open = e.find('(', dot);
+            const std::string method = e.substr(dot + 1, open - dot - 1), inner = e.substr(open + 1, e.size() - open - 2);
+            if (method.find("copy") != std::string::npos) return t;
+            std::string text;
+            size_t i = inner.find_first_not_of(" \t\r\n");
+            if (i != std::string::npos && inner.compare(i, 4, "txt=") == 0) i += 4;
+            if (i == std::string::npos || !read_py_literal(inner, i, text)) throw std::runtime_error("cannot read tex_template " + e);
+            for (std::string more;;) {  // "a" "b", "a" + "b"
+                size_t j = inner.find_first_not_of(" \t\r\n+", i);
+                if (j == std::string::npos || !read_py_literal(inner, j, more)) break;
+                text += more;
+                i = j;
+            }
+            const bool prepend = inner.find("True", i) != std::string::npos;
+            if (method.find("add_to_document") != std::string::npos) t.post_doc_commands += text;
+            else t.preamble = prepend ? text + "\n" + t.preamble : t.preamble + "\n" + text;
+            return t;
+        }
+    }
+    if (e.compare(0, 17, "TexFontTemplates.") == 0) {
+        for (auto& f : kTexFontTemplates) if (e.compare(17, std::string::npos, f.name) == 0) {
+            TexTemplate t;
+            t.tex_compiler = f.tex_compiler;
+            t.output_format = f.output_format;
+            t.preamble = std::string(kTexFontPreamble) + f.preamble;
+            t.post_doc_commands = f.post_doc_commands;
+            return t;
+        }
+        throw std::runtime_error("unknown tex_template " + e);
+    }
     const std::string preamble_3b1b =
         "\n\\usepackage[english]{babel}\n\\usepackage[utf8]{inputenc}\n\\usepackage[T1]{fontenc}\n\\usepackage{lmodern}\n"
         "\\usepackage{amsmath}\n\\usepackage{amssymb}\n\\usepackage{dsfont}\n\\usepackage{setspace}\n\\usepackage{tipa}\n"
@@ -404,6 +620,15 @@ TexTemplate parse_tex_template(const std::string& expression) {
         } else if (name == "simple") t.preamble = "\n\\usepackage[english]{babel}\n\\usepackage{amsmath}\n\\usepackage{amssymb}\n";
         else throw std::runtime_error("unknown tex_template " + e);
         return t;
+    }
+    const std::string fonts = "TexFontTemplates.";
+    if (e.compare(0, fonts.size(), fonts) == 0) {
+        for (auto& f : kFontTemplates)
+            if (e.substr(fonts.size()) == f.name) {
+                t.tex_compiler = f.tex_compiler; t.output_format = f.output_format; t.preamble = f.preamble; t.post_doc_commands = f.post_doc_commands;
+                return t;
+            }
+        throw std::runtime_error("unknown tex_template " + e);
     }
     if (e.compare(0, 12, "TexTemplate(") != 0 || e.back() != ')') throw std::runtime_error("cannot read tex_template " + e);
     size_t i = 12, end = e.size() - 1;
@@ -520,8 +745,9 @@ MobPtr tex_part_by_tex(VMobject& m, const std::string& tex) {
 }
 
 MobPtr Title(const std::vector<std::string>& text_parts, bool include_underline, bool match_width, double underline_buff,
-             double font_size, const Color& color, const TexTemplate* tex_template, const TexLayout* layout) {
-    auto m = Tex(text_parts, font_size, "center", "", {}, {}, color, tex_template, layout);
+             double font_size, const Color& color, const TexTemplate* tex_template, const TexLayout* layout, const std::string& tex_environment,
+             const std::string& arg_separator, const TexColorMap& tex_to_color_map, const std::vector<std::string>& substrings_to_isolate) {
+    auto m = Tex(text_parts, font_size, tex_environment, arg_separator, tex_to_color_map, substrings_to_isolate, color, tex_template, layout);
     m->type_name = "Title";
     m->to_edge(UP);
     if (include_underline) {
@@ -536,10 +762,11 @@ MobPtr Title(const std::vector<std::string>& text_parts, bool include_underline,
 }
 
 MobPtr BulletedList(const std::vector<std::string>& items, double buff, double dot_scale_factor, double dot_buff, double font_size,
-                    const Color& color, const TexTemplate* tex_template, const TexLayout* layout) {
+                    const Color& color, const TexTemplate* tex_template, const TexLayout* layout, const std::string& tex_environment,
+                    const std::string& arg_separator, const TexColorMap& tex_to_color_map, const std::vector<std::string>& substrings_to_isolate) {
     std::vector<std::string> lines;
     for (auto& s : items) lines.push_back(s + "\\\\");
-    auto m = Tex(lines, font_size, "", "", {}, {}, color, tex_template, layout);
+    auto m = Tex(lines, font_size, tex_environment, arg_separator, tex_to_color_map, substrings_to_isolate, color, tex_template, layout);
     m->type_name = "BulletedList";
     for (auto& part : m->submobjects) {
         if (part->submobjects.empty()) continue;
@@ -598,19 +825,40 @@ static void next_to_aligned(VMobject& m, const VMobject& other, const Vec3& dir,
     m.shift(other.get_critical_point(edge + dir) - m.get_critical_point(edge - dir) + dir * buff);
 }
 
+// DecimalNumber._string_to_mob: mob_class(string) at the font size of the number
+static MobPtr decimal_glyph(const std::string& s, const DecimalConfig& c) {
+    if (c.mob_class == 1) return Tex({s}, c.font_size);
+    if (c.mob_class != 2) {
+        auto t = MathTex({s}, c.font_size);
+        return c.mob_class == 3 && t->submobjects.size() == 1 && !t->has_points() ? t->submobjects[0] : t;
+    }
+    auto t = Text(s);
+    t->scale(c.font_size / 48);  // mob.font_size = self._font_size
+    return t;
+}
+
 MobPtr DecimalNumber(double number, const DecimalConfig& c) {
     auto m = VMobject::make("DecimalNumber");
     m->fill_opacity = 1;
     m->stroke_width = 0;
     std::string s = decimal_string(number, c);
-    for (char ch : s) m->add(MathTex({std::string(1, ch)}, c.font_size));
-    if (c.show_ellipsis) m->add(MathTex({"\\dots"}, c.font_size));
+    if (auto* recorder = TexRecorder::current())
+        if (recorder->digits) {
+            recorder->digits = false;  // once
+            for (char ch : std::string("0123456789")) decimal_glyph(std::string(1, ch), c);
+        }
+    for (char ch : s) m->add(decimal_glyph(std::string(1, ch), c));
+    if (c.show_ellipsis) {  // a SingleStringMathTex as well: its three dots are the parts of this one entry
+        auto dots = MathTex({"\\dots"}, c.font_size);
+        m->add(dots->submobjects.size() == 1 && !dots->has_points() ? dots->submobjects[0] : dots);
+    }
     for (size_t i = 1; i < m->submobjects.size(); ++i)  // arrange(buff, aligned_edge=DOWN)
         next_to_aligned(*m->submobjects[i], *m->submobjects[i - 1], RIGHT, c.digit_buff_per_font_unit * c.font_size, DOWN);
     m->move_to(ORIGIN);
     MobPtr unit;
     if (!c.unit.empty()) {
         unit = MathTex({c.unit}, c.font_size);
+        if (unit->submobjects.size() == 1 && !unit->has_points()) unit = unit->submobjects[0];  // unit_sign is a SingleStringMathTex: its glyphs, not a MathTex around them
         next_to_aligned(*unit, *m, RIGHT, (c.unit_buff_per_font_unit + c.digit_buff_per_font_unit) * c.font_size, DOWN);
         m->add(unit);
     }
@@ -628,9 +876,19 @@ MobPtr DecimalNumber(double number, const DecimalConfig& c) {
                 {"digit_buff_per_font_unit", c.digit_buff_per_font_unit}, {"unit_buff_per_font_unit", c.unit_buff_per_font_unit},
                 {"font_size", c.font_size}, {"initial_height", m->height()}, {"edge_x", c.edge_to_fix.x}, {"edge_y", c.edge_to_fix.y},
                 {"edge_z", c.edge_to_fix.z}, {"include_background_rectangle", c.include_background_rectangle},
-                {"number_im", c.imag}, {"is_complex", c.is_complex}};
+                {"number_im", c.imag}, {"is_complex", c.is_complex}, {"mob_class", (double)c.mob_class}};
     m->attr_text = c.unit;
-    if (c.include_background_rectangle) m->submobjects.insert(m->submobjects.begin(), BackgroundRectangle(*m, 0, 0.75));  // add_background_rectangle()
+    for (auto* g : m->family()) {  // init_colors(): set_fill, set_stroke, set_sheen(factor, direction) on the whole family
+        g->sheen_direction = m->sheen_direction;
+        g->fill_color = m->fill_color; g->fill_opacity = m->fill_opacity;
+        g->stroke_color = m->stroke_color; g->stroke_width = m->stroke_width; g->stroke_opacity = m->stroke_opacity;
+    }
+    if (c.include_background_rectangle) {  // add_background_rectangle(), then init_colors() of the number over the whole family:
+        auto bg = BackgroundRectangle(*m, 0, 0.75);  // the rectangle ends with the number's fill (white, opaque) and a stroke of width 0
+        bg->fill_color = m->fill_color; bg->fill_opacity = m->fill_opacity;
+        bg->stroke_color = m->stroke_color; bg->stroke_width = m->stroke_width; bg->stroke_opacity = m->stroke_opacity;
+        m->submobjects.insert(m->submobjects.begin(), bg);
+    }
     return m;
 }
 
@@ -652,6 +910,7 @@ bool set_decimal_value(VMobject& d, double number, double imag, bool is_complex)
     c.unit = d.attr_text;
     c.include_background_rectangle = a["include_background_rectangle"] != 0;
     c.is_complex = is_complex; c.imag = imag;
+    c.mob_class = a.count("mob_class") ? (int)a["mob_class"] : 0;
     c.edge_to_fix = a.count("edge_x") ? Vec3{a["edge_x"], a["edge_y"], a["edge_z"]} : LEFT;
     // the size it has now (it may have been scaled) and the edge to fix are kept
     double old_font = a["initial_height"] > 0 ? d.height() / a["initial_height"] * c.font_size : c.font_size;
@@ -703,11 +962,10 @@ MobPtr Variable(double var, const std::string& label, bool integer, int num_deci
     m->add(lab);
     m->add(value);
     m->hidden_parts["tracker"] = tracker;
-    // value.add_updater(lambda v: v.set_value(self.tracker.get_value())), kept on the Variable so that a copy follows its own tracker
-    m->updaters.push_back(std::make_shared<const std::function<void(VMobject&, double)>>([](VMobject& self, double) {
-        auto it = self.hidden_parts.find("tracker");
-        if (it == self.hidden_parts.end() || it->second->points.empty() || self.submobjects.size() < 2) return;
-        set_decimal_value(*self.submobjects[1], it->second->points[0].x);
+    // value.add_updater(lambda v: v.set_value(self.tracker.get_value())): on the value, so it runs after the updaters of the Variable,
+    // and with the tracker of this Variable: the value of a copy goes on following it, as with Python's deepcopy
+    value->updaters.push_back(std::make_shared<const std::function<void(VMobject&, double)>>([tracker](VMobject& self, double) {
+        if (!tracker->points.empty()) set_decimal_value(self, tracker->points[0].x);
     }));
     return m;
 }
@@ -716,10 +974,11 @@ MobPtr Variable(double var, const std::string& label, bool integer, int num_deci
 std::vector<double> tick_range(const AxisNumbers& a) {
     double x_min = a.x_min, x_max = a.x_max + (a.include_tip ? 0 : 1e-6), step = a.step;
     std::vector<double> out;
-    if (step <= 0) return out;
-    auto arange = [&](double from, double to, double sign) {
+    if (step == 0) return out;
+    auto arange = [&](double from, double to, double sign) {  // (a negative step counts down: a reversed range has ticks from 0 on)
         long n = (long)std::ceil((to - from) / step);  // numpy arange length, no fudge
-        for (long k = 0; k < n; ++k) out.push_back((from + k * step) * sign);
+        const double delta = (from + step) - from;  // numpy fills arange with first + k * (second - first)
+        for (long k = 0; k < n; ++k) out.push_back((from + k * delta) * sign);
     };
     if ((x_min < x_max && x_max < 0) || (x_max > x_min && x_min > 0)) {
         arange(x_min, x_max, 1);
@@ -739,12 +998,13 @@ MobPtr axis_numbers(const Vec3& start, const Vec3& end, const AxisNumbers& a) {
     c.font_size = a.font_size;
     if (a.num_decimal_places >= 0) c.num_decimal_places = a.num_decimal_places;
     else {  // NumberLine._decimal_places_from_step
-        c.num_decimal_places = 0;
-        double s = a.step;
-        while (c.num_decimal_places < 8 && std::abs(s - std::nearbyint(s)) > 1e-9) { s *= 10; ++c.num_decimal_places; }
+        c.num_decimal_places = decimal_places_from_step(a.step);
     }
     c.include_sign = a.include_sign;
     c.unit = a.unit;
+    c.group_with_commas = a.group_with_commas; c.show_ellipsis = a.show_ellipsis;
+    c.mob_class = a.style.mob_class; c.include_background_rectangle = a.style.background_rectangle;
+    c.digit_buff_per_font_unit = a.style.digit_buff; c.unit_buff_per_font_unit = a.style.unit_buff;
     bool given = a.has_include || !a.include.empty();
     // x_values are values (scaling.function of a position): number_to_point(x) goes through inverse_function
     for (double item : given ? a.include : tick_range(a)) {
@@ -754,9 +1014,17 @@ MobPtr axis_numbers(const Vec3& start, const Vec3& end, const AxisNumbers& a) {
         for (double e : a.exclude) skip |= x == e;  // `x in excluding`: exact, like Python
         if (skip) continue;
         auto num = DecimalNumber(x, c);
+        if (a.has_color) for (auto* f : num->family()) f->fill_color = f->stroke_color = a.color;  // DecimalNumber(x, color=...)
+        for (auto* f : num->family()) {  // init_colors(): the style of the number on its whole family
+            if (a.style.has_fill_color) f->fill_color = a.style.fill_color;
+            if (a.style.has_stroke_color) f->stroke_color = a.style.stroke_color;
+            if (a.style.fill_opacity != 1) f->fill_opacity = a.style.fill_opacity;
+            if (a.style.stroke_width != 0) f->stroke_width = a.style.stroke_width;
+            if (a.style.stroke_opacity != 1) f->stroke_opacity = a.style.stroke_opacity;
+        }
         Vec3 at = start + (end - start) * ((u - a.x_min) / (a.x_max - a.x_min));
         num->shift(at - num->get_critical_point(-a.label_direction) + a.label_direction * a.line_to_number_buff);
-        if (x < 0 && a.label_direction.x == 0 && !num->submobjects.empty()) num->shift(LEFT * (num->submobjects[0]->width() / 2));
+        if (x < 0 && (a.has_line_direction ? a.line_direction : a.label_direction).x == 0 && !num->submobjects.empty()) num->shift(LEFT * (num->submobjects[0]->width() / 2));
         g->add(num);
     }
     return g;
@@ -765,10 +1033,15 @@ MobPtr axis_numbers(const Vec3& start, const Vec3& end, const AxisNumbers& a) {
 // ------------------------------------------------------------------ paragraphs, matrices, tables
 MobPtr Paragraph(const std::vector<std::string>& lines, const std::string& alignment, double font_size, const std::string& font,
                  const std::string& weight, const std::string& slant, double line_spacing, bool disable_ligatures) {
-    std::string joined;
-    for (size_t i = 0; i < lines.size(); ++i) joined += (i ? "\n" : "") + lines[i];
     TextOptions topts;
     topts.disable_ligatures = disable_ligatures;
+    return Paragraph(lines, alignment, font_size, font, weight, slant, line_spacing, topts);
+}
+MobPtr Paragraph(const std::vector<std::string>& lines, const std::string& alignment, double font_size, const std::string& font,
+                 const std::string& weight, const std::string& slant, double line_spacing, const TextOptions& topts) {
+    const bool disable_ligatures = topts.disable_ligatures;
+    std::string joined;
+    for (size_t i = 0; i < lines.size(); ++i) joined += (i ? "\n" : "") + lines[i];
     auto text = Text(joined, font_size, font, weight, slant, line_spacing, topts);
     auto m = VMobject::make("Paragraph");
     size_t next = 0;
@@ -793,6 +1066,8 @@ MobPtr Paragraph(const std::vector<std::string>& lines, const std::string& align
         }
         for (size_t k = 0; k < count && next < text->submobjects.size(); ++k) g->add(text->submobjects[next++]);
         if (disable_ligatures) ++next;  // the "\n" that separates the lines
+        Vec3 at = g->get_center();  // Paragraph.lines_initial_positions (before the paragraph is centred)
+        g->attrs["line_initial_x"] = at.x; g->attrs["line_initial_y"] = at.y;
         m->add(g);
     }
     m->move_to(ORIGIN);
@@ -823,16 +1098,22 @@ const char* PYGMENTS_SCRIPT =
     "src, lang, style, out = sys.argv[1:5]\n"
     "from pygments.lexers import get_lexer_by_name, guess_lexer\n"
     "from pygments.styles import get_style_by_name\n"
-    "from pygments.token import Text\n"
+    "from pygments.token import Text, Token, STANDARD_TYPES\n"
     "code = open(src, encoding='utf-8', newline='').read()\n"
     "lexer = get_lexer_by_name(lang) if lang != '-' else guess_lexer(code)\n"
     "st = get_style_by_name(style)\n"
     "lines = [st.background_color or '#ffffff', getattr(st, 'line_number_color', 'inherit')]\n"
     "c = st.style_for_token(Text)['color']\n"
     "lines.append('#' + c if c else 'none')\n"
+    "def colour(t):\n"  // HtmlFormatter(noclasses=True): the span of a token, which Code reads the colour from; Text has none
+    "    while True:\n"
+    "        d = st.style_for_token(t)\n"
+    "        if t in STANDARD_TYPES and (d['color'] or d['bold'] or d['italic'] or d['underline'] or d['bgcolor'] or d['border']): break\n"
+    "        if t is Token: return '-'\n"
+    "        t = t.parent\n"
+    "    return '#' + d['color'] if STANDARD_TYPES[t] and d['color'] else '-'\n"
     "for t, v in lexer.get_tokens(code):\n"
-    "    c = st.style_for_token(t)['color']\n"
-    "    lines.append(('#' + c if c else '-') + ' ' + v.encode('utf-8').hex())\n"
+    "    lines.append(colour(t) + ' ' + v.encode('utf-8').hex())\n"
     "open(out, 'w', encoding='utf-8').write('\\n'.join(lines) + '\\n')\n";
 
 bool read_tokens(const fs::path& file, CodeTokens& t) {
@@ -913,15 +1194,7 @@ CodeTokens builtin_tokens(const std::string& code, const std::string& language) 
     return t;
 }
 
-CodeTokens code_tokens(const std::string& code, const std::string& language, const std::string& style) {
-    static std::mutex mu;
-    static std::map<std::string, CodeTokens> cache;
-    std::string key = code + '\0' + language + '\0' + style;
-    {
-        std::lock_guard<std::mutex> lock(mu);
-        auto it = cache.find(key);
-        if (it != cache.end()) return it->second;
-    }
+CodeTokens make_code_tokens(const std::string& key, const std::string& code, const std::string& language, const std::string& style) {
     CodeTokens t;
     bool ok = false;
     bool safe = !style.empty() && !language.empty();  // they go on a command line
@@ -934,24 +1207,29 @@ CodeTokens code_tokens(const std::string& code, const std::string& language, con
             std::string h = hash16(key);
             fs::path out = dir / (h + ".txt");
             if (!fs::exists(out)) {
-                { std::ofstream f(dir / "pygments_tokens.py", std::ios::binary); f << PYGMENTS_SCRIPT; }
-                { std::ofstream f(dir / (h + ".src"), std::ios::binary); f << code; }
+                write_shared_file(dir / "pygments_tokens.py", PYGMENTS_SCRIPT);
+                write_shared_file(dir / (h + ".src"), code);
+                const std::string made = h + unique_suffix() + ".txt";
                 const char* py = std::getenv("MANIMCPP_PYTHON");
                 std::string exe = py && *py ? std::string("\"") + py + "\"" : "python";
-                std::lock_guard<std::mutex> lock(mu);  // one Python at a time
-                if (run_in_dir(dir.string(), exe + " pygments_tokens.py " + h + ".src " + lang + " " + style + " " + h + ".txt") != 0) {
-                    std::error_code ec;
-                    fs::remove(out, ec);
+                std::error_code ec;
+                if (run_in_dir(dir.string(), exe + " pygments_tokens.py " + h + ".src " + lang + " " + style + " " + made) != 0)
+                    fs::remove(dir / made, ec);
+                else if (fs::exists(dir / made)) {
+                    ok = read_tokens(dir / made, t);
+                    publish_file(dir / made, out);
                 }
-            }
-            ok = fs::exists(out) && read_tokens(out, t);
+            } else ok = read_tokens(out, t);
         } catch (std::exception&) { ok = false; }
     }
     if (!ok) t = builtin_tokens(code, language);
-    std::lock_guard<std::mutex> lock(mu);
-    if (cache.size() >= 256) cache.clear();
-    cache[key] = t;
     return t;
+}
+
+std::shared_ptr<const CodeTokens> code_tokens(const std::string& code, const std::string& language, const std::string& style) {
+    static OnceCache<CodeTokens> cache(256);
+    const std::string key = code + '\0' + language + '\0' + style + '\0' + "2";  // (2: tokens that have no span in Pygments' HTML have no colour)
+    return cache.get(key, [&] { return make_code_tokens(key, code, language, style); });
 }
 
 size_t glyph_count(const std::string& s) {  // the characters that have a glyph: not spaces
@@ -976,7 +1254,8 @@ MobPtr Code(const CodeConfig& cfg, bool* approximate) {
     size_t lead = 0;
     while (lead < code.size() && code[lead] == '\n') ++lead;
     code.erase(0, lead);
-    CodeTokens tokens = code_tokens(code, cfg.language, cfg.formatter_style);
+    const std::shared_ptr<const CodeTokens> shared_tokens = code_tokens(code, cfg.language, cfg.formatter_style);
+    const CodeTokens& tokens = *shared_tokens;
     if (approximate) *approximate = !tokens.exact;
     std::string whole;
     for (auto& [colour, text] : tokens.spans) whole += text;
@@ -990,25 +1269,38 @@ MobPtr Code(const CodeConfig& cfg, bool* approximate) {
     // Manim appends " pA1" to the first and the last line, so that every Code has lines of the same height, and takes
     // the glyphs away again afterwards.
     std::string suffix = " pA" + std::to_string(cfg.line_numbers_from);
-    size_t suffix_glyphs = glyph_count(suffix), digits = std::to_string(cfg.line_numbers_from).size();
+    size_t digits = std::to_string(cfg.line_numbers_from).size();
     std::vector<size_t> boundary = {0};
     if (lines.size() > 1) boundary.push_back(lines.size() - 1);
     std::vector<std::string> aligned = lines;
     for (size_t i : boundary) aligned[i] += suffix;
     Color foreground = Color::from_hex(tokens.foreground);
-    auto code_lines = Paragraph(aligned, "", cfg.font_size, cfg.font, cfg.weight, cfg.slant, cfg.line_spacing);
-    for (auto* m : code_lines->family()) { m->fill_color = foreground; m->stroke_color = foreground; }
-    {   // the colour of every token
-        size_t line = 0, glyph = 0;
+    auto paragraph = [&](const std::vector<std::string>& text, const std::string& alignment, const Color& color) {
+        TextOptions o = cfg.text;
+        o.color = color;  // (the outline colour of the glyphs stays white, as in every Text)
+        auto para = Paragraph(text, alignment, cfg.font_size, cfg.font, cfg.weight, cfg.slant, cfg.line_spacing, o);
+        if (cfg.paragraph_style) cfg.paragraph_style(*para);
+        return para;
+    };
+    // "Get actual number of glyphs in case it differs from the number of characters"
+    auto reference_paragraph = paragraph({suffix}, cfg.alignment, Color{1, 1, 1, 1});
+    size_t suffix_glyphs = reference_paragraph->submobjects.empty() ? 0 : reference_paragraph->submobjects[0]->submobjects.size();
+    auto code_lines = paragraph(aligned, cfg.alignment, foreground);
+    {   // the colour of every token: code_lines[i_line][i_char : i_char + len(text)].set_color(...), counted in characters of
+        // the code (with disable_ligatures=False the lines hold no blanks, and the colours land further right, as in Manim)
+        size_t line = 0, at = 0;
         for (auto& [colour, text] : tokens.spans) {
-            bool coloured = colour.size() == 7 || colour.size() == 4;
-            Color c = coloured ? Color::from_hex(colour) : foreground;
+            size_t length = 0;
+            for (unsigned char ch : text) if ((ch & 0xC0) != 0x80) ++length;
+            if ((colour.size() == 7 || colour.size() == 4) && line < code_lines->submobjects.size()) {
+                Color c = Color::from_hex(colour);
+                auto& glyphs = code_lines->submobjects[line]->submobjects;
+                for (size_t k = at; k < std::min(at + length, glyphs.size()); ++k)
+                    for (auto* m : glyphs[k]->family()) { m->fill_color = c; m->stroke_color = c; }
+            }
             for (unsigned char ch : text) {
-                if (ch == '\n') { ++line; glyph = 0; continue; }
-                if ((ch & 0xC0) == 0x80 || std::isspace(ch)) continue;
-                if (coloured && line < code_lines->submobjects.size() && glyph < code_lines->submobjects[line]->submobjects.size())
-                    for (auto* m : code_lines->submobjects[line]->submobjects[glyph]->family()) { m->fill_color = c; m->stroke_color = c; }
-                ++glyph;
+                if (ch == '\n') { ++line; at = 0; }
+                else if ((ch & 0xC0) != 0x80) ++at;
             }
         }
     }
@@ -1017,10 +1309,9 @@ MobPtr Code(const CodeConfig& cfg, bool* approximate) {
     if (cfg.add_line_numbers && first_line) {
         std::vector<std::string> numbers;
         for (size_t i = 0; i < code_lines->submobjects.size(); ++i) numbers.push_back(std::to_string(cfg.line_numbers_from + (long long)i));
-        auto line_numbers = Paragraph(numbers, "right", cfg.font_size, cfg.font, cfg.weight, cfg.slant, cfg.line_spacing);
         Color lc = tokens.line_number == "inherit" || tokens.line_number.empty() || tokens.line_number[0] != '#' ? foreground
                                                                                                                   : Color::from_hex(tokens.line_number);
-        for (auto* m : line_numbers->family()) { m->fill_color = lc; m->stroke_color = lc; }
+        auto line_numbers = paragraph(numbers, "right", lc);
         line_numbers->next_to(*code_lines, LEFT);
         auto reference = VMobject::make("VGroup");  // the digits of the suffix on the first line
         auto& fl = first_line->submobjects;
@@ -1030,21 +1321,17 @@ MobPtr Code(const CodeConfig& cfg, bool* approximate) {
         line_numbers->attrs["code_line_numbers"] = 1;  // Code.line_numbers
         self->add(line_numbers);
     }
-    // the suffix again: what is left of it is a line of no width, as high as "pA1", for the background
+    // the suffix again: what is left of it is a line of no width, as high as " pA1", for the background
     auto alignment = VMobject::make("VGroup");
     for (size_t i : boundary) {
         if (i >= code_lines->submobjects.size()) continue;
         auto& glyphs = code_lines->submobjects[i]->submobjects;
         size_t n = std::min(suffix_glyphs, glyphs.size());
-        if (glyphs.size() > n) {  // the space: a point at the centre of the glyph before it
-            auto space = VMobject::make("VMobject");
-            Vec3 at = glyphs[glyphs.size() - n - 1]->get_center();
-            space->points = {at, at, at, at};
-            alignment->add(space);
-        }
         for (size_t k = glyphs.size() - n; k < glyphs.size(); ++k) alignment->add(glyphs[k]);
         glyphs.resize(glyphs.size() - n);
     }
+    for (auto& l : code_lines->submobjects)  // line.submobjects = [c for c in line if not isinstance(c, Dot)]
+        l->submobjects.erase(std::remove_if(l->submobjects.begin(), l->submobjects.end(), [](const MobPtr& c) { return c->attrs.count("text_space") > 0; }), l->submobjects.end());
     Vec3 lo, hi;
     alignment->bounding_box(lo, hi);
     auto marker = VMobject::make("VMobject");
@@ -1077,7 +1364,7 @@ MobPtr Code(const CodeConfig& cfg, bool* approximate) {
     background->fill_opacity = cfg.fill_opacity;
     background->stroke_color = cfg.stroke_color;
     background->stroke_width = cfg.stroke_width;
-    background->stroke_opacity = 1;
+    background->stroke_opacity = cfg.stroke_opacity;
     if (buttons) {
         buttons->shift(UP * 0.1 + LEFT * 0.1);
         background->add(buttons);
@@ -1090,13 +1377,13 @@ MobPtr Code(const CodeConfig& cfg, bool* approximate) {
 MobPtr make_entry(const std::string& element, const std::string& item, const EntryConfig& c) {
     double fs = c.font_size;
     MobPtr m;
-    if (element == "Text") m = fs > 0 ? Text(item, fs) : Text(item);
+    if (element == "Text") m = Text(item, fs > 0 ? fs : 48, c.font, c.weight, c.slant);
     else if (element == "Paragraph") {
         std::vector<std::string> lines;  // Paragraph: "\n".join(text).split("\n")
         size_t from = 0;
         for (size_t k; (k = item.find('\n', from)) != std::string::npos; from = k + 1) lines.push_back(item.substr(from, k - from));
         lines.push_back(item.substr(from));
-        m = fs > 0 ? Paragraph(lines, "", fs) : Paragraph(lines);
+        m = Paragraph(lines, "", fs > 0 ? fs : 48, c.font, c.weight, c.slant);
     } else if (element == "Tex") m = fs > 0 ? Tex({item}, fs) : Tex({item});
     else if (element == "Integer" || element == "DecimalNumber") {
         DecimalConfig dc;
@@ -1115,7 +1402,9 @@ MobPtr make_entry(const std::string& element, const std::string& item, const Ent
         }
         m = element == "Integer" ? Integer(v, dc) : DecimalNumber(v, dc);
     } else m = fs > 0 ? MathTex({item}, fs) : MathTex({item});
-    if (c.has_color) m->set_color(c.color);
+    if (c.has_color && (element == "Text" || element == "Paragraph")) {  // Text(color=): the glyphs of the SVG have only a fill, the stroke stays white
+        for (auto* g : m->family()) { g->fill_gradient.clear(); g->fill_color = c.color; }
+    } else if (c.has_color) m->set_color(c.color);
     return m;
 }
 MobPtr make_entry(const std::string& element, const std::string& item, int places) {
@@ -1142,8 +1431,9 @@ MobPtr Matrix(const MobGrid& entries, const MatrixConfig& c) {
     std::string rows = "\\begin{array}{c}";
     for (int i = 0; i < n; ++i) rows += "\\quad \\\\";
     rows += "\\end{array}";
-    auto l = MathTex({"\\left" + c.left_bracket + rows + "\\right."});
-    auto r = MathTex({"\\left." + rows + "\\right" + c.right_bracket});
+    auto bracket = [&](const std::string& tex) { return c.make_bracket ? c.make_bracket(tex) : MathTex({tex}); };
+    auto l = bracket("\\left" + c.left_bracket + rows + "\\right.");
+    auto r = bracket("\\left." + rows + "\\right" + c.right_bracket);
     if (c.has_bracket_color) { l->set_color(c.bracket_color); r->set_color(c.bracket_color); }
     if (c.stretch_brackets) {
         auto pair = VMobject::make("VGroup");
@@ -1355,12 +1645,16 @@ MobPtr matrix_table_part(const MobPtr& mp, const std::string& method, const std:
         long index = (long)cols * (pos[0] - 1) + pos[1] - 1;
         if (row_labels && col_labels && !top_left) index = (long)cols * (pos[0] - 1) + pos[1] - 2;  // Manim's formula
         (void)dummy;
+        if (index < 0) index += (long)elements->submobjects.size();  // self.elements[index]: Python counts a negative index from the end
         if (index < 0 || index >= (long)elements->submobjects.size()) throw std::runtime_error("get_entries: the position is outside the table");
         return elements->submobjects[(size_t)index];
     }
     if (method == "get_entries_without_labels") {
         int data_cols = (int)m.attrs.at("t_data_cols"), data_rows = rows - (col_labels ? 1 : 0);
-        auto data = [&](int r, int c) { return table_grid_entry(m, *elements, r + (col_labels ? 1 : 0), c + (row_labels ? 1 : 0)); };
+        auto data = [&](int r, int c) -> MobPtr {
+            auto e = table_grid_entry(m, *elements, r + (col_labels ? 1 : 0), c + (row_labels ? 1 : 0));
+            return e ? e : VMobject::make("VMobject");
+        };
         if (!pos.empty()) {
             if (pos.size() < 2 || pos[0] < 1 || pos[1] < 1 || pos[0] > data_rows || pos[1] > data_cols)
                 throw std::runtime_error("get_entries_without_labels: the position is outside the table");
@@ -1378,11 +1672,13 @@ MobPtr matrix_table_part(const MobPtr& mp, const std::string& method, const std:
     }
     if (method == "get_row_labels" || method == "get_col_labels" || method == "get_labels") {
         auto g = VMobject::make("VGroup");
-        if (method == "get_labels" && top_left) g->add(table_grid_entry(m, *elements, 0, 0));
+        // (a first element without points was removed from the elements, as in Manim: also a label whose formula is not compiled yet)
+        auto add = [&](int i, int j) { if (auto e = table_grid_entry(m, *elements, i, j)) g->add(e); };
+        if (method == "get_labels" && top_left) add(0, 0);
         if (method != "get_row_labels")
-            for (int j = 0; j < (int)m.attrs.at("t_data_cols") && col_labels; ++j) g->add(table_grid_entry(m, *elements, 0, j + (row_labels ? 1 : 0)));
+            for (int j = 0; j < (int)m.attrs.at("t_data_cols") && col_labels; ++j) add(0, j + (row_labels ? 1 : 0));
         if (method != "get_col_labels")
-            for (int i = 0; i < row_labels; ++i) g->add(table_grid_entry(m, *elements, i + (col_labels ? 1 : 0), 0));
+            for (int i = 0; i < row_labels; ++i) add(i + (col_labels ? 1 : 0), 0);
         return g;
     }
     return nullptr;
@@ -1430,11 +1726,10 @@ MobPtr BraceLabel(const VMobject& obj, const std::string& text, const Vec3& dire
     return BraceLabel(obj, std::vector<std::string>{text}, direction, ctor, font_size, buff);
 }
 
-MobPtr LabeledDot(const std::string& label, double radius, double buff, const Vec3& point, MobPtr rendered) {
-    MobPtr lab = rendered ? rendered->copy() : MathTex({label});  // a Tex / Text / MathTex label is used as it is
-    if (!rendered) lab->set_color(Color{0, 0, 0, 1});
+MobPtr LabeledDot(const std::string& label, double radius, double buff, const Vec3& point, MobPtr rendered, int num_components) {
+    MobPtr lab = rendered ? rendered->copy() : MathTex({label}, 48, "align*", " ", {}, {}, Color{0, 0, 0, 1});  // a Tex / Text / MathTex label is used as it is
     if (radius < 0) radius = buff + std::hypot(lab->width(), lab->height()) / 2;
-    auto m = Dot(point, radius);
+    auto m = Dot(point, radius, num_components);
     m->type_name = "LabeledDot";
     lab->move_to(m->get_center());
     m->add(lab);
@@ -1443,13 +1738,30 @@ MobPtr LabeledDot(const std::string& label, double radius, double buff, const Ve
 
 MobPtr Label(const LabelConfig& c) {
     MobPtr lab = c.rendered ? c.rendered->copy() : MathTex({c.text}, c.font_size);
-    if (!c.rendered) lab->set_color(c.color ? *c.color : Color{1, 1, 1, 1});
-    auto box = BackgroundRectangle(*lab, c.box.buff.value_or(0.05), c.box.fill_opacity.value_or(1.0));
+    if (!c.rendered) {  // MathTex(label, **label_config)
+        lab->set_color(c.color ? *c.color : Color{1, 1, 1, 1});
+        for (auto* x : lab->family()) {
+            // (measured in Manim 0.22.1: with stroke_color alone the fill takes it too; with fill_color alone the stroke is WHITE,
+            // whatever `color` says)
+            if (c.fill_color || c.stroke_color) x->fill_color = c.fill_color ? *c.fill_color : *c.stroke_color;
+            if (c.fill_color || c.stroke_color) x->stroke_color = c.stroke_color ? *c.stroke_color : Color{1, 1, 1, 1};
+            if (c.fill_opacity) x->fill_opacity = *c.fill_opacity;
+            if (c.stroke_width) x->stroke_width = *c.stroke_width;
+            if (c.stroke_opacity) x->stroke_opacity = *c.stroke_opacity;
+        }
+    }
+    // BackgroundRectangle(label, **box_config) and SurroundingRectangle(label, **frame_config)
+    double bx = c.box.buff.value_or(0.05), fx = c.frame.buff.value_or(0.05);
+    auto box = BackgroundRectangle(*lab, bx, c.box.buff_y.value_or(bx), c.box.fill_opacity.value_or(1.0), c.box.corner_radius.value_or(0.0));
     box->stroke_width = c.box.stroke_width.value_or(0.5);
     if (c.box.stroke_opacity) box->stroke_opacity = *c.box.stroke_opacity;
     if (c.box.color) box->fill_color = box->stroke_color = *c.box.color;
-    auto frame = SurroundingRectangle(*lab, c.frame.buff.value_or(0.05), c.frame.corner_radius.value_or(0.0));
+    if (c.box.fill_color) box->fill_color = *c.box.fill_color;
+    if (c.box.stroke_color) box->stroke_color = *c.box.stroke_color;
+    auto frame = SurroundingRectangle(*lab, fx, c.frame.buff_y.value_or(fx), c.frame.corner_radius.value_or(0.0));
     frame->stroke_color = frame->fill_color = c.frame.color ? *c.frame.color : Color{1, 1, 1, 1};
+    if (c.frame.fill_color) frame->fill_color = *c.frame.fill_color;
+    if (c.frame.stroke_color) frame->stroke_color = *c.frame.stroke_color;
     frame->stroke_width = c.frame.stroke_width.value_or(0.5);
     if (c.frame.fill_opacity) frame->fill_opacity = *c.frame.fill_opacity;
     if (c.frame.stroke_opacity) frame->stroke_opacity = *c.frame.stroke_opacity;
@@ -1494,38 +1806,40 @@ const char* TYPST_SCRIPT =
     "    open(sys.argv[3], 'w', encoding='utf-8').write(type(e).__name__ + ': ' + str(e))\n"
     "    sys.exit(1)\n";
 
-// The SVG of a Typst document, compiled once and kept in tex_directory() (and in memory).
-std::string typst_svg(const std::string& source) {
-    static std::mutex mu;
-    static std::map<std::string, std::string> cache;
-    std::lock_guard<std::mutex> lock(mu);
-    auto it = cache.find(source);
-    if (it != cache.end()) return it->second;
+// The SVG of a Typst document: from tex_directory(), or made there.
+std::string make_typst_svg(const std::string& source) {
     fs::path dir = fs::u8path(tex_directory());
     fs::create_directories(dir);
-    std::string name = "typst_" + hash16(source);
-    fs::path svg = dir / (name + ".svg"), log = dir / (name + ".log");
-    if (!fs::exists(svg)) {
-        { std::ofstream f(dir / (name + ".typ"), std::ios::binary); f << source; }
-        { std::ofstream f(dir / "typst_compile.py", std::ios::binary); f << TYPST_SCRIPT; }
-        std::string d = fs::absolute(dir).u8string();
-        const char* py = std::getenv("MANIMCPP_PYTHON");
-        std::string exe = py && *py ? std::string("\"") + py + "\"" : "python";
-        std::error_code ec;
-        if (run_in_dir(d, exe + " typst_compile.py " + name + ".typ " + name + ".svg " + name + ".log") != 0) fs::remove(svg, ec);
-        if (!fs::exists(svg)) run_in_dir(d, "typst compile " + name + ".typ " + name + ".svg");  // the program, when there is one
-        if (!fs::exists(svg)) {
-            std::string err = read_file(log);
-            fs::remove(log, ec);
-            if (err.empty() || err.find("ModuleNotFoundError") != std::string::npos || err.find("ImportError") != std::string::npos)
-                throw std::runtime_error("Typst needs the 'typst' Python package (pip install typst) for `python` (or MANIMCPP_PYTHON), or the typst program on PATH");
-            if (err.size() > 300) err.resize(300);
-            throw std::runtime_error("Typst: " + err);
-        }
+    const std::string name = "typst_" + hash16(source);
+    const fs::path svg = dir / (name + ".svg");
+    if (fs::exists(svg)) return read_file(svg);
+    write_shared_file(dir / (name + ".typ"), source);
+    write_shared_file(dir / "typst_compile.py", TYPST_SCRIPT);
+    const std::string d = fs::absolute(dir).u8string(), job = name + unique_suffix();
+    const fs::path made = dir / (job + ".svg"), log = dir / (job + ".log");
+    const char* py = std::getenv("MANIMCPP_PYTHON");
+    std::string exe = py && *py ? std::string("\"") + py + "\"" : "python";
+    std::error_code ec;
+    if (run_in_dir(d, exe + " typst_compile.py " + name + ".typ " + job + ".svg " + job + ".log") != 0) fs::remove(made, ec);
+    if (!fs::exists(made)) run_in_dir(d, "typst compile " + name + ".typ " + job + ".svg");  // the program, when there is one
+    if (!fs::exists(made)) {
+        std::string err = read_file(log);
         fs::remove(log, ec);
+        if (err.empty() || err.find("ModuleNotFoundError") != std::string::npos || err.find("ImportError") != std::string::npos)
+            throw std::runtime_error("Typst needs the 'typst' Python package (pip install typst) for `python` (or MANIMCPP_PYTHON), or the typst program on PATH");
+        if (err.size() > 300) err.resize(300);
+        throw std::runtime_error("Typst: " + err);
     }
-    if (cache.size() >= 512) cache.clear();
-    return cache[source] = read_file(svg);
+    fs::remove(log, ec);
+    std::string text = read_file(made);
+    publish_file(made, svg);
+    return text;
+}
+
+// The same, compiled once and kept in memory. An error is not kept.
+std::shared_ptr<const std::string> typst_svg(const std::string& source) {
+    static OnceCache<std::string> cache(512);
+    return cache.get(source, [&] { return make_typst_svg(source); });
 }
 
 // "{{ a^2 + b^2 : lhs }} = {{ c^2 }}" -> "a^2 + b^2 = c^2": Manim's groups only name parts, they are typeset as their contents.
@@ -1558,7 +1872,7 @@ MobPtr Typst(const std::string& typst_code, double font_size, const std::string&
     std::string source = "#set page(width: auto, height: auto, margin: 0pt, fill: none)\n#set text(size: 10pt)\n" + typst_preamble + "\n" +
                          (math ? "$ " + strip_typst_groups(typst_code) + " $" : typst_code) + "\n";
     auto g = VMobject::make(math ? "MathTypst" : "Typst");
-    for (auto& s : parse_svg(typst_svg(source))) g->add(s.mob);
+    for (auto& s : parse_svg(*typst_svg(source))) g->add(s.mob);
     g->rotate(PI, RIGHT);  // SVG's y axis points down
     for (auto* m : g->family()) for (auto& p : m->points) p.z = 0;
     if (should_center) g->move_to(ORIGIN);

@@ -2,6 +2,7 @@
 // Manim's graphing classes that are built from other mobjects (PolarPlane, BarChart, SampleSpace), vector fields,
 // ImplicitFunction and the boolean operations.
 #include <array>
+#include <cstdint>
 #include <functional>
 #include <map>
 #include <string>
@@ -29,6 +30,8 @@ struct PolarConfig {
     NumberLineOptions radius;
     PlaneLineStyle background, faded;
     bool has_faded = false;
+    bool int_range = false;  // radius_max and radius_step are both ints in the script: the numbers have no decimal places
+    std::function<void(NumberLineOptions&, int)> configure;  // x_axis_config (0) / y_axis_config (1), applied over radius_config
     PolarConfig();
 };
 MobPtr PolarPlane(const PolarConfig& c = PolarConfig());
@@ -42,11 +45,13 @@ bool polar_add_coordinates(VMobject& plane, const std::vector<double>* r_values 
 MobPtr BarChart(const std::vector<double>& values, const std::vector<std::string>& bar_names = {}, std::vector<double> y_range = {},
                 double x_length = -1, double y_length = -1, const std::vector<Color>& bar_colors = {}, double bar_width = 0.6,
                 double bar_fill_opacity = 0.7, double bar_stroke_width = 3,
-                const std::function<void(NumberLineOptions&, int)>& configure = nullptr);  // configure(options, 0 / 1): x_axis_config / y_axis_config
+                const std::function<void(NumberLineOptions&, int)>& configure = nullptr,  // configure(options, 0 / 1): x_axis_config / y_axis_config
+                const std::vector<bool>& float_values = {}, bool float_step = false);  // which values (the step of y_range) are Python floats: str(2.0) is "2.0"
 
 // BarChart.change_bar_values / get_bar_labels (the chart keeps its values and measures in attrs)
-void bar_chart_change_values(VMobject& chart, const std::vector<double>& values, bool update_colors = true);
-MobPtr bar_chart_labels(const VMobject& chart, const Color* color = nullptr, double font_size = 24, double buff = 0.25, bool math_tex = false);
+void bar_chart_change_values(VMobject& chart, const std::vector<double>& values, bool update_colors = true, const std::vector<bool>& float_values = {});
+MobPtr bar_chart_labels(const VMobject& chart, const Color* color = nullptr, double font_size = 24, double buff = 0.25, const std::string& constructor = "Tex",
+                        const std::function<MobPtr(const std::string&)>& make = nullptr);  // make: label_constructor=lambda s: Text(s, ...)
 MobPtr SampleSpace(double height = 3, double width = 3);
 // SampleSpace.divide_horizontally (dim 1) / divide_vertically (dim 0)
 void sample_space_divide(VMobject& space, std::vector<double> p_list, int dim, const std::vector<Color>& colors, const Vec3& vect);
@@ -75,10 +80,12 @@ struct FieldConfig {
 };
 MobPtr ArrowVectorField(const FieldConfig& c);
 MobPtr StreamLines(const FieldConfig& c);
+MobPtr field_get_vector(const VMobject& field, const Vec3& point);  // ArrowVectorField.get_vector(point)
 
 // func: lambda x, y: number. The curve func(x, y) = 0, found like Manim does (the isosurfaces package).
+// scaling: {x base, x factor, y base, y factor} of scale_function, applied to the arguments of func (plot_implicit_curve on scaled axes)
 MobPtr ImplicitFunction(const std::string& func, std::vector<double> x_range = {}, std::vector<double> y_range = {},
-                        int min_depth = 5, int max_quads = 1500, bool use_smoothing = true);
+                        int min_depth = 5, int max_quads = 1500, bool use_smoothing = true, const std::array<double, 4>& scaling = {0, 1, 0, 1});
 
 // manim.utils.polylabel: the point inside the polygon (rings: outline and holes) that is farthest from its edges.
 Vec3 polylabel(const std::vector<std::vector<Vec3>>& rings, double precision = 0.01, double* radius = nullptr);
@@ -96,6 +103,7 @@ struct GraphConfig {
     std::string layout = "spring";
     std::vector<std::pair<std::string, Vec3>> positions;  // a layout given as a dict: used instead of `layout`
     double layout_scale = 2;
+    std::vector<double> layout_scale_pair;  // layout_scale=(3, 1.5): one factor per direction (nan: None); empty: the number above
     // layout_config (nlist, rotate, seed, resolution, equidistant, vertex_spacing, orientation, ...), partitions, root_vertex
     GraphKwargs layout_config;
     std::vector<std::vector<std::string>> partitions;
@@ -103,11 +111,17 @@ struct GraphConfig {
     bool has_root_vertex = false;
     // labels={v: MathTex("a")}: the text of a label per vertex (constructor: MathTex, Tex or Text); label_fill_color of the default ones
     std::map<std::string, std::array<std::string, 3>> label_mobjects;  // vertex -> (constructor, text, colour or "")
+    std::vector<std::pair<std::string, MobPtr>> label_built;  // any other label, made already: labels={v: Text("a", font="Arial").scale(2)}
     Color label_fill_color{0, 0, 0, 1};
     // vertex_config / edge_config: the keys that are not a vertex / edge apply to all (default_*), the others to one
     GraphKwargs default_vertex_config, default_edge_config, default_tip_config;
     std::map<std::string, GraphKwargs> vertex_config;
     std::map<std::pair<std::string, std::string>, GraphKwargs> edge_config, tip_config;
+    // vertex_type=Square / edge_type=DashedLine (empty: Dot / Line): `make` builds vertex_type(**kwargs) or, with the two ends,
+    // edge_type(start=, end=, **kwargs). vertex_mobjects={v: mobject}: used instead of vertex_type(...)
+    std::string vertex_type, edge_type;
+    std::function<MobPtr(const std::string& type, const GraphKwargs& kwargs, const Vec3* start, const Vec3* end)> make;
+    std::vector<std::pair<std::string, MobPtr>> vertex_mobjects;
 };
 // Everything a built graph needs to be addressed again: its vertices are the first submobjects, then the edges.
 struct GraphInfo {
@@ -122,6 +136,8 @@ struct GraphInfo {
     std::shared_ptr<const GraphConfig> config;  // the defaults a later add_vertices / add_edges / change_layout starts from
 };
 MobPtr Graph(const GraphConfig& c);
+// A vertex as the key Manim has for it: 1 + 1 is "2", 'a' is "a", the tuple (0,1) is "(0, 1)" (GraphConfig and GraphInfo hold these)
+std::string graph_key_name(const std::string& text);
 // Graph.add_vertices / add_edges / remove_vertices / remove_edges / change_layout on a built graph, in place like Manim's methods.
 // For add_vertices `c` holds vertices, positions (a layout dict), labels, label_fill_color, label_mobjects, vertex_config; for add_edges
 // edges, edge_config and the same options for the vertices it has to make; for change_layout the layout fields.
@@ -183,8 +199,10 @@ void shift_onto_screen(VMobject& m, double buff = 0.5);
 // Axes.plot and its relatives. x_range: empty, [min, max] or [min, max, step].
 MobPtr axes_plot(const MobPtr& cs, const std::function<double(double)>& f, const std::vector<double>& x_range = {}, bool use_smoothing = true,
                  const std::vector<double>& discontinuities = {}, double dt = 1e-8);
-MobPtr axes_plot_parametric(const MobPtr& cs, const std::string& function, const std::vector<double>& t_range = {0, 1}, bool use_smoothing = true);
-MobPtr axes_plot_polar(const MobPtr& cs, const std::string& r_func, const std::vector<double>& theta_range = {}, bool use_smoothing = true);
+MobPtr axes_plot_parametric(const MobPtr& cs, const std::string& function, const std::vector<double>& t_range = {0, 1}, bool use_smoothing = true,
+                            const std::vector<double>& discontinuities = {}, double dt = 1e-8);
+MobPtr axes_plot_polar(const MobPtr& cs, const std::string& r_func, const std::vector<double>& theta_range = {}, bool use_smoothing = true,
+                       const std::vector<double>& discontinuities = {}, double dt = 1e-8);
 MobPtr axes_plot_implicit(const VMobject& cs, const std::string& func, int min_depth = 5, int max_quads = 1500, bool use_smoothing = true);
 MobPtr axes_plot_line_graph(const VMobject& cs, const std::vector<double>& x, const std::vector<double>& y, const std::vector<double>& z,
                             const Color& line_color, bool add_vertex_dots = true, double vertex_dot_radius = 0.08);
@@ -220,9 +238,14 @@ MobPtr axes_axis_labels(const VMobject& cs, const MobPtr& x_label, const MobPtr&
 // line_config: dash_length / dashed_ratio (DashedLine), buff, path_arc
 MobPtr axes_line_to_point(const VMobject& cs, int index, const Vec3& point, bool dashed = true, double dash_length = 0.05, double dashed_ratio = 0.5,
                           double buff = 0, double path_arc = 0);
-MobPtr axes_vertical_lines_to_graph(const VMobject& cs, const VMobject& graph, const std::vector<double>& x_range = {}, int num_lines = 20);
+// axis.get_projection(point): where the line of get_line_from_axis_to_point starts
+Vec3 axes_axis_projection(const VMobject& cs, int index, const Vec3& point);
+// `line`: makes the vertical line to a point (line_func / line_config of the call); without it the default one of axes_line_to_point
+using AxisLineMaker = std::function<MobPtr(const Vec3&)>;
+MobPtr axes_vertical_lines_to_graph(const VMobject& cs, const VMobject& graph, const std::vector<double>& x_range = {}, int num_lines = 20,
+                                    const AxisLineMaker& line = nullptr);
 MobPtr axes_T_label(const VMobject& cs, double x_val, const VMobject& graph, const MobPtr& label, const Color* label_color,
-                    double triangle_size, const Color& triangle_color, const Color& line_color, bool dashed = false);
+                    double triangle_size, const Color& triangle_color, const Color& line_color, bool dashed = false, const AxisLineMaker& line = nullptr);
 struct SecantConfig {
     double dx = 0;  // 0: a tenth of the x range
     Color dx_line_color{1, 1, 0, 1}, secant_line_color = parse_color("GREEN");
@@ -235,4 +258,6 @@ MobPtr axes_secant_slope_group(const VMobject& cs, double x, const VMobject& gra
 // Axes / NumberPlane .add_coordinates(): numbers on both axes. False for other mobjects.
 bool axes_add_coordinates(VMobject& cs);
 
+// numpy.random.default_rng(seed): its 64-bit numbers, one after the other
+std::function<uint64_t()> numpy_pcg64(uint32_t seed);
 }  // namespace mc

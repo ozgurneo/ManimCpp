@@ -22,8 +22,8 @@ Developer Mode on (Settings > System > For developers):
     Add-AppxPackage -Register dist\\msix\\AppxManifest.xml           (PowerShell; Remove-AppxPackage takes it away)
 or sign it with a certificate of your own (--pfx, --password); its subject must be the publisher.
 
-The version is VERSION of CMakeLists.txt with a 0 at the end (the Store keeps the fourth number for itself). The Store
-takes each version once: raise VERSION before uploading again.
+The version is VERSION of CMakeLists.txt with a 0 at the end (the Store keeps the fourth number for itself), or
+--version. The Store refuses a first number of 0, and takes each version once: raise VERSION before uploading again.
 
 The Start menu entry starts manimcpp-editor.exe (the editor without a console window, src/app/launcher_win.cpp).
 In the package the program works in Documents\\ManimCpp, as installed with the installer (prepare_environment in
@@ -106,6 +106,7 @@ def main():
     ap.add_argument("--publisher-name", default=os.environ.get("MSIX_PUBLISHER_NAME", ""), help="Package/Properties/PublisherDisplayName")
     ap.add_argument("--makeappx", default="", help="the Windows SDK's makeappx.exe, when it is not found by itself")
     ap.add_argument("--layout", action="store_true", help="keep the unpacked folder dist/msix (to try it with Add-AppxPackage -Register)")
+    ap.add_argument("--version", default="", help="the package version x.y.z (default: VERSION of CMakeLists.txt)")
     ap.add_argument("--pfx", default="", help="sign with this certificate (to install it here; the Store needs no signature)")
     ap.add_argument("--password", default="", help="the password of --pfx")
     args = ap.parse_args()
@@ -123,8 +124,13 @@ def main():
     if not makeappx:
         sys.exit("makeappx.exe was not found: install the Windows SDK, or give it with --makeappx")
 
-    version = re.search(r"project\(ManimCpp VERSION ([0-9]+)\.([0-9]+)\.([0-9]+)", (ROOT / "CMakeLists.txt").read_text(encoding="utf-8"))
-    version = ".".join(version.groups()) + ".0"
+    version = re.fullmatch(r"([0-9]+)\.([0-9]+)\.([0-9]+)", args.version) if args.version else \
+        re.search(r"project\(ManimCpp VERSION ([0-9]+)\.([0-9]+)\.([0-9]+)", (ROOT / "CMakeLists.txt").read_text(encoding="utf-8"))
+    if not version:
+        sys.exit(f"--version {args.version}: give it as x.y.z")
+    version = ".".join(str(int(n)) for n in version.groups()) + ".0"
+    if version.startswith("0."):
+        print(f"warning: version {version}: the Store refuses a package whose first number is 0 (raise VERSION to 1.0.0)")
     stand_in = not (args.name and args.publisher and args.publisher_name)
     name = args.name or "ManimCpp"
     publisher = args.publisher or "CN=ManimCpp"

@@ -63,9 +63,16 @@ The methods of coordinate systems are native: `graph = ax.plot(lambda x: x**2)`,
 (`Dot(ax.c2p(2, 1))`, `Line(a.get_center(), b.get_center())`, `ax.i2gp(3, graph)`), objects can be copied (`d2 = dot.copy()`), parts can be
 used wherever an object is (`tex[0]`, `group[1:3]`, `ax.x_axis`), and a constructor may be written inside a call (`VGroup(Circle(), Square())`).
 A script that computes what it draws (a fit with NumPy or SciPy, helper functions, objects made in comprehensions over
-data, updaters that redraw a curve from arrays) is run once with your Python when it is opened: Python does the computing,
-ManimCpp the drawing. That needs Python with the packages the script imports, not Manim; the editor says "Importing ..."
-while it runs. Other scripts are read without Python:
+data, updaters that redraw a curve from arrays) is run when it is opened. ManimCpp does that
+itself for Python and NumPy as scenes use them. With other libraries or data files your Python is started once, which needs Python with the packages the script imports, not Manim; the editor says "Importing ..."
+while it runs.
+
+To need that Python only once, use File > Manimize (or `manimcpp manimize scene.py`). It writes `scene_manimized.py`, the same
+script with the computed values written in, which needs only Manim and opens here without Python, and `scene_value_updater.py`,
+which computes the values again and changes nothing else in the scene. Give a library call its own line (`z = zscore(data)`):
+one inside a drawing statement stays as it is.
+
+Other scripts are read without Python:
 
 `for` / `while` loops, `if` / `else`, variables, list comprehensions, f-strings and one-line functions are unrolled when a script is
 imported: a loop becomes its body once per item (`d = Dot()` in a loop makes `d_0`, `d_1`, ...). What the importer still keeps as

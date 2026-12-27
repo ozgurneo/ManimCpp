@@ -8,12 +8,32 @@
 #include <utility>
 #include <vector>
 
+#include "geometry.h"
 #include "mobject.h"
 
 namespace mc {
 
 // Where the .tex and .svg files go ("media/Tex" by default, like Manim).
 std::string& tex_directory();
+
+// While one of these lives, a formula that is not compiled yet is written down instead of compiled on this thread, and an
+// empty one stands for it: what is built then is only good for finding out which formulas a scene needs. compile_all() makes
+// them, several at a time (LaTeX and dvisvgm take about a second for each). `digits`: a number was asked for and its value
+// changes later, so all ten digits are wanted.
+struct TexRequest { std::string source, what, compiler, format; };
+class TexRecorder {
+public:
+    explicit TexRecorder(bool digits);
+    ~TexRecorder();
+    TexRecorder(const TexRecorder&) = delete;
+    TexRecorder& operator=(const TexRecorder&) = delete;
+    static TexRecorder* current();  // of this thread, or null
+    std::vector<TexRequest> wanted;
+    bool digits;
+private:
+    TexRecorder* before_;
+};
+void compile_all(const std::vector<TexRequest>& formulas);
 
 using TexColorMap = std::vector<std::pair<std::string, Color>>;
 
@@ -61,15 +81,19 @@ MobPtr Typst(const std::string& typst_code, double font_size = 48, const std::st
              double height = -1, bool should_center = true, const Color& color = Color{1, 1, 1, 1});
 MobPtr Title(const std::vector<std::string>& text_parts, bool include_underline = true, bool match_underline_width_to_text = false,
              double underline_buff = 0.25, double font_size = 48, const Color& color = Color{1, 1, 1, 1},
-             const TexTemplate* tex_template = nullptr, const TexLayout* layout = nullptr);
+             const TexTemplate* tex_template = nullptr, const TexLayout* layout = nullptr, const std::string& tex_environment = "center",
+             const std::string& arg_separator = "", const TexColorMap& tex_to_color_map = {},
+             const std::vector<std::string>& substrings_to_isolate = {});  // (the keywords Title hands on to Tex)
 MobPtr BulletedList(const std::vector<std::string>& items, double buff = 0.5, double dot_scale_factor = 2, double dot_buff = 0.1,
                     double font_size = 48, const Color& color = Color{1, 1, 1, 1}, const TexTemplate* tex_template = nullptr,
-                    const TexLayout* layout = nullptr);
+                    const TexLayout* layout = nullptr, const std::string& tex_environment = "", const std::string& arg_separator = "",
+                    const TexColorMap& tex_to_color_map = {}, const std::vector<std::string>& substrings_to_isolate = {});
 
 // ---- numbers and labels (all built from MathTex)
 struct DecimalConfig {
     int num_decimal_places = 2;
     bool include_sign = false, group_with_commas = true, show_ellipsis = false;
+    int mob_class = 0;  // what makes a digit: 0 MathTex, 1 Tex, 2 Text, 3 SingleStringMathTex
     double digit_buff_per_font_unit = 0.001, unit_buff_per_font_unit = 0, font_size = 48;
     std::string unit;  // TeX, e.g. "^\\circ"
     bool is_complex = false;  // the number is `number` + `imag` i: "{real}{imag:+}i"
@@ -95,18 +119,20 @@ MobPtr BraceLabel(const VMobject& obj, const std::string& text, const Vec3& brac
 MobPtr BraceLabel(const VMobject& obj, const std::vector<std::string>& text, const Vec3& brace_direction, const std::string& label_constructor,
                   double font_size, double buff, double sharpness = 2, const std::function<void(VMobject&)>& brace_style = nullptr);
 MobPtr LabeledDot(const std::string& label, double radius = -1, double buff = 0.1, const Vec3& point = ORIGIN,
-                  MobPtr rendered = nullptr);  // rendered: a mobject label (Tex, Text...) instead of the MathTex of `label`
+                  MobPtr rendered = nullptr, int num_components = 9);  // rendered: a mobject label (Tex, Text...) instead of the MathTex of `label`
 MobPtr Label(const std::string& label, double font_size = 48);
 // Manim's label_config / box_config / frame_config (labeled.py): what is not set keeps the default of Label.
 struct RectStyle {
-    std::optional<Color> color;
-    std::optional<double> buff, fill_opacity, stroke_width, stroke_opacity, corner_radius;
+    std::optional<Color> color, fill_color, stroke_color;  // fill_color / stroke_color: instead of `color` for that part
+    std::optional<double> buff, buff_y, fill_opacity, stroke_width, stroke_opacity, corner_radius;  // buff_y: buff=(x, y)
 };
 struct LabelConfig {
     MobPtr rendered;                  // a mobject given as the label (copied); otherwise `text` is typeset with MathTex
     std::string text = "x";
     double font_size = 48;
     std::optional<Color> color;       // label_config color (WHITE)
+    std::optional<Color> fill_color, stroke_color;                     // the other keys of label_config that MathTex takes
+    std::optional<double> fill_opacity, stroke_width, stroke_opacity;
     RectStyle box, frame;
 };
 MobPtr Label(const LabelConfig& c);
@@ -125,8 +151,15 @@ struct AxisNumbers {
     std::string unit;          // TeX unit of every number (ComplexPlane: "i")
     double font_size = 36, line_to_number_buff = 0.25;
     Vec3 label_direction = DOWN;
+    // get_number_mobject(x, direction=...): the number is put in `label_direction`, but the half minus sign is taken off
+    // according to the direction of the line itself
+    bool has_line_direction = false;
+    Vec3 line_direction = DOWN;
     int num_decimal_places = -1;  // -1: from the step, like Manim
     double scale_base = 0, scale_factor = 1;  // the axis' scaling (LogBase / LinearBase): the shown values are function(position)
+    bool group_with_commas = true, show_ellipsis = false, has_color = false;  // decimal_number_config
+    Color color{1, 1, 1, 1};
+    NumberStyle style;
 };
 std::vector<double> tick_range(const AxisNumbers& a);
 MobPtr axis_numbers(const Vec3& start, const Vec3& end, const AxisNumbers& a);
@@ -136,6 +169,9 @@ MobPtr axis_numbers(const Vec3& start, const Vec3& end, const AxisNumbers& a);
 MobPtr Paragraph(const std::vector<std::string>& lines, const std::string& alignment = "", double font_size = 48,
                  const std::string& font = "", const std::string& weight = "NORMAL", const std::string& slant = "NORMAL",
                  double line_spacing = -1, bool disable_ligatures = false);
+// Paragraph(*text, **kwargs): the keywords of Text (t2c, gradient, tab_width, width, height, color ...)
+MobPtr Paragraph(const std::vector<std::string>& lines, const std::string& alignment, double font_size, const std::string& font,
+                 const std::string& weight, const std::string& slant, double line_spacing, const TextOptions& text_options);
 
 // Manim's Code: highlighted source text with line numbers on a background. The colours come from Pygments, run through
 // Python (`python` on PATH, or the program named by the environment variable MANIMCPP_PYTHON) and cached in media/Code;
@@ -151,6 +187,12 @@ struct CodeConfig {
     Color fill_color{0, 0, 0, 1}, stroke_color{1, 1, 1, 1};
     std::string font = "Monospace", weight = "NORMAL", slant = "NORMAL";  // paragraph_config
     double font_size = 24, line_spacing = 0.5;
+    double stroke_opacity = 1;  // background_config
+    // paragraph_config goes whole to Paragraph: Text's other keywords (disable_ligatures is True by default, the colour is
+    // the style's), the alignment, and the style keywords (fill_opacity, stroke_width ...) as a function over each Paragraph
+    TextOptions text = [] { TextOptions o; o.disable_ligatures = true; return o; }();
+    std::string alignment;
+    std::function<void(VMobject&)> paragraph_style;
 };
 MobPtr Code(const CodeConfig& config, bool* approximate = nullptr);
 // One cell from its text. element: "MathTex", "Tex", "Text", "Paragraph", "Integer" or "DecimalNumber".
@@ -162,12 +204,15 @@ struct EntryConfig {
     bool has_color = false;
     Color color{1, 1, 1, 1};
     bool include_sign = false, group_with_commas = true, show_ellipsis = false;
+    std::string variable, expression;  // lambda s: Text(s, font="Arial"), when it says more than this: s, and the call
+    std::string font, weight = "NORMAL", slant = "NORMAL";  // Text / Paragraph entries
 };
 MobPtr make_entry(const std::string& element, const std::string& item, const EntryConfig& config);
 MobPtr make_entry(const std::string& element, const std::string& item, int num_decimal_places = 1);
 struct MatrixConfig {
     double v_buff = 0.8, h_buff = 1.3, bracket_h_buff = 0.25, bracket_v_buff = 0.25;
     std::string left_bracket = "[", right_bracket = "]";
+    std::function<MobPtr(const std::string&)> make_bracket;  // MathTex(tex, **bracket_config)
     bool stretch_brackets = true;
     Vec3 element_alignment_corner = DR;
     bool add_background_rectangles_to_entries = false, include_background_rectangle = false;

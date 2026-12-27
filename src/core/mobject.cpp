@@ -1,8 +1,10 @@
 #include "mobject.h"
+#include "np_exact.h"
 
 #include <cassert>
 #include <algorithm>
 #include <limits>
+#include <map>
 #include <stdexcept>
 #include <unordered_set>
 
@@ -20,7 +22,28 @@ MobPtr VGroup(const std::vector<MobPtr>& mobs) {
     return g;
 }
 
+// A copy in which a mobject that sits at two places of the family (PolarPlane.add_coordinates: the x axis is also in the
+// group of the labels) is one mobject again, as with Python's deepcopy.
+static MobPtr copy_keeping_shared(const VMobject& from, std::map<const VMobject*, MobPtr>& done) {
+    auto m = std::make_shared<VMobject>(from);
+    for (auto& s : m->submobjects) {
+        auto it = done.find(s.get());
+        if (it != done.end()) { s = it->second; continue; }
+        const VMobject* key = s.get();
+        s = copy_keeping_shared(*s, done);
+        done[key] = s;
+    }
+    for (auto& [name, part] : m->hidden_parts) part = part->copy();
+    if (from.target) m->target = from.target->copy();
+    if (from.saved_state) m->saved_state = from.saved_state->copy();
+    return m;
+}
+
 MobPtr VMobject::copy() const {
+    if (attrs.count("shared_parts")) {
+        std::map<const VMobject*, MobPtr> done;
+        return copy_keeping_shared(*this, done);
+    }
     auto m = std::make_shared<VMobject>(*this);
     for (auto& s : m->submobjects) s = s->copy();
     for (auto& [name, part] : m->hidden_parts) part = part->copy();
@@ -60,6 +83,28 @@ void VMobject::become(const VMobject& other) {
     else {
         std::function<void(VMobject&)> all = [&](VMobject& m) { m.z_index = z[0]; for (auto& s : m.submobjects) all(*s); };
         if (z[0] != 0) all(*this); else z_index = z[0];
+    }
+}
+
+// Mobject.become (mobject.py:3321) after its match_ / stretch options: the two structures are aligned (align_data with
+// skip_point_alignment: the shorter submobject list gets faded copies, a shape that meets a group is pushed into its own
+// submobjects; the points only below the top), then every family member takes the points and the colours of its partner
+// (VMobject.interpolate_color with alpha 1). The members stay the same objects, and everything else stays theirs: the
+// class and its data, joint_type, cap_style, z_index, updaters, target, saved_state. `other` is aligned too, as in Manim.
+void VMobject::become_aligned(VMobject& other) {
+    align_data_for_become(other, true);
+    auto a = family();
+    auto b = static_cast<const VMobject&>(other).family();
+    for (size_t k = 0; k < a.size() && k < b.size(); ++k) {
+        VMobject& m = *a[k];
+        const VMobject& o = *b[k];
+        if (&m == &o) continue;
+        m.points = o.points;
+        m.match_style(o);
+        // what belongs to the points or to the colours in this engine (Manim has it in the points, in the pixel array or
+        // in rgbas): the fill rule of the outline, the picture, the cloud, the gradient's corners
+        m.even_odd_fill = o.even_odd_fill; m.image = o.image; m.view_of = o.view_of; m.point_cloud = o.point_cloud;
+        m.color_field = o.color_field; m.gradient_points = o.gradient_points;
     }
 }
 
@@ -125,13 +170,13 @@ void VMobject::add_cubic(const Vec3& a, const Vec3& h1, const Vec3& h2, const Ve
 
 void VMobject::add_line_to(const Vec3& p) {
     Vec3 last = points.empty() ? ORIGIN : points.back();
-    add_cubic(last, lerp(last, p, 1.0 / 3), lerp(last, p, 2.0 / 3), p);
+    add_cubic(last, np_interpolate(last, p, 1.0 / 3), np_interpolate(last, p, 2.0 / 3), p);
 }
 
 void VMobject::set_points_as_corners(const std::vector<Vec3>& c) {
     points.clear();
     for (size_t i = 0; i + 1 < c.size(); ++i)
-        points.insert(points.end(), {c[i], lerp(c[i], c[i + 1], 1.0 / 3), lerp(c[i], c[i + 1], 2.0 / 3), c[i + 1]});
+        points.insert(points.end(), {c[i], np_interpolate(c[i], c[i + 1], 1.0 / 3), np_interpolate(c[i], c[i + 1], 2.0 / 3), c[i + 1]});
 }
 
 bool VMobject::is_closed() const {
@@ -210,15 +255,17 @@ Vec3 VMobject::start_point() const { return points.empty() ? ORIGIN : points.fro
 Vec3 VMobject::end_point() const { return points.empty() ? ORIGIN : points.back(); }
 
 // get_nth_curve_length: sample_points = 10, np.linspace(0, 1, 10): 9 chords per curve (vectorized_mobject.py:1517)
+// get_nth_curve_function_with_length: np.sum of the distances between the curve at np.linspace(0, 1, 10), in numpy's arithmetic
 static double curve_length(const Vec3* p, int samples = 9) {
-    double len = 0;
-    Vec3 prev = p[0];
+    std::vector<double> norms(samples);
+    const double step = 1.0 / samples;
+    Vec3 prev = np_bezier(p, 0);
     for (int i = 1; i <= samples; ++i) {
-        Vec3 q = bezier(p[0], p[1], p[2], p[3], (double)i / samples);
-        len += (q - prev).norm();
+        Vec3 q = np_bezier(p, i == samples ? 1.0 : i * step);
+        norms[i - 1] = (q - prev).norm();
         prev = q;
     }
-    return len;
+    return np_sum(norms.data(), norms.size());
 }
 
 void VMobject::reverse_points() { std::reverse(points.begin(), points.end()); }
@@ -293,6 +340,7 @@ Vec3 VMobject::point_from_proportion(double alpha) const {
     }
     size_t n = num_curves();
     if (n == 0) return get_center();
+    if (alpha >= 1) return points[n * 4 - 1];  // (alpha == 1: self.points[-1])
     std::vector<double> lens(n);
     double total = 0;
     for (size_t i = 0; i < n; ++i) total += lens[i] = curve_length(&points[i * 4]);
@@ -301,7 +349,7 @@ Vec3 VMobject::point_from_proportion(double alpha) const {
         if (acc + lens[i] >= target || i + 1 == n) {
             double t = lens[i] > 0 ? (target - acc) / lens[i] : 0;
             const Vec3* p = &points[i * 4];
-            return bezier(p[0], p[1], p[2], p[3], clamp01(t));
+            return np_bezier(p, clamp01(t));
         }
         acc += lens[i];
     }
@@ -323,7 +371,7 @@ bool VMobject::bounding_box(Vec3& lo, Vec3& hi, bool anchors_only) const {
     bool any = false;
     for (auto* m : family())
         for (size_t i = 0; i < m->points.size(); ++i) {
-            if (anchors_only && m->points.size() >= 4 && (i % 4 == 1 || i % 4 == 2)) continue;
+            if (anchors_only && m->points.size() >= 4 && (i % 4 == 1 || i % 4 == 2) && !m->image && !m->point_cloud) continue;
             const Vec3& p = m->points[i];
             any = true;
             lo = {std::min(lo.x, p.x), std::min(lo.y, p.y), std::min(lo.z, p.z)};
@@ -335,7 +383,7 @@ bool VMobject::bounding_box(Vec3& lo, Vec3& hi, bool anchors_only) const {
 
 Vec3 VMobject::get_critical_point(const Vec3& d) const {
     Vec3 lo, hi;
-    bounding_box(lo, hi, true);
+    bounding_box(lo, hi, is_vmobject());  // VMobject: the anchors; Group / Mobject: get_all_points()
     auto pick = [](double dir, double a, double b) { return dir < 0 ? a : dir > 0 ? b : (a + b) / 2; };
     return {pick(d.x, lo.x, hi.x), pick(d.y, lo.y, hi.y), pick(d.z, lo.z, hi.z)};
 }
@@ -362,12 +410,11 @@ VMobject& VMobject::scale(double f, const Vec3& c) {
 }
 VMobject& VMobject::stretch(double f, int dim) {
     Vec3 c = get_center();
-    apply_points([&](const Vec3& p) {
-        Vec3 q = p;
+    apply_points([&](const Vec3& p) {  // points -= about_point; points[:, dim] *= factor; points += about_point (every coordinate)
+        Vec3 q = p - c;
         double* comp = dim == 0 ? &q.x : dim == 1 ? &q.y : &q.z;
-        double cc = dim == 0 ? c.x : dim == 1 ? c.y : c.z;
-        *comp = cc + (*comp - cc) * f;
-        return q;
+        *comp *= f;
+        return q + c;
     });
     return *this;
 }
@@ -378,9 +425,37 @@ VMobject& VMobject::stretch_to_fit(double size, int dim) {
     if (cur > 1e-12) stretch(size / cur, dim);
     return *this;
 }
+// rotation_matrix (space_ops.py): scipy's Rotation.from_rotvec(angle * normalize(axis)).as_matrix(), a quaternion that is not
+// normalised again (a quarter turn has 0 and 1.0000000000000002). To the last bit: the camera cuts the coordinates of a point
+// cloud and the corners of an image to whole pixels.
+static void scipy_rotation_matrix(double a, const Vec3& axis, double R[3][3]) {
+    const double an = axis.norm();
+    const Vec3 rv = an > 0 ? Vec3{a * (axis.x / an), a * (axis.y / an), a * (axis.z / an)} : Vec3{0, 0, 0};
+    const double ang = std::sqrt(rv.x * rv.x + rv.y * rv.y + rv.z * rv.z), a2 = ang * ang;
+    const double qs = ang <= 1e-3 ? 0.5 - a2 / 48 + a2 * a2 / 3840 : std::sin(ang / 2) / ang;
+    const double x = qs * rv.x, y = qs * rv.y, z = qs * rv.z, w = std::cos(ang / 2);
+    const double x2 = x * x, y2 = y * y, z2 = z * z, w2 = w * w, xy = x * y, zw = z * w, xz = x * z, yw = y * w, yz = y * z, xw = x * w;
+    const double M[3][3] = {{x2 - y2 - z2 + w2, 2 * (xy - zw), 2 * (xz + yw)}, {2 * (xy + zw), -x2 + y2 - z2 + w2, 2 * (yz - xw)},
+                            {2 * (xz - yw), 2 * (yz + xw), -x2 - y2 + z2 + w2}};
+    for (int i = 0; i < 3; ++i) for (int j = 0; j < 3; ++j) R[i][j] = M[i][j];
+}
+// np.dot(points, matrix.T) for one point: the library fuses the products
+static inline Vec3 numpy_dot_row(const Vec3& d, const double R[3][3]) {
+    double o[3];
+    for (int i = 0; i < 3; ++i) o[i] = std::fma(d.z, R[i][2], std::fma(d.y, R[i][1], d.x * R[i][0]));
+    return Vec3{o[0], o[1], o[2]};
+}
 VMobject& VMobject::rotate(double a, const Vec3& axis) { return rotate(a, axis, get_center()); }
 VMobject& VMobject::rotate(double a, const Vec3& axis, const Vec3& c) {
-    apply_points([&](const Vec3& p) { return c + rotate_vec(p - c, a, axis); });
+    // VMobject.rotate (vectorized_mobject.py:1233): rotate_sheen_direction(angle, axis) first, so a gradient turns with the shape
+    for (auto* m : family()) m->sheen_direction = rotate_vec(m->sheen_direction, a, axis);
+    // np.dot(points - about_point, rotation_matrix(angle, axis).T) + about_point, with scipy's matrix and the rounding of BLAS
+    const Mat3 r = np_rotation_matrix(a, axis);
+    for (auto* m : family()) {
+        const bool single = m->points.size() == 1;
+        for (auto& p : m->points) p = (single ? np_matvec(r, p - c) : np_rowdot(r, p - c)) + c;
+        for (auto& p : m->gradient_points) p = np_rowdot(r, p - c) + c;
+    }
     return *this;
 }
 VMobject& VMobject::flip(const Vec3& axis) { return rotate(PI, axis); }
@@ -397,22 +472,24 @@ VMobject& VMobject::to_edge(const Vec3& dir, double buff) {
     Vec3 target{sgn(dir.x) * fx, sgn(dir.y) * fy, 0};
     Vec3 pt = get_critical_point(dir);
     Vec3 s = target - pt - dir * buff;
-    s = {s.x * std::abs(sgn(dir.x)), s.y * std::abs(sgn(dir.y)), 0};
+    s = {s.x * std::abs(sgn(dir.x)), s.y * std::abs(sgn(dir.y)), s.z * std::abs(sgn(dir.z))};  // (the target's z is 0)
     return shift(s);
 }
 
 // ------------------------------------------------------------------ style
 // ImageMobject.set_color (image_mobject.py:220): pixel_array[:, :, :3] = color_to_int_rgb(color), the alpha stays
-void VMobject::tint_image(const Color& c) {
+void VMobject::tint_image(const Color& c, double alpha) {
     if (!image) return;
     auto out = std::make_shared<ImageData>(*image);
     const double rgb[3] = {c.b, c.g, c.r};  // premultiplied BGRA
+    if (alpha >= 0) for (size_t i = 0; i + 3 < out->pixels.size(); i += 4) out->pixels[i + 3] = (unsigned char)(int)(255 * std::min(alpha, 1.0));  // int(255 * alpha)
     for (size_t i = 0; i + 3 < out->pixels.size(); i += 4)
         for (int k = 0; k < 3; ++k) out->pixels[i + k] = (unsigned char)std::lround(std::floor(rgb[k] * 255.0) * out->pixels[i + 3] / 255.0);
     image = out;
 }
 VMobject& VMobject::set_color(const Color& c) {
     for (auto* m : family()) m->tint_image(c);
+    for (auto* m : family()) if (m->point_cloud) { m->point_colors.clear(); m->stroke_opacity = 1; }  // PMobject.set_color: every row of rgbas, alpha 1
     for (auto* m : family()) { m->fill_color = c; m->stroke_color = c; m->fill_gradient.clear(); m->stroke_gradient.clear(); m->stroke_opacities.clear(); }  // one colour replaces every row
     return *this;
 }
@@ -437,7 +514,9 @@ static bool plain_mobject(const VMobject& m) { return m.point_cloud || m.type_na
 VMobject& VMobject::set_opacity(double o) {
     std::function<void(VMobject&)> go = [&](VMobject& m) {
         if (plain_mobject(m)) return;
+        if (m.image) { m.fill_opacity = m.stroke_opacity = o; return; }  // ImageMobject.set_opacity: its own pixels, not its submobjects
         m.fill_opacity = o; m.stroke_opacity = o; m.background_stroke_opacity = o;
+        m.fill_opacities.clear(); m.stroke_opacities.clear();  // (set_fill(opacity=o): every row)
         for (auto& s : m.submobjects) go(*s);
     };
     go(*this);
@@ -446,19 +525,137 @@ VMobject& VMobject::set_opacity(double o) {
 VMobject& VMobject::fade(double d) {
     for (auto* m : family()) {
         if (m->point_cloud) continue;
+        if (m->image) { m->fill_opacity = m->stroke_opacity = 1 - d; continue; }  // ImageMobject.fade is set_opacity(1 - darkness), whatever it was
         m->fill_opacity *= (1 - d);
         m->stroke_opacity *= (1 - d);
         m->background_stroke_opacity *= (1 - d);
+        m->fill_opacities.clear(); m->stroke_opacities.clear();  // (set_fill(opacity=factor * get_fill_opacity()): every row gets the first one's)
     }
     return *this;
 }
-void VMobject::match_style(const VMobject& o) {
+// generate_rgbas_array: colours and opacities paired by make_even; one row and a sheen factor make a second, lighter row
+static std::vector<Color> rgba_rows(const Color& base, const std::vector<Color>& list, double opacity, const std::vector<double>& ops, double sheen) {
+    std::vector<Color> colors = list.size() >= 2 ? list : std::vector<Color>{base};
+    size_t nc = colors.size(), no = ops.size() >= 2 ? ops.size() : 1, n = std::max(nc, no);
+    std::vector<Color> rows(n);
+    for (size_t i = 0; i < n; ++i) { rows[i] = colors[i * nc / n]; rows[i].a = no > 1 ? ops[i * no / n] : opacity; }
+    if (sheen != 0 && n == 1) {
+        Color c = rows[0];
+        rows.push_back(Color{std::clamp(c.r + sheen, 0.0, 1.0), std::clamp(c.g + sheen, 0.0, 1.0), std::clamp(c.b + sheen, 0.0, 1.0), c.a});
+    }
+    return rows;
+}
+static void rows_to_fields(const std::vector<Color>& rows, double sheen, bool keep, Color& color, double& opacity, std::vector<Color>& list, std::vector<double>* ops) {
+    if (rows.empty()) return;
+    bool one_color = true, one_opacity = true;
+    for (auto& r : rows) {
+        if (r.r != rows[0].r || r.g != rows[0].g || r.b != rows[0].b) one_color = false;
+        if (r.a != rows[0].a) one_opacity = false;
+    }
+    color = Color{rows[0].r, rows[0].g, rows[0].b, 1};
+    opacity = rows[0].a;
+    list.clear();
+    // two rows that are a colour and its sheen are kept as that; equal rows are one colour (keep: not after an interpolation),
+    // except with a sheen factor, where one colour would mean a lighter second row
+    auto lit = [&](double v) { return std::clamp(v + sheen, 0.0, 1.0); };
+    bool derived = sheen != 0 && rows.size() == 2 && one_opacity && rows[1].r == lit(rows[0].r) && rows[1].g == lit(rows[0].g) && rows[1].b == lit(rows[0].b);
+    if (rows.size() >= 2 && !derived && (!one_color || sheen != 0 || keep)) for (auto& r : rows) list.push_back(Color{r.r, r.g, r.b, 1});
+    if (ops) { ops->clear(); if (!one_opacity) for (auto& r : rows) ops->push_back(r.a); }
+}
+std::vector<Color> VMobject::fill_rgbas() const { return rgba_rows(fill_color, fill_gradient, fill_opacity, fill_opacities, sheen_factor); }
+std::vector<Color> VMobject::stroke_rgbas(bool background) const {
+    static const std::vector<double> none;
+    if (background) return rgba_rows(background_stroke_color, background_stroke_gradient, background_stroke_opacity, none, 0);
+    return rgba_rows(stroke_color, stroke_gradient, stroke_opacity, stroke_opacities, sheen_factor);
+}
+void VMobject::set_fill_rgbas(const std::vector<Color>& rows, bool keep) { rows_to_fields(rows, sheen_factor, keep, fill_color, fill_opacity, fill_gradient, &fill_opacities); }
+void VMobject::set_stroke_rgbas(const std::vector<Color>& rows, bool background, bool keep) {
+    if (background) rows_to_fields(rows, 0, keep, background_stroke_color, background_stroke_opacity, background_stroke_gradient, nullptr);
+    else rows_to_fields(rows, sheen_factor, keep, stroke_color, stroke_opacity, stroke_gradient, &stroke_opacities);
+}
+// VMobject.update_rgbas_array (vectorized_mobject.py:256): the new rows (generate_rgbas_array: colours and opacities paired by
+// make_even, one colour and a sheen factor are two rows) and the rows that are there are made equally long, the shorter ones by
+// stretch_array_to_length (3 rows, then [WHITE, BLACK]: WHITE, WHITE, BLACK); then the colours and / or the opacities are taken over
+static std::vector<Color> update_rgbas(std::vector<Color> curr, const std::vector<Color>& cols, const std::vector<double>& ops, double sheen) {
+    size_t nc = std::max<size_t>(cols.size(), 1), no = std::max<size_t>(ops.size(), 1), n = std::max(nc, no);
+    std::vector<Color> rgbas(n);
+    for (size_t i = 0; i < n; ++i) {
+        rgbas[i] = cols.empty() ? Color{0, 0, 0, 1} : cols[i * nc / n];
+        rgbas[i].a = ops.empty() ? 0 : ops[i * no / n];
+    }
+    if (sheen != 0 && n == 1) {
+        Color c = rgbas[0];
+        rgbas.push_back(Color{std::clamp(c.r + sheen, 0.0, 1.0), std::clamp(c.g + sheen, 0.0, 1.0), std::clamp(c.b + sheen, 0.0, 1.0), c.a});
+    }
+    auto stretch = [](std::vector<Color>& r, size_t len) {
+        if (r.empty() || r.size() >= len) return;
+        std::vector<Color> out(len);
+        for (size_t i = 0; i < len; ++i) out[i] = r[std::min((size_t)((double)i / (double)len * (double)r.size()), r.size() - 1)];
+        r = std::move(out);
+    };
+    stretch(curr, rgbas.size()); stretch(rgbas, curr.size());
+    for (size_t i = 0; i < curr.size(); ++i) {
+        if (!cols.empty()) { curr[i].r = rgbas[i].r; curr[i].g = rgbas[i].g; curr[i].b = rgbas[i].b; }
+        if (!ops.empty()) curr[i].a = rgbas[i].a;
+    }
+    return curr;
+}
+// VMobject.set_sheen (vectorized_mobject.py:717): the submobjects first; the factor; then, when it is not 0, "reset color to put
+// sheen_factor into effect": set_stroke(get_stroke_color(), family) and set_fill(get_fill_color(), family), which gives the family
+// the first colour of this mobject (a VGroup with a sheen is all in the group's colour). With 0 the rows stay as they are.
+VMobject& VMobject::set_sheen(double factor, const Vec3* direction, bool with_family) {
+    if (with_family) for (auto& s : submobjects) s->set_sheen(factor, direction, with_family);
+    std::vector<Color> fill = fill_rgbas(), line = stroke_rgbas();
+    sheen_factor = factor;
+    set_fill_rgbas(fill); set_stroke_rgbas(line);
+    if (direction) sheen_direction = *direction;
+    if (factor == 0) return *this;
+    auto none = [](const Color& c) { return c.r == 0 && c.g == 0 && c.b == 0 && c.a == 0; };  // (get_stroke_colors: None for a row of zeros)
+    for (auto* x : with_family ? family() : std::vector<VMobject*>{this}) {
+        if (!none(line[0])) x->update_stroke_rgbas({Color{line[0].r, line[0].g, line[0].b, 1}}, {});
+        if (!none(fill[0])) x->update_fill_rgbas({Color{fill[0].r, fill[0].g, fill[0].b, 1}}, {});
+    }
+    return *this;
+}
+void VMobject::update_fill_rgbas(const std::vector<Color>& colors, const std::vector<double>& opacities) {
+    if (!colors.empty() || !opacities.empty()) set_fill_rgbas(update_rgbas(fill_rgbas(), colors, opacities, sheen_factor));
+}
+void VMobject::update_stroke_rgbas(const std::vector<Color>& colors, const std::vector<double>& opacities, bool background) {
+    if (!colors.empty() || !opacities.empty()) set_stroke_rgbas(update_rgbas(stroke_rgbas(background), colors, opacities, sheen_factor), background);
+}
+// The style of another mobject as it is (what a copy has): colours, opacities, widths, sheen
+void VMobject::copy_style(const VMobject& o) {
     fill_color = o.fill_color; stroke_color = o.stroke_color; fill_gradient = o.fill_gradient; stroke_gradient = o.stroke_gradient; stroke_opacities = o.stroke_opacities; point_colors = o.point_colors;
+    background_stroke_gradient = o.background_stroke_gradient; fill_opacities = o.fill_opacities;
     fill_opacity = o.fill_opacity; stroke_opacity = o.stroke_opacity; stroke_width = o.stroke_width;
     background_stroke_color = o.background_stroke_color;
     background_stroke_width = o.background_stroke_width;
     background_stroke_opacity = o.background_stroke_opacity;
     sheen_factor = o.sheen_factor; sheen_direction = o.sheen_direction;
+}
+// VMobject.match_style(family=False): set_style(**get_style()). The colour rows go through update_rgbas_array (rows that are
+// longer stay as long), the stroke opacity is the one of the first row, and the sheen is only set when the other has one
+// ("if sheen_factor:"), so without one the own factor and direction stay.
+void VMobject::match_style(const VMobject& o) {
+    auto split = [](const std::vector<Color>& rows, std::vector<Color>& cols, std::vector<double>& ops) {
+        for (auto& r : rows) { cols.push_back(Color{r.r, r.g, r.b, 1}); ops.push_back(r.a); }
+    };
+    std::vector<Color> fc, sc, bc;
+    std::vector<double> fo, so, bo;
+    split(o.fill_rgbas(), fc, fo); split(o.stroke_rgbas(), sc, so); split(o.stroke_rgbas(true), bc, bo);
+    if (type_name == "BackgroundRectangle") {  // BackgroundRectangle.set_style(fill_opacity, **kwargs): black, no stroke, only the opacity is taken
+        update_fill_rgbas({Color{0, 0, 0, 1}}, fo);
+        update_stroke_rgbas({Color{0, 0, 0, 1}}, {});
+        stroke_width = 0;
+        return;
+    }
+    update_fill_rgbas(fc, fo);
+    update_stroke_rgbas(sc, {so[0]});
+    update_stroke_rgbas(bc, {bo[0]}, true);
+    point_colors = o.point_colors;
+    stroke_width = o.stroke_width;
+    background_stroke_width = o.background_stroke_width;
+    if (o.sheen_factor != 0) set_sheen(o.sheen_factor, &o.sheen_direction, false);
 }
 // VMobject.match_style(family=True): the own style, then the submobject lists are paired with make_even (the shorter list
 // repeats its earlier members) and matched recursively; a source without submobjects styles every target member alike.
@@ -584,6 +781,9 @@ static void smooth_handles(const std::vector<Vec3>& a, std::vector<Vec3>& h1, st
 }
 
 void VMobject::apply_function(const std::function<Vec3(const Vec3&)>& f, double k) {
+    // Mobject.apply_function (a Group): every point of the family directly; the handle scaling is VMobject's (mobject.py:1587)
+    if (!is_vmobject()) { for (auto* m : family()) for (auto& q : m->points) q = f(q); return; }
+    if (auto it = attrs.find("pre_function_handle_to_anchor_scale_factor"); it != attrs.end() && it->second != 0) k = it->second;
     for (auto* m : family()) {
         auto& pts = m->points;
         size_t i = 0;
@@ -594,8 +794,9 @@ void VMobject::apply_function(const std::function<Vec3(const Vec3&)>& f, double 
         }
         for (; i < pts.size(); ++i) pts[i] = f(pts[i]);
     }
-    // NumberPlane, ComplexPlane and PolarPlane have make_smooth_after_applying_functions=True (coordinate_systems.py:2779, 3049)
-    if (type_name == "NumberPlane" || type_name == "ComplexPlane" || type_name == "PolarPlane" || attrs.count("make_smooth_after_applying_functions"))
+    // NumberPlane, ComplexPlane and PolarPlane set make_smooth_after_applying_functions BEFORE super().__init__(), and
+    // VMobject.__init__ puts it back to False (vectorized_mobject.py:151): no plane is ever smoothed here.
+    if (attrs.count("make_smooth_after_applying_functions"))
         make_smooth();
 }
 
@@ -635,6 +836,19 @@ void VMobject::insert_n_curves(int n) {
 
 void VMobject::align_points(VMobject& other) {
     if (points.size() == other.points.size()) return;
+    if (point_cloud && other.point_cloud && !points.empty() && !other.points.empty()) {  // PMobject.align_points_with_larger: stretch_array_to_length
+        VMobject& small = points.size() < other.points.size() ? *this : other;
+        const size_t n = std::max(points.size(), other.points.size()), had = small.points.size();
+        std::vector<Vec3> pts(n);
+        std::vector<Color> cols(small.point_colors.size() == had ? n : 0);
+        for (size_t i = 0; i < n; ++i) {
+            const size_t j = std::min((size_t)((double)i / (double)n * (double)had), had - 1);
+            pts[i] = small.points[j];
+            if (!cols.empty()) cols[i] = small.point_colors[j];
+        }
+        small.points = std::move(pts); small.point_colors = std::move(cols);
+        return;
+    }
     for (VMobject* m : {this, &other}) {
         if (!m->has_points()) { Vec3 c = m->get_center(); m->points = {c, c, c, c}; }
         // a single point (VectorizedPoint) becomes a null curve, as Manim's add_line_to(last_point) does
@@ -686,8 +900,8 @@ void VMobject::push_self_into_submobjects() {
 }
 
 void VMobject::null_point_align(VMobject& other) {
-    if (!has_points() && other.has_points() && !submobjects.empty()) other.push_self_into_submobjects();
-    else if (!other.has_points() && has_points() && !other.submobjects.empty()) push_self_into_submobjects();
+    if (!has_points() && other.has_points()) other.push_self_into_submobjects();  // (also when the one without points is an empty VGroup())
+    else if (!other.has_points() && has_points()) push_self_into_submobjects();
 }
 
 void VMobject::add_n_more_submobjects(int n) {
@@ -726,32 +940,45 @@ void VMobject::align_data(VMobject& other) {
     for (size_t i = 0; i < submobjects.size(); ++i) submobjects[i]->align_data(*other.submobjects[i]);
 }
 
+// Mobject.align_data as become() uses it: null_point_align without a condition on the submobjects (mobject.py:3195),
+// and skip_point_alignment holds for the top only (the recursion is m1.align_data(m2)).
+void VMobject::align_data_for_become(VMobject& other, bool skip_point_alignment) {
+    if (!has_points() && other.has_points()) other.push_self_into_submobjects();
+    else if (!other.has_points() && has_points()) push_self_into_submobjects();
+    int n1 = (int)submobjects.size(), n2 = (int)other.submobjects.size();
+    add_n_more_submobjects(std::max(0, n2 - n1));
+    other.add_n_more_submobjects(std::max(0, n1 - n2));
+    if (!skip_point_alignment) align_points(other);
+    for (size_t i = 0; i < submobjects.size() && i < other.submobjects.size(); ++i)
+        submobjects[i]->align_data_for_become(*other.submobjects[i], false);
+}
+
 void VMobject::interpolate_style(const VMobject& a, const VMobject& b, double t) {
-    // a colour list is interpolated stop by stop (the shorter one is stretched, a single colour is a list of itself)
-    auto blend = [t](std::vector<Color>& dst, const std::vector<Color>& ga, const std::vector<Color>& gb, const Color& ca, const Color& cb) {
-        if (ga.size() < 2 && gb.size() < 2) { dst.clear(); return; }
-        auto at = [](const std::vector<Color>& g, const Color& solid, size_t n, size_t i) {
-            if (g.size() < 2) return solid;
-            double x = n > 1 ? (double)i / (n - 1) * (g.size() - 1) : 0;
-            size_t k = std::min((size_t)x, g.size() - 2);
-            return Color::interp(g[k], g[k + 1], x - k);
+    // VMobject.interpolate_color (vectorized_mobject.py:1965): the rgba rows of fill, stroke and background stroke are interpolated
+    // row by row, after align_rgbas made both as long as the longer one (stretch_array_to_length: row i of n is row int(i / n * m),
+    // so [RED, BLUE] on three rows is RED, RED, BLUE), and so are the sheen factor and direction
+    auto blend = [t](std::vector<Color> ra, std::vector<Color> rb) {
+        auto stretch = [](std::vector<Color>& r, size_t n) {
+            if (r.size() >= n) return;
+            std::vector<Color> out(n);
+            for (size_t i = 0; i < n; ++i) out[i] = r[std::min((size_t)((double)i / (double)n * (double)r.size()), r.size() - 1)];
+            r = std::move(out);
         };
-        size_t n = std::max(ga.size(), gb.size());
-        std::vector<Color> out(n);
-        for (size_t i = 0; i < n; ++i) out[i] = Color::interp(at(ga, ca, n, i), at(gb, cb, n, i), t);
-        dst = std::move(out);
+        stretch(ra, rb.size()); stretch(rb, ra.size());
+        for (size_t i = 0; i < ra.size(); ++i) ra[i] = Color::interp(ra[i], rb[i], t);
+        return ra;
     };
-    blend(fill_gradient, a.fill_gradient, b.fill_gradient, a.fill_color, b.fill_color);
-    blend(stroke_gradient, a.stroke_gradient, b.stroke_gradient, a.stroke_color, b.stroke_color);
-    fill_color = Color::interp(a.fill_color, b.fill_color, t);
-    stroke_color = Color::interp(a.stroke_color, b.stroke_color, t);
-    background_stroke_color = Color::interp(a.background_stroke_color, b.background_stroke_color, t);
-    fill_opacity = lerp(a.fill_opacity, b.fill_opacity, t);
-    stroke_opacity = lerp(a.stroke_opacity, b.stroke_opacity, t);
+    auto fill = blend(a.fill_rgbas(), b.fill_rgbas()), stroke = blend(a.stroke_rgbas(), b.stroke_rgbas());
+    auto back = blend(a.stroke_rgbas(true), b.stroke_rgbas(true));
+    sheen_factor = lerp(a.sheen_factor, b.sheen_factor, t);
+    sheen_direction = lerp(a.sheen_direction, b.sheen_direction, t);
+    set_fill_rgbas(fill, true); set_stroke_rgbas(stroke, false, true); set_stroke_rgbas(back, true, true);
     stroke_width = lerp(a.stroke_width, b.stroke_width, t);
     background_stroke_width = lerp(a.background_stroke_width, b.background_stroke_width, t);
-    background_stroke_opacity = lerp(a.background_stroke_opacity, b.background_stroke_opacity, t);
 }
+
+static thread_local size_t t_path_point = 0;
+size_t path_point_index() { return t_path_point; }
 
 void VMobject::interpolate(const VMobject& a, const VMobject& b, double t,
                            const std::function<Vec3(const Vec3&, const Vec3&, double)>& path) {
@@ -759,8 +986,20 @@ void VMobject::interpolate(const VMobject& a, const VMobject& b, double t,
         gradient_points = {lerp(a.gradient_points[0], b.gradient_points[0], t), lerp(a.gradient_points[1], b.gradient_points[1], t)};
     size_t n = std::min(a.points.size(), b.points.size());
     points.resize(n);
-    for (size_t i = 0; i < n; ++i) points[i] = path ? path(a.points[i], b.points[i], t) : lerp(a.points[i], b.points[i], t);
+    for (size_t i = 0; i < n; ++i) {
+        t_path_point = i;
+        points[i] = path ? path(a.points[i], b.points[i], t) : a.points[i] * (1 - t) + b.points[i] * t;  // interpolate(): (1 - alpha) * start + alpha * end, the end itself at 1
+    }
     interpolate_style(a, b, t);
+    if (a.point_cloud && b.point_cloud) {  // PMobject.interpolate_color: the rgbas, point by point
+        const bool ca = a.point_colors.size() == a.points.size(), cb = b.point_colors.size() == b.points.size();
+        point_colors.clear();
+        if (n > 0 && (ca || cb)) {
+            auto of = [](const VMobject& m, bool own, size_t i) { Color c = own ? m.point_colors[i] : m.stroke_color; c.a = (own ? c.a : 1) * m.stroke_opacity; return c; };
+            for (size_t i = 0; i < n; ++i) point_colors.push_back(Color::interp(of(a, ca, i), of(b, cb, i), t));
+            stroke_opacity = 1;
+        }
+    }
     // ImageMobject.interpolate_color (image_mobject.py:263): the pixel arrays are blended as straight RGBA, truncated to 8 bits
     if (a.image && b.image && a.image->width == b.image->width && a.image->height == b.image->height) {
         if (t <= 0) image = a.image;
@@ -793,7 +1032,13 @@ std::function<Vec3(const Vec3&, const Vec3&, double)> path_along_arc(double arc,
         Vec3 v = e - s;
         Vec3 c = s + v * 0.5;
         if (std::abs(arc - PI) > 1e-9) c += unit.cross(v * 0.5) / std::tan(arc / 2);
-        return c + rotate_vec(s - c, t * arc, unit);
+        // rotation_matrix_transpose (space_ops.py): rotation_about_z for an axis along z, else scipy's matrix
+        double R[3][3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
+        if (unit.x == 0 && unit.y == 0) {
+            const double ang = t * arc * (unit.z > 0 ? 1.0 : unit.z < 0 ? -1.0 : 0.0), co = std::cos(ang), si = std::sin(ang);
+            R[0][0] = co; R[0][1] = -si; R[1][0] = si; R[1][1] = co;
+        } else scipy_rotation_matrix(t * arc, unit, R);
+        return c + numpy_dot_row(s - c, R);
     };
 }
 
@@ -806,8 +1051,11 @@ std::function<Vec3(const Vec3&, const Vec3&, double)> spiral_path(double angle, 
 std::function<Vec3(const Vec3&, const Vec3&, double)> path_along_circles(double arc, const Vec3& center, const Vec3& axis) {
     Vec3 unit = axis.norm() > 0 ? axis.normalized() : OUT;  // normalize(axis, fall_back=OUT)
     return [arc, center, unit](const Vec3& s, const Vec3& e, double t) {
-        Vec3 detransformed = center + rotate_vec(e - center, -arc, unit);
-        return center + rotate_vec(lerp(s, detransformed, t) - center, t * arc, unit);
+        double back[3][3], R[3][3];  // (rotation_matrix both times, and interpolate(): as Manim to the last bit)
+        scipy_rotation_matrix(-arc, unit, back);
+        scipy_rotation_matrix(t * arc, unit, R);
+        Vec3 detransformed = center + numpy_dot_row(e - center, back);
+        return center + numpy_dot_row(s * (1 - t) + detransformed * t - center, R);
     };
 }
 

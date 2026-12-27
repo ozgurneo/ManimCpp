@@ -13,10 +13,13 @@ namespace mc {
 
 struct Scene {
     std::vector<MobPtr> mobjects;
+    std::vector<MobPtr> foreground;  // Scene.foreground_mobjects: Scene.add puts them behind everything it adds
     Camera3D camera;  // ThreeDScene: copy it into CameraConfig::view before rendering
     bool contains(const MobPtr& m) const;
     bool in_family(const VMobject* m) const;  // in the scene, directly or inside a group
-    void add(const MobPtr& m);
+    void add(const MobPtr& m) { if (m) add(std::vector<MobPtr>{m}); }
+    void add(const std::vector<MobPtr>& ms);     // Scene.add(*mobjects): all of them at once (a mobject given twice is there twice)
+    void remove(const std::vector<MobPtr>& ms);
     void restructure(const std::set<const VMobject*>& to_remove);  // Scene.restructure_mobjects
     void remove(const MobPtr& m);
     void replace(const MobPtr& old_m, const MobPtr& new_m);
@@ -32,9 +35,12 @@ public:
     bool introducer = false;
     bool reverse_order = false;    // stagger from the last submobject to the first (Unwrite's reverse=True)
     bool reverse_rate = false;     // Manim's reverse_rate_function
-    bool restore_on_remove = true; // like FadeOut: reset the mobject after removing it
-    bool restore_by_family = false; // ... member by member (points and style), keeping the submobjects: FadeOut of Group(a, b)
+    // Manim's Animation.clean_up_from_scene only removes the mobject; FadeOut (interpolate(0)) and ShowPassingFlash also
+    // write the state of the start back, member by member (the members stay the same objects).
+    bool restore_on_remove = false;
+    bool restore_by_family = false; // (not read any more: the state is always written member by member)
     bool suspend_mobject_updating = true;  // Manim: the updaters of the mobject stop while the animation plays
+    bool changes_speed = false;    // a ChangeSpeed: its finish() gives the updaters of ChangeSpeed.add_updater their own dt back
     bool stepped = false;          // evaluated frame by frame on the live mobject (UpdateFromFunc then runs once per call)
     bool own_timing = false;       // run_time / rate_func / lag_ratio were already applied where the class wants them
 
@@ -67,6 +73,7 @@ using AnimPtr = std::shared_ptr<Animation>;
 // while a ChangeSpeed animation with affects_speed_updaters plays. Per thread, reset at the start of every evaluation.
 struct SpeedState { double dt = 0; bool changing = false; };
 SpeedState& speed_state();
+inline void end_animation(Animation& a) { if (a.changes_speed) speed_state().changing = false; a.finish(); }  // ChangeSpeed.finish
 
 // ---- creation ----
 class Create : public Animation {
@@ -111,6 +118,7 @@ public:
     double spiral_angle = 0;      // non-zero: Manim's spiral_path(angle) instead of path_arc
     MobFactory make_start;        // optional: state the mobject jumps to at begin()
     MobFactory make_target;       // optional: computes the target from the mobject
+    MobPtr prepared_target;       // .animate: the target as it is when the play is written (prepare_animate_targets)
     // Manim's path_func parameter (wins over path_arc_centers and path_arc); nullptr = a straight path
     bool has_path_func = false;
     std::function<Vec3(const Vec3&, const Vec3&, double)> path_func;
@@ -122,10 +130,11 @@ public:
 
     Transform(MobPtr m, MobPtr target_mob);
     void begin() override;
+    void update_mobjects(double dt) override;
     void finish() override;
     void clean_up_from_scene(Scene& s) override;
 protected:
-    MobPtr target_copy;
+    MobPtr target_copy, target_made;  // target_made: the target when it is not an object of the scene, kept for its updaters
     std::function<Vec3(const Vec3&, const Vec3&, double)> path;
     void interpolate_submobject(VMobject& sub, const VMobject& start, const std::vector<const VMobject*>& ex, double a) override;
 };
@@ -141,7 +150,7 @@ AnimPtr GrowFromPoint(MobPtr m, const Vec3& point, const Color* point_color = nu
 AnimPtr GrowFromEdge(MobPtr m, const Vec3& edge, const Color* point_color = nullptr);
 AnimPtr ShrinkToCenter(MobPtr m);
 AnimPtr SpinInFromNothing(MobPtr m, double angle = PI / 2, const Color* point_color = nullptr);
-AnimPtr Indicate(MobPtr m, double scale_factor = 1.2, const Color& color = Color::from_hex("#FFFF00"));
+AnimPtr Indicate(MobPtr m, double scale_factor = 1.2, const Color& color = Color::from_hex("#FFFF00"), bool recolor = true);
 AnimPtr FadeToColor(MobPtr m, const Color& color);
 AnimPtr ScaleInPlace(MobPtr m, double scale_factor);
 // `.animate` style: target = copy of the mobject with `method` applied.
@@ -173,6 +182,7 @@ public:
     bool honour_about_edge = false;
     Rotate(MobPtr m, double angle, const Vec3& axis = OUT);
     void begin() override;
+    void interpolate(double alpha) override;
 protected:
     void interpolate_submobject(VMobject& sub, const VMobject& start, const std::vector<const VMobject*>&, double a) override;
 };
@@ -188,6 +198,7 @@ class Wiggle : public Animation {
 public:
     double scale_value = 1.1, rotation_angle = 0.01 * TAU;
     int n_wiggles = 6;
+    double fps = 30;  // a frame depends on the frames before it (see interpolate)
     bool has_scale_about = false, has_rotate_about = false;
     Vec3 scale_about_point, rotate_about_point;  // default: the mobject's centre
     explicit Wiggle(MobPtr m);
@@ -203,8 +214,9 @@ public:
     double max_end = 1;
     bool add_group = false;  // Scene.play adds Group(*mobjects of the non-introducer children) as one mobject
     AnimationGroup(std::vector<AnimPtr> a, double lag_ratio = 0);
+    MobPtr own_group;        // AnimationGroup(..., group=g): the mobject of the animation instead of that Group
     void retime();  // starts / max_end / run_time again, after a child's run_time was changed
-    void update_mobjects(double dt) override { for (auto& a : anims) a->update_mobjects(dt); }
+    void update_mobjects(double dt) override;
     void begin() override;
     void interpolate(double alpha) override;
     void finish() override;
@@ -212,6 +224,13 @@ public:
     void add_to_scene(Scene& s) override;
     void hide_at_construction() override { for (auto& a : anims) a->hide_at_construction(); }
     void clean_up_from_scene(Scene& s) override;
+    // AnimationGroup.group: the mobjects of the children that are not introducers, each one once (a child group is nullptr here;
+    // `children` has the animation of every entry)
+    void group_of(std::vector<MobPtr>& mobjects, std::vector<Animation*>& children) const;
+protected:
+    // AnimationGroup.anims_begun / anims_finished / anim_group_time: which children the last interpolate() had running
+    std::vector<char> begun, finished;
+    double group_time = 0;
 };
 
 // TransformMatchingShapes / TransformMatchingTex: parts with the same shape (or the same TeX string) are transformed
@@ -222,14 +241,20 @@ public:
                                                    bool fade_transform_mismatches = false, double path_arc = 0,
                                                    const std::vector<std::pair<std::string, std::string>>& key_map = {});
     TransformMatching(std::vector<AnimPtr> a, MobPtr m, MobPtr tgt, std::vector<MobPtr> groups)
-        : AnimationGroup(std::move(a)), source(std::move(m)), target(std::move(tgt)), to_remove(std::move(groups)) {}
+        : AnimationGroup(std::move(a)), source(std::move(m)), target(std::move(tgt)), to_remove(std::move(groups)) {
+        add_group = true;  // Scene.play adds the Group as one mobject: the copies align_data adds to its members are drawn
+    }
     void clean_up_from_scene(Scene& s) override;
 private:
     MobPtr source, target;
     std::vector<MobPtr> to_remove;
 };
 
-// Keeps the offset of a mobject to another one that moves in the same play() call. Put it after that animation.
+// prepare_animation() of the arguments of play() / AnimationGroup / Succession: every `m.animate...` is built only after all of
+// them were written down, and takes m.target as it is then. Two for one mobject share the target of the last one.
+void prepare_animations(const std::vector<AnimPtr>& anims);
+
+// Keeps the offset of a mobject to another one that moves in the same play() call (that one's place is a frame old when it comes later).
 class MaintainPositionRelativeTo : public Animation {
 public:
     MobPtr tracked;
@@ -247,7 +272,11 @@ public:
     std::function<Vec3(const Vec3&)> function;
     double virtual_time = 1, fps = 30;
     PhaseFlow(MobPtr m, std::function<Vec3(const Vec3&)> f) : Animation(std::move(m)), function(std::move(f)) { rate_func = linear; }
+    void begin() override { last = 0; last_frame = 0; Animation::begin(); }
     void interpolate(double alpha) override;
+private:
+    double last = 0;      // last_alpha, when the live mobject is moved on from frame to frame (stepped)
+    long last_frame = 0;
 };
 
 // ChangingDecimal / ChangeDecimalToValue: the number shown by a DecimalNumber follows f(alpha).
@@ -264,17 +293,26 @@ class AddMobjects : public AnimationGroup {
 public:
     std::vector<MobPtr> mobs;
     explicit AddMobjects(std::vector<MobPtr> m) : AnimationGroup({}), mobs(std::move(m)) { run_time = 0; }
-    void setup_scene(Scene& s) override { for (auto& m : mobs) s.add(m); }
+    // Add.__init__: one mobject, or Group(*mobjects), as an introducer (added when it is not in the scene yet)
+    void setup_scene(Scene& s) override { if (mobs.size() != 1) s.add(VGroup(mobs)); else if (!s.in_family(mobs[0].get())) s.add(mobs[0]); }
+    void add_to_scene(Scene&) override {}
 };
+
+// Scene.play, before anything begins: the targets of the .animate animations, as they are when the play is written.
+void prepare_animate_targets(const std::vector<AnimPtr>& anims);
 
 // Animations played one after the other. Only the active one has begun, exactly like Manim.
 class Succession : public AnimationGroup {
 public:
-    explicit Succession(std::vector<AnimPtr> a);
+    explicit Succession(std::vector<AnimPtr> a, double lag_ratio = 1);
     void begin() override;
     void interpolate(double alpha) override;
     void finish() override;
     void setup_scene(Scene& s) override;
+    void update_mobjects(double dt) override;
+    // Set by the evaluation when it plays frame by frame: Animation.begin suspends the updating of the child's mobject when the
+    // child begins, Animation.finish resumes it (and updates once) when the child ends, not when the Succession does
+    std::function<void(const std::shared_ptr<Animation>&)> on_child_begin, on_child_finish;
 private:
     Scene* scene = nullptr;
     size_t active = 0;
@@ -338,7 +376,11 @@ public:
     int blinks;
     bool hide_at_end;
     Blink(MobPtr m, double time_on = 0.5, double time_off = 0.5, int blinks = 1, bool hide_at_end = false);
+    void begin() override { over = false; Animation::begin(); }
+    void add_to_scene(Scene& s) override { s.add(VGroup({mobject})); }  // a Succession: Scene.play adds its Group, which goes on top
     void interpolate(double alpha) override;
+private:
+    bool over = false;  // the last of its animations is finished: nothing more happens to the mobject (stepped)
 };
 
 // ---- creation ----
@@ -347,9 +389,12 @@ public:
 class ShowIncreasingSubsets : public Animation {
 public:
     enum class Int { Floor, Ceil, Round } int_func = Int::Floor;
+    std::function<double(double)> int_lambda;  // int_func=lambda x: ... (wins over int_func)
     bool one_by_one = false;  // ShowSubmobjectsOneByOne: only the newest one is visible
+    double fps = 30;          // the frames of the play: what ShowSubmobjectsOneByOne and the cursor leave behind depends on them
     explicit ShowIncreasingSubsets(MobPtr group);
     void interpolate(double alpha) override;
+    size_t index_at(double alpha, size_t count) const;  // how many of `count` members are shown
     void hide_at_construction() override { for (auto& m : mobject->submobjects) m->set_opacity(0); }
 };
 // TypeWithCursor / UntypeWithCursor: letters appear one by one with a cursor mobject after the last one.
@@ -367,6 +412,7 @@ public:
 private:
     std::vector<MobPtr> all;
     double y_cursor = 0, initial_y = 0;
+    Vec3 cursor_home;  // where the cursor is when the animation begins
 };
 // fps: Manim never types faster than one letter per frame
 AnimPtr AddTextLetterByLetter(MobPtr text, double time_per_char = 0.1, double fps = 30, bool remove = false);
@@ -382,6 +428,7 @@ public:
     void begin() override;
     void interpolate(double alpha) override;
 private:
+    MobPtr shapes;
     Vec3 center;
 };
 

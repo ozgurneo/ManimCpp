@@ -1,9 +1,11 @@
 #include "three_d.h"
 
+#include <algorithm>
 #include <cmath>
 #include <map>
 #include <set>
 #include <stdexcept>
+#include <utility>
 
 #include "geometry.h"
 #include "graphing.h"
@@ -106,6 +108,7 @@ static void rotate_to_direction(VMobject& m, const Vec3& d) {
     m.rotate(phi, OUT, ORIGIN);
     m.attrs["cur_theta"] = theta;  // _current_theta / _current_phi
     m.attrs["cur_phi"] = phi;
+    m.attrs["dir_x"] = d.x; m.attrs["dir_y"] = d.y; m.attrs["dir_z"] = d.z;  // self.direction (get_direction)
 }
 
 void set_direction(VMobject& solid, const Vec3& direction) { rotate_to_direction(solid, direction); }
@@ -224,7 +227,8 @@ MobPtr Polyhedron(const std::vector<Vec3>& coords, const std::vector<std::vector
     }
     auto graph = VMobject::make("Graph");
     for (auto& p : coords) {
-        auto d = Dot3D(ORIGIN, style && style->vertex_radius > 0 ? style->vertex_radius : 0.08);
+        double radius = style && style->vertex_radius > 0 ? style->vertex_radius : 0.08;
+        auto d = style && style->flat_vertices ? Dot(ORIGIN, radius) : Dot3D(ORIGIN, radius);
         d->move_to(p);
         if (style && style->vertices) style->vertices(*d);  // graph_config vertex_config
         graph->add(d);
@@ -238,6 +242,18 @@ MobPtr Polyhedron(const std::vector<Vec3>& coords, const std::vector<std::vector
     }
     g->add(faces);
     g->add(graph);
+    // Graph.update_edges, the updater of the graph: every edge is the straight line between the centres of its two vertex dots
+    auto edge_pairs = std::make_shared<const std::vector<std::pair<int, int>>>(edge_order);
+    const size_t n_vertices = coords.size();
+    graph->updaters.push_back(std::make_shared<const std::function<void(VMobject&, double)>>([edge_pairs, n_vertices](VMobject& self, double) {
+        if (self.submobjects.size() != n_vertices + edge_pairs->size()) return;
+        for (size_t k = 0; k < edge_pairs->size(); ++k) {
+            const auto& e = (*edge_pairs)[k];
+            self.submobjects[n_vertices + k]->points =
+                Line(self.submobjects[(size_t)e.first]->get_center(), self.submobjects[(size_t)e.second]->get_center())->points;
+        }
+    }));
+    graph->updater_sources.resize(graph->updaters.size());
     // add_updater(self.update_faces): the faces are rebuilt from the centres of the vertex dots (faces.match_points(new_faces))
     auto face_lists = std::make_shared<const std::vector<std::vector<int>>>(faces_list);
     g->updaters.push_back(std::make_shared<const std::function<void(VMobject&, double)>>([face_lists](VMobject& self, double) {
@@ -400,8 +416,12 @@ MobPtr ThreeDAxes(const NumberLineOptions& xo, const NumberLineOptions& yo, cons
         axis->attrs["sheen_light_x"] = light_source.x;  // the renderer asks the axis for its edge centres again when it draws
         axis->attrs["sheen_light_y"] = light_source.y;
         axis->attrs["sheen_light_z"] = light_source.z;
+        const Color line = axis->stroke_color, inside = axis->fill_color;
+        const bool drawn = axis->has_points();
         for (auto* m : axis->family()) {
             m->shade_in_3d = true;
+            // set_sheen() of the axis gives its whole family its stroke and fill colour: the numbers get the axis' colour
+            if (drawn && m != axis.get()) { m->set_stroke(line); m->set_fill(inside); }
             if (!m->has_points()) continue;
             m->sheen_factor = 0.2;
             m->gradient_points = {away, towards};

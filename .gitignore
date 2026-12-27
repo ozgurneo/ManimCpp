@@ -4,8 +4,10 @@ dist/
 .DS_Store
 third_party/
 media/
+manimcpp_import/
 manimcpp_gui.ini
 data/manim_api_changes.json
 *.mp4
 .vcpkg/
 .vscode/
+__pycache__/

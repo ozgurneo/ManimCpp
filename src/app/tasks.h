@@ -31,6 +31,8 @@ struct Settings {
     std::string ffmpeg = "ffmpeg";
     // H.264 encoder for the C++ render: "auto" uses the GPU's hardware encoder when ffmpeg has a
     // working one (NVIDIA nvenc, Intel qsv, AMD amf, Apple videotoolbox) and libx264 otherwise.
+    // "auto" does so only above 1080p, and never on macOS: libx264 is as fast or faster there (see pick_video_encoder).
+    // "gpu" asks for the hardware one at every size.
     // "cpu" forces libx264; any other value is passed to ffmpeg as the encoder name.
     std::string encoder = "auto";
     int threads = 0;                  // frame-rendering threads; 0 = one per CPU core
@@ -45,7 +47,7 @@ bool export_video(const Project& p, const std::string& out_path, const Settings&
                   const std::function<bool(double progress)>& on_progress, std::string* err, bool fast = false);
 // The ffmpeg encoder export_video will use for these settings ("libx264", "h264_qsv", ...).
 // The hardware probe runs once per ffmpeg path and is cached.
-std::string pick_video_encoder(const Settings& s);
+std::string pick_video_encoder(const Settings& s, int width, int height);
 // Runs a command through the shell, hiding its output. Returns its exit code.
 int run_quiet(const std::string& command);
 
@@ -145,6 +147,15 @@ bool import_script(const std::string& path, Project& p, std::vector<std::string>
                    std::vector<std::string>* issues = nullptr, const std::string& scene = "", const Settings& s = Settings(),
                    const std::function<void(const std::string&)>& stage = nullptr, const std::string& module_dir = "",
                    const std::function<void(double)>& progress = nullptr);
+// The Manimizer (tools/manimize.py): writes <script>_manimized.py (the script with the results of its computations written
+// in, needing only Manim, and opened by this program without Python) and <script>_value_updater.py (the computations; run
+// it to write new results) next to the script. For a script that is manimized already only the part this program reads is
+// made again. `say` gets each line of the outcome as it comes, `progress` 0 to 1.
+// There: the files exist and `force` is not set (nothing is written).
+enum class Manimized { Done, Nothing, There, Failed };
+Manimized manimize_script(const std::string& path, bool force, const Settings& s, const std::function<void(const std::string&)>& say,
+                          const std::function<void(double)>& progress = nullptr);
+std::string manimized_name(const std::string& script);  // scene.py -> scene_manimized.py
 // The folder an import of a script writes into, its own one next to it: "manimcpp_import/<script name>". It holds
 // images/ (the pictures the script computes, as PNG), flatten_answers/ (the engine's answers to tools/flatten_manim.py)
 // and the project file Save writes for the script. Absolute.

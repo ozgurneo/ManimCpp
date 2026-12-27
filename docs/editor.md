@@ -1,7 +1,8 @@
 # Editor and rendering notes
 
 The editor (`src/app/gui.cpp`, one file, global `g`) and how frames get rendered and exported.
-Most features have a `--screenshot` test switch, listed with each.
+Most features have a `--screenshot` test switch, listed with each. A screenshot ignores the real mouse (no hover); `--size WxH`
+sets the window (default 1600x960; the Store screenshots in `packaging/windows/store-screenshots/` are 1920x1080).
 
 ## Editor features
 
@@ -27,6 +28,10 @@ Most features have a `--screenshot` test switch, listed with each.
   Inspector lists both under "Connections". "Guide": the point / direction parameter under the mouse in the Inspector (or the one
   clicked last; `param_editor` fills `g->guide_*`) is drawn into the preview with what it is measured from (ORIGIN and the scene's
   axes, the other object, a side of the object or of the frame); `--guide owner.parameter` shows it in a screenshot. `--screenshot out.png --select id --time t` shows the overlay without clicking.
+- The row of controls under the preview measures itself: when its words do not fit into the panel (the interface font
+  of macOS is wider than Windows'), "Keep rendered", "Editor view" and "Labels & links" are drawn as "Keep", "Editor"
+  and "Links" (`compact` in `preview_panel`; the ids after `###` stay the same). Where the row fits, nothing changes;
+  where not even the short labels fit, the long ones go on two rows (`two_rows`), and `bar_three_rows` leaves room for the slider.
 - **Python finder** (`python_finder_*` in gui.cpp; `list_pythons`, `find_python`, `python_candidates` in tasks.cpp).
   `python_finder_tick` runs every frame: it starts a search on a thread whenever the open script, `Settings::python` or
   `Settings::python_folders` changed, and takes the result. `python_finder_state` (looking / ready / packages missing /
@@ -86,6 +91,11 @@ Most features have a `--screenshot` test switch, listed with each.
   (tasks.cpp) forgets the last Python run (`g_flat`) and deletes `flatten_answers` and `images` of `import_folder` (`manimcpp_import/<script name>` next to the script; and of `media/`, where they were before), then the file is
   read again (`reload_source`). Ctrl+R reads it again with them. The LaTeX cache (`media/Tex`) stays: a formula's file is
   named by its own text.
+- **"Keep centered"** (`timeline_panel`, `center_line`, off by default, kept in the .ini): while the scene plays, the red line stays in the middle and the blocks move
+  under it; at the beginning and the end of the timeline the blocks stand still and the line moves. A line that is
+  in view left of the middle is not jumped to: the blocks wait until it reaches the middle. Not while paused: the scroll is
+  then the user's. Test: `--render-cache fast-play --time t`; `fast-play-off` is the same with the switch off; `fast-play-back` goes back a second after centring, so the
+  blocks must stay where they are.
 - **Calls in a row (gui.cpp, `timeline_panel`).** Two or more `call` steps next to one another (what a script does to its
   objects between two animations, often dozens) are drawn as one narrow block, "12 calls", whose button lays them out to
   its right ("Show") and folds them again ("Hide"); its tooltip lists them. A folded call takes no room (width 0, at the
@@ -108,8 +118,8 @@ Most features have a `--screenshot` test switch, listed with each.
   display scale) in the lower right corner of its monitor, floating (`GLFW_FLOATING`, the "On top" checkbox), and after every frame
   fits the height to the room the picture has (`player_area`), so the picture is exactly the scene's aspect at any size the user
   drags it to (a drag of the upper or lower edge alone changes the width instead: `fit_w` / `fit_h`). The window has no title bar
-  (`GLFW_DECORATED` off) and is exactly the picture: the bar is one line that lies over its lower edge while the mouse is near
-  (as in full screen; `bar_shown`), a drag on the picture moves the window, a drag on an upper corner (the grips drawn there)
+  (`GLFW_DECORATED` off) and is exactly the picture: the bar (the buttons, and below them the time slider, as wide as the window)
+  lies over its lower edge while the mouse is near (as in full screen; `bar_shown`; `--window player-bar` tests it), a drag on the picture moves the window, a drag on an upper corner (the grips drawn there)
   changes its size with the opposite lower corner fixed (`player_drag` in `preview_panel`), a click without a drag selects the object under
   the mouse (read only: its outline, its name at the top, and with "Links" in the bar what it follows and what follows it;
   the outermost group first, a second click the member), on nothing it takes the selection away or, with none, plays / pauses.
@@ -118,7 +128,8 @@ Most features have a `--screenshot` test switch, listed with each.
   stay on while the video plays. A narrow player leaves out |<, >|, Loop and On top. The playback cache runs by itself: started once (at the
   quality chosen next to Render, so the window's size does not matter), restarted by `cache_sync` after every change (`|| g->player`), and playing waits for missing
   frames instead of pausing (`App::buffering`). The file is followed as with "Follow file", unless the editor has unsaved changes.
-  `--screenshot out.png --player` waits for the render.
+  `--screenshot out.png --player` waits for the render. A file that is read again (this one, or "Follow file") shows a small
+  "Updating 40 %" in the upper right corner instead of the import box (`import_tick`; `--window updating` tests it).
 - **Value trackers window (gui.cpp, `trackers_window`; F7, View > Value trackers).** `trackers_scan` reads the project: per
   `ValueTracker` / `ComplexValueTracker` what changes it (animations that target it, Call steps, text with `.animate` / `.set_value` /
   `.increment_value`) and what reads it (parameters, method calls, animations, code that mention its name; `followers_of` for the
@@ -136,7 +147,12 @@ Most features have a `--screenshot` test switch, listed with each.
   `render_preview` shows a cached frame
   whenever there is one for the time (`shown_cached`), playing or paused. Paused in the editor it also evaluates the scene
   without drawing it (`preview_scene`; `info_stale` until then), which is all the outlines and the clicks need; not while frames
-  are being rendered (a click does it then) and not in the mini player. `--render-cache pause` tests it. `cache_sync` runs after every
+  are being rendered (a click does it then) and not in the mini player. `--render-cache pause` tests it.
+  While the mouse holds a time control (the ruler, the time slider, a tracker's curve: `hold_time`, `scrubbing`) over rendered
+  frames, nothing is evaluated: the outlines come from the rectangles kept with the frames, and the scene (and the
+  before / after outlines, `compute_motion`) is evaluated once when the button is let go. A frame that is not rendered is
+  still evaluated and drawn at every move. A cached picture that is in the texture already (`App::tex_packed`; one buffer
+  serves all the frames of a still part) is not unpacked and uploaded again. `cache_sync` runs after every
   redraw caused by an edit: a change to a scene setting or the preview size drops every frame, a change to a step the
   frames from that step on, a change to an object the frames from the first step that mentions it or one of its followers
   (`cache_first_frame`: whatever mentions it in parameters or method calls, and the members of a group; every frame when one
@@ -154,16 +170,17 @@ Most features have a `--screenshot` test switch, listed with each.
   was not running) or 1 s after it was stopped. `--render-cache keep-edit` makes the same edit without starting the render
   by hand and prints the percentage.
 - `export_video` (`src/app/tasks.cpp`): frames are rendered on all CPU cores (`Settings::threads`,
-  0 = all) and written to ffmpeg in order. `Settings::encoder = "auto"` probes ffmpeg for a working
-  hardware H.264 encoder (`h264_nvenc`, `h264_qsv`, `h264_amf`, `h264_videotoolbox`) and uses
-  libx264 when there is none; if a hardware encode fails, the render is retried with libx264.
-  BGRA -> YUV420 conversion happens in the render threads. Measured here: the hardware encoder is not faster than
-  libx264 (4K60, 648 frames: about 15 s either way); the ffmpeg pipe is the limit, not rasterising.
+  0 = all) and written to ffmpeg in order. `Settings::encoder = "auto"` is libx264 up to 1080p (and at
+  every size on macOS); above that it probes ffmpeg for a working hardware H.264 encoder (`h264_nvenc`, `h264_qsv`,
+  `h264_amf`, `h264_videotoolbox`) and uses libx264 when there is none; "gpu" probes at every size. If a hardware encode fails, the render is retried with libx264.
+  BGRA -> YUV420 conversion happens in the render threads. Measured here (`--fast`, 390 to 660 frames): 1080p takes the same
+  time with either (3.1 s), and the probe costs 0.8 s before the first video; 4K 7.3 s with libx264, 6.5 s with the hardware one.
   This machine: Intel Core Ultra 7 258V (8 cores), Intel Arc 140V -> `h264_qsv`.
 - Fast render (Render window, File > Fast render (MP4), `manimcpp render ... --fast`): `export_video(..., fast = true)`. One
   thread plays the timeline once and hands a copy of the scene to the render threads for every frame
   (`EvalOptions::each_picture`, [engine.md](engine.md)); the exact render evaluates every frame from the start, which with
-  updaters costs frames² / 2. The editor writes `<output>_fast.mp4` next to the exact video so that the two can be compared.
+  updaters would cost frames² / 2: the exact render therefore plays such a scene once too when that is the same picture
+  (`EvalInfo::one_pass`, [engine.md](engine.md); 19 scenes, byte-identical videos: SSOCT_depth_change 59 s -> 5 s, peak_fitting 112 s -> 15 s). The editor writes `<output>_fast.mp4` next to the exact video so that the two can be compared.
   Measured (1080p30, 8 cores): Z_OCT_rainbow 8.5 s -> 2.3 s, SSOCT_depth_change 104 s -> 4.2 s, SSOCT_realistic 28 s -> 3.6 s,
   same picture. Unchanged content is not drawn again ([engine.md](engine.md), "What is not drawn again"); the kept strokes
   also help the exact render (SSOCT_realistic 28 s -> 14.8 s) and the preview (4K60, 781 frames: fast 9 s, exact 67 s).

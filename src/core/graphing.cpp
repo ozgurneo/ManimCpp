@@ -846,6 +846,9 @@ MobPtr ImplicitFunction(const std::string& func, std::vector<double> xr, std::ve
 
 // ------------------------------------------------------------------ LabeledPolygram
 Vec3 polylabel(const std::vector<std::vector<Vec3>>& rings_in, double precision, double* radius) {
+#ifdef __clang__
+#pragma clang fp contract(off)  // on ARM, a * b + c in one step rounds differently from NumPy, and the label lands elsewhere
+#endif
     struct Seg { double x0, y0, x1, y1; };
     std::vector<Seg> segs;
     double minx = 1e300, miny = 1e300, maxx = -1e300, maxy = -1e300;
@@ -869,8 +872,10 @@ Vec3 polylabel(const std::vector<std::vector<Vec3>>& rings_in, double precision,
         int crossings = 0;
         for (auto& s : segs) {
             double dx = s.x1 - s.x0, dy = s.y1 - s.y0, len2 = dx * dx + dy * dy;
-            double t = len2 > 0 ? std::clamp(((x - s.x0) * dx + (y - s.y0) * dy) / len2, 0.0, 1.0) : 0;
-            best = std::min(best, std::hypot(s.x0 + dx * t - x, s.y0 + dy * t - y));
+            // (the order of Manim's operations: the last digit decides between cells that are equally far)
+            double t = len2 > 0 ? std::clamp(dx / len2 * (x - s.x0) + dy / len2 * (y - s.y0), 0.0, 1.0) : 0;
+            double ex = s.x0 + dx * t - x, ey = s.y0 + dy * t - y;
+            best = std::min(best, std::sqrt(ex * ex + ey * ey));
             if (std::min(s.x0, s.x1) <= x && x <= std::max(s.x0, s.x1) && std::min(s.y0, s.y1) <= y && y <= std::max(s.y0, s.y1) &&
                 std::abs(dx * (y - s.y0) - dy * (x - s.x0)) <= 1e-8)
                 on_edge = true;
@@ -882,18 +887,36 @@ Vec3 polylabel(const std::vector<std::vector<Vec3>>& rings_in, double precision,
     auto cell = [&](double x, double y, double h) { double d = distance(x, y); return Cell{x, y, h, d, d + h * std::sqrt(2.0)}; };
     double s = std::min(maxx - minx, maxy - miny), h = s / 2;
     if (s <= 0) throw std::runtime_error("LabeledPolygram: the polygon has no area");
-    // Manim's queue hands out the cell with the smallest distance first
-    auto later = [](const Cell& a, const Cell& b) { return a.d > b.d; };
+    // Manim's queue hands out the cell with the smallest distance first. Cells with the same distance are common (a polygon with
+    // parallel sides), and which of them comes first decides where the label goes: the steps are those of Python's heapq.
     std::vector<Cell> queue;
-    auto push = [&](const Cell& c) { queue.push_back(c); std::push_heap(queue.begin(), queue.end(), later); };
+    auto sift_down = [&](size_t pos) {
+        Cell item = queue[pos];
+        for (; pos > 0 && item.d < queue[(pos - 1) / 2].d; pos = (pos - 1) / 2) queue[pos] = queue[(pos - 1) / 2];
+        queue[pos] = item;
+    };
+    auto push = [&](const Cell& c) { queue.push_back(c); sift_down(queue.size() - 1); };
+    auto pop = [&]() {
+        Cell last = queue.back();
+        queue.pop_back();
+        if (queue.empty()) return last;
+        Cell first = queue[0];
+        size_t pos = 0, child = 1;
+        for (; child < queue.size(); child = 2 * pos + 1) {
+            if (child + 1 < queue.size() && !(queue[child].d < queue[child + 1].d)) ++child;
+            queue[pos] = queue[child];
+            pos = child;
+        }
+        queue[pos] = last;
+        sift_down(pos);
+        return first;
+    };
     for (double y = miny; y < maxy; y += s)
         for (double x = minx; x < maxx; x += s) push(cell(x + h, y + h, h));
     Cell best = cell(cx, cy, 0), box = cell((minx + maxx) / 2, (miny + maxy) / 2, 0);
     if (box.d > best.d) best = box;
     while (!queue.empty()) {
-        std::pop_heap(queue.begin(), queue.end(), later);
-        Cell c = queue.back();
-        queue.pop_back();
+        Cell c = pop();
         if (c.d > best.d) best = c;
         if (c.p - best.d > precision) {
             double h2 = c.h / 2;
@@ -1795,7 +1818,7 @@ struct PySet {
                     return;
                 }
                 if (e.state == 1 && e.hash == hash && e.key == key) return;
-                if (e.state == 2 && freeslot < 0) freeslot = (long)j;
+                if (e.state == 2) freeslot = (long)j;  // the last removed entry on the way, as in CPython, not the first
             }
             perturb >>= 5;
             i = (i * 5 + 1 + perturb) & mask;

@@ -429,3 +429,6 @@ disagree, this file is right.
   depth and get_depth() are read like width and height.
 - Known limits: ConvexHull3D's order of faces and number of graph edges is random in Manim (salted hashes), ours is
   fixed. Faces with equal depth up to rounding can show a thin border differently (up to about 36 in a channel).
+- LabeledPolygram: many places can be equally far from the edges, and Manim takes the one Python's heapq hands out first.
+  polylabel copies heapq's steps and NumPy's order of operations, without fused multiply-add (Clang on ARM): 400 of 400
+  polygons agree (323 before). What still differs, with pictures: docs/differences/README.md.

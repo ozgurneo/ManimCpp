@@ -9,6 +9,9 @@ ManimCpp is an independent project. It is not affiliated with, or endorsed by, t
 
 ![Editor](docs/editor.png)
 
+**Does it draw the same as Manim?** Of 648 compared frames, 624 are identical in every byte. The largest differences are scenes that
+Manim itself draws differently each time it is started: [see them, with the reasons](docs/differences/README.md).
+
 ## How it relates to Manim
 
 * **Native C++ engine.** Vectorised mobjects (cubic Bezier paths, like Manim's `VMobject`), the

@@ -577,7 +577,7 @@ POSITIONAL = {"text", "mobject", "vmobject", "target_mobject", "arrow", "path", 
               "point_1", "point_2", "obj", "label", "number", "var", "tex_string", "file_name", "arc", "subject", "clip", "filename_or_array"}
 STRING_ARGS = ("tex_strings", "text_parts", "items")  # *args of strings
 CLASS_PARAMS = ("label_constructor", "var_type", "tip_shape", "tip_shape_start", "element_to_mobject")       # a Manim class, by name
-LIST_PARAMS = ("x_range", "y_range", "quadrant", "corner", "numbers_to_include", "numbers_to_exclude", "bar_names")  # passed as plain lists
+LIST_PARAMS = ("x_range", "y_range", "z_range", "quadrant", "corner", "numbers_to_include", "numbers_to_exclude", "bar_names")  # passed as plain lists
 
 
 # --------------------------------------------------------------------------- Manim side
@@ -587,13 +587,14 @@ def manim_build(type_, params, built):
 
     p = dict(params)
     methods = p.pop("_methods", [])
-    post = {k: p.pop(k) for k in POST if k in p}
+    post = {k: p.pop(k) for k in POST if k in p and not (type_ == "NumberLine" and k == "rotation")}  # (its own keyword)
+    scope = {**vars(manim), "np": np}
     args = []
     if type_ in ("Polygon", "ArcPolygon"):
         args = [np.array(v, float) for v in p.pop("vertices")]
     elif type_ == "ConvexHull":
         args = [np.array(v, float) for v in p.pop("points")]
-    elif type_ in ("VGroup", "Group"):
+    elif type_ in ("VGroup", "Group", "SurroundingRectangle", "BackgroundRectangle"):
         args = [built[i] for i in p.pop("mobjects")]
     elif type_ == "ArcBetweenPoints":
         args = [np.array(p.pop("start"), float), np.array(p.pop("end"), float)]
@@ -632,7 +633,12 @@ def manim_build(type_, params, built):
     if "arcs" in p:
         args = [built[i] for i in p.pop("arcs")]
     if "vertex_groups" in p:
-        args = [json.loads(g) for g in p.pop("vertex_groups")]
+        args = [eval(g, scope) for g in p.pop("vertex_groups")]
+    if isinstance(p.get("buff"), list): p["buff"] = tuple(p["buff"])
+    for k in ("scaling", "vector_config"):
+        if isinstance(p.get(k), str): p[k] = eval(p[k], scope)
+    if type_ == "ImageMobject" and isinstance(p["filename_or_array"], list):
+        return manim.ImageMobject(np.uint8(p.pop("filename_or_array")), **p)
     for k in STRING_ARGS:
         if k in p: args = list(p.pop(k))
     for k in CLASS_PARAMS:
@@ -682,8 +688,8 @@ def manim_animation(type_, params, built):
         return getattr(manim, type_)(built[p["mobject"]], eval(p["update_function"], scope))
     if type_ == "ChangeSpeed":
         return eval(f"ChangeSpeed({p['anim']}, speedinfo={p['speedinfo']}, affects_speed_updaters=False)", scope)
-    for k in ("function", "homotopy", "complex_homotopy"):
-        if k in p:
+    for k in ("function", "homotopy", "complex_homotopy", "rate_func", "path_func"):
+        if isinstance(p.get(k), str):
             p[k] = eval(p[k], {**vars(manim), "np": np})
     if type_ in ("ChangeDecimalToValue", "ChangingDecimal"):
         k = "target_number" if type_ == "ChangeDecimalToValue" else "number_update_func"
@@ -701,7 +707,7 @@ def manim_animation(type_, params, built):
     else:
         args = [built[p.pop(k)] for k in list(p) if k in ANIM_REF_PARAMS and isinstance(p[k], str)]
     if type_ == "ApplyMatrix":
-        args.insert(0, json.loads(p.pop("matrix")))
+        args.insert(0, eval(p.pop("matrix"), scope))
     if "shape" in p:
         p["shape"] = getattr(manim, p["shape"])
     if type_ in ("FadeToColor", "ScaleInPlace"):

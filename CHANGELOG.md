@@ -3,6 +3,14 @@
 What is new in each version of ManimCpp, newest first. The macOS and Windows downloads on the
 [Releases](https://github.com/ozgurneo/ManimCpp/releases/latest) page are always the newest ones.
 
+## 1.0.1 (27 December 2026)
+
+- `Graph` with `layout="planar"` puts its vertices where Manim does for every order of the edges. For some orders they were
+  elsewhere.
+- `LabeledPolygram` puts its label where Manim does. It could be somewhere else when several places are equally far from the
+  edges, as in a polygon with a hole.
+- [Where ManimCpp and Manim differ](docs/differences/README.md): the largest differences with pictures and their reasons.
+
 ## 1.0.0 (27 December 2026)
 
 - Compared with Manim again, all of it: every object, animation, camera, layout and scene method of Manim 0.22.1 was drawn

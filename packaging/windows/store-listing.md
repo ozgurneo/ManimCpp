@@ -28,15 +28,16 @@ inspector and arrange them on the timeline. Every project can be saved as a read
 What is inside:
 - A native engine for the classes of Manim: geometry, text, formulas, graphs, coordinate systems, tables, 3D surfaces and
   camera moves, all 45 rate functions and the familiar animations (Create, Write, Transform, FadeIn and many more).
-- Frame-for-frame the same drawing as Manim's Cairo renderer, with the same sizes, line widths and timing.
+- The same pictures as Manim's Cairo renderer, with the same sizes, line widths and timing. The few known differences are
+  listed on the project's page.
 - Fast video export to MP4 on all processor cores, with FFmpeg included.
-- Scripts that compute what they draw (with NumPy, SciPy and the like) are run once with your own Python, then played by
-  the engine.
+- Many scripts that compute what they draw, also with NumPy, open without Python. Those that use other libraries, such as
+  SciPy, are run once with your own Python, then played by the engine.
 - Python Manim stays available: any scene can also be rendered with Manim itself.
 
 Good to know:
 - Formulas (MathTex, Tex) need a LaTeX installation, such as MiKTeX or TeX Live.
-- Scripts that compute with NumPy or other libraries, and rendering with Python Manim, need Python with those packages.
+- Scripts that use other libraries, such as SciPy, and rendering with Python Manim, need Python with those packages.
   ManimCpp finds the Pythons on your computer and can install a missing package for you.
 - ManimCpp works in Documents\ManimCpp, where rendered videos and the example scenes are kept.
 - Type "manimcpp" in a terminal for the command line (render, import, a single frame).
@@ -46,7 +47,13 @@ ManimCpp is an independent project. It is not affiliated with, or endorsed by, t
 
 ## What's new in this version
 
-First version in the Microsoft Store. The changes of every version: https://github.com/ozgurneo/ManimCpp/blob/main/CHANGELOG.md
+- Compared with Manim 0.22.1 again, all of it: several hundred differences in drawing and timing are gone.
+- Many scripts that compute with Python and NumPy open without Python.
+- Videos of scenes with updaters render much faster, and scenes with many formulas open faster.
+- Manimizer (File > Manimize): turns a script that computes with other libraries into one that needs only Manim.
+- "Keep centered" and "Keep rendered" in the editor, and the time slider is back in the mini player.
+
+The changes of every version: https://github.com/ozgurneo/ManimCpp/blob/main/CHANGELOG.md
 
 ## Product features (up to 20, each up to 200 characters)
 
@@ -55,7 +62,7 @@ First version in the Microsoft Store. The changes of every version: https://gith
 - Follow file: the scene is shown again each time you save the script in your code editor
 - Mini player: a small preview window that stays on top
 - Native engine for Manim's classes: geometry, text, LaTeX formulas, graphs, axes, tables, 3D and camera moves
-- Draws like Manim's Cairo renderer, frame for frame
+- Draws like Manim's Cairo renderer, with the same sizes and timing
 - Fast MP4 export on all processor cores, FFmpeg included
 - Saves every project as a ready-to-run Manim Python file
 - Command line included: render, import and single frames from a terminal
@@ -70,7 +77,8 @@ manim, animation, math, mathematics, video, latex, python
 
 ## Additional system requirements (optional)
 
-Formulas need LaTeX (MiKTeX or TeX Live). Scripts that compute, and rendering with Python Manim, need Python.
+Formulas need LaTeX (MiKTeX or TeX Live). Scripts that use libraries such as SciPy, and rendering with
+Python Manim, need Python.
 
 ## Privacy policy URL (Submission > Properties)
 
@@ -101,15 +109,14 @@ violence, and it does not connect to the internet by itself. Answer "no" to each
 
 ## Screenshots (Submission > Store listings > Screenshots)
 
-packaging/windows/store-screenshots/ has four, 1920x1080, in this order: 1_area.png (a graph with formulas, a formula
-selected), 2_surface.png (a 3D surface, the camera move selected), 3_intro.png (the intro scene, the star's parameters),
-4_peaks.png (a script that computes with NumPy and SciPy). `sh make.sh` in that folder makes them again from the Release
+packaging/windows/store-screenshots/ has three, 1920x1080, in this order: 1_area.png (a graph with formulas, a formula
+selected), 2_surface.png (a 3D surface, the camera move selected), 3_intro.png (the intro scene, the star's parameters).
+`sh make.sh` in that folder makes them again from the Release
 build (`--size 1920x1080`; a screenshot ignores the mouse). Suggested captions, up to 200 characters each:
 
 1. Open a Manim script and it plays at once: formulas, graphs and every animation as a block on the timeline.
 2. 3D scenes and camera moves, edited in the Inspector while the preview follows.
 3. Select an object to change its parameters; the preview shows the change at once.
-4. Scripts that compute with NumPy or SciPy are run once with your Python, then played by the native engine.
 
 ## Store logos (Submission > Store listings > Store logos)
 

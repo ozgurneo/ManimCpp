@@ -302,12 +302,16 @@
     {   // p2n is interpolate(x_min, x_max, t) = (1 - t) * x_min + t * x_max: the point at x = 1 lies past 1 by one bit and get_area leaves it out or not
         CHECK(audit_scene("        ax = Axes(x_range=[0, 10, 2], y_range=[-1, 1, 0.5], x_length=9)\n        g = ax.plot(lambda x: np.exp(-x / 4) * np.cos(2 * x))\n        a = ax.get_area(g, bounded_graph=ax.plot(lambda x: -np.exp(-x / 4)), x_range=(1, 7))\n        self.add(ax, g, a)\n", pr, info));
         // (which bit it is depends on the system's exp and cos too: Manim itself has 984 points on macOS, 992 on Windows)
-#ifdef __APPLE__
-        const size_t expected = 984;
+        const size_t count = obj("a") ? obj("a")->points.size() : 0;
+#if defined(_WIN32)
+        CHECK(count == 992);
+#elif defined(__APPLE__)
+        CHECK(count == 984);
 #else
-        const size_t expected = 992;
+        // Linux: not compared with Manim, and it depends on the C library. Each point on an edge is 4 points of the outline
+        CHECK(count >= 984 && count <= 992 && count % 4 == 0);
+        if (count < 984 || count > 992) std::printf("FAIL get_area has %zu points\n", count);
 #endif
-        CHECK(obj("a") && obj("a")->points.size() == expected);
     }
     {   // a range() as a parameter is written out as its numbers
         run_scene("        ax = Axes(x_range=[-1, 7], y_range=[-1, 4], x_axis_config={\"numbers_to_exclude\": range(1, 7, 2), \"numbers_with_elongated_ticks\": range(2, 4)})\n        for k, v in enumerate({\"a\": 1, \"b\": 2}.values()):\n            self.add(Dot(ax.c2p(k, v)))\n        self.add(ax)\n");
